@@ -8,12 +8,17 @@ from amscjobmanager.action_manager import ActionStatus
 from amscjobmanager.local_api import setStatusManagerDatabasePath
 import sys
 from dataclasses import dataclass
+from pydantic import TypeAdapter
 import time
 
 @dataclass
 class TestComputeAction(ComputeActionBase):
     toprint: str
     rundir: str
+
+    def _getDetailedActionInfo(self) -> dict:
+        """Return all declared Python dataclass fields, including toprint/rundir (str); take no arguments."""
+        return TypeAdapter(type(self)).dump_python(self, mode='python')
 
     def initiateAction(self, workflow_id, name: str | None = None)->str:
         script_body = f"""

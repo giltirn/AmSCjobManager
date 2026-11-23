@@ -5,18 +5,30 @@ Fixtures create execution/history records without starting workers or contacting
 providers. Live manager/MCP wallet-wait coverage is in test_mcp_server.
 """
 
+from dataclasses import fields
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from pydantic import ValidationError
+from pydantic.dataclasses import dataclass
 
 from support.action_manager_helpers import DirectComputeActions
 from amscjobmanager.action_manager import ActionStatus
-from amscjobmanager.actions_base import ActionClass
+from amscjobmanager.actions_base import ActionClass, ComputeActionBase
 from amscjobmanager.compute_action_manager import ComputeActionFilter
 from amscjobmanager.compute_actions import ExecuteBatchScriptComputeAction, ExecuteJobComputeAction
+from amscjobmanager.globus_transfer_action import GlobusTransfer
 from amscjobmanager.workflow_data import WorkflowData
 from amscjobmanager.server.functions import FunctionRegistry
+
+
+@dataclass
+class DescribedComputeAction(ComputeActionBase):
+    """Custom compute definition extending standard metadata without defining a run directory."""
+
+    def getInfo(self) -> dict:
+        """Return the base compute metadata plus custom_detail (str); take no arguments."""
+        return dict(super().getInfo(), custom_detail='custom metadata')
 
 
 class ComputeActionQueryTests(unittest.TestCase):
@@ -31,7 +43,7 @@ class ComputeActionQueryTests(unittest.TestCase):
         self.action = ExecuteJobComputeAction(
             machine='frontier', account='project', queue='batch', time='300', nodes=2,
             executable='/secret/program', arguments=['private-argument'], rundir='/tmp/run',
-            ranks_per_node=4, gpus_per_rank=1,
+            ranks_per_node=4, gpus_per_rank=1, pre_launch='private pre-launch', post_launch='private post-launch',
         )
 
     def record(self, action, status, api_status):
@@ -78,11 +90,93 @@ class ComputeActionQueryTests(unittest.TestCase):
         self.assertEqual(result[0].time, '300')
         self.assertEqual(result[0].queue, 'batch')
         self.assertEqual(result[0].account, 'project')
+        self.assertEqual(result[0].rundir, '/tmp/run')
+        self.assertEqual(result[-1].rundir, '/tmp')
         self.assertIsNone(result[0].api_key)
         self.assertIsNone(result[0].last_submission_attempt)
         self.assertEqual(result[4].last_submission_error, 'server diagnostic')
         self.assertNotIn('private', self.computes.listActiveAndPastComputeActions().model_dump_json())
         self.assertNotIn('/secret/program', self.computes.listActiveAndPastComputeActions().model_dump_json())
+
+    def test_listing_delegates_filtered_ids_to_shared_action_details(self):
+        """Use getActionInfo for both compute forms, selecting safe fields for the public summary.
+
+        Queue future stages and a nonmatching ACTIVE record to ensure only
+        matching execution records are inspected, in action-ID order.
+        """
+        _, executable_id = self.record(self.action, ActionStatus.FAILED, 'failed')
+        batch = ExecuteBatchScriptComputeAction(
+            machine='other', account='batch-project', queue='debug', time='60', nodes=1,
+            script_body='private script', rundir='/remote/batch/run', ranks_per_node=1, gpus_per_rank=0)
+        _, batch_id = self.record(batch, ActionStatus.FAILED, 'failed')
+        self.record(self.action, ActionStatus.ACTIVE, 'active')
+        with patch.object(self.computes, 'getActionInfo', wraps=self.computes.getActionInfo) as details:
+            listing = self.computes.listActiveAndPastComputeActions(ComputeActionFilter(statuses=['FAILED']))
+            self.assertEqual(details.call_args_list, [call(executable_id), call(batch_id)])
+            details.reset_mock()
+            self.assertEqual(self.computes.listActiveAndPastComputeActions(ComputeActionFilter(statuses=[])).result, [])
+            details.assert_not_called()
+        for result in listing.result:
+            info = self.computes.getActionInfo(result.action_id)
+            self.assertEqual({key: info[key] for key in result.model_dump()}, result.model_dump())
+            self.assertEqual(info['action_status'], 'FAILED')
+            self.assertEqual(info['api_key'], 'provider-id')
+            self.assertEqual(info['last_submission_error'], 'server diagnostic')
+            self.assertEqual(info['submission_attempts'], 1)
+            self.assertEqual(info['last_submission_attempt'], 1234)
+            self.assertIsInstance(info['last_update'], int)
+            self.assertNotIn('details', info)
+        for action, action_id in ((self.action, executable_id), (batch, batch_id)):
+            info = self.computes.getActionInfo(action_id)
+            expected = {field.name: getattr(action, field.name) for field in fields(action)}
+            self.assertEqual(action._getDetailedActionInfo(), expected)
+            self.assertEqual(action.getInfo(), expected)
+            self.assertTrue(expected.items() <= info.items())
+        self.assertNotIn('private', listing.model_dump_json())
+        self.assertNotIn('/secret/program', listing.model_dump_json())
+        self.assertEqual([result.rundir for result in listing.result], ['/tmp/run', '/remote/batch/run'])
+
+    def test_custom_metadata_and_missing_run_directory_preserve_extension_contract(self):
+        """Keep an existing getInfo override working without the new hook or a run-directory field."""
+        action = DescribedComputeAction(machine='custom', account='project', queue='', time='30', nodes=1)
+        workflow_id, action_id = self.record(action, ActionStatus.SCHEDULING, 'INSUFFICIENT_WALLET_BALANCE')
+        info = self.computes.getActionInfo(action_id)
+        self.assertEqual(info['custom_detail'], 'custom metadata')
+        self.assertEqual(info['workflow_id'], workflow_id)
+        self.assertEqual(info['account'], 'project')
+        self.assertNotIn('rundir', info)
+        self.assertIsNone(info['api_key'])
+        self.assertIsNone(info['last_submission_attempt'])
+        result = self.computes.listActiveAndPastComputeActions().result[0]
+        self.assertIsNone(result.rundir)
+        self.assertNotIn('custom_detail', result.model_dump())
+        # Existing callers constructing summaries without the newly added
+        # optional metadata retain a valid model and receive a null run directory.
+        self.assertIsNone(type(result).model_validate(result.model_dump(exclude={'rundir'})).rundir)
+
+    def test_transfer_information_retains_endpoints_and_gains_recorded_metadata(self):
+        """Enrich generic asynchronous details without changing the transfer's original path description."""
+        action = GlobusTransfer('destination', '/out/<WORKFLOWID>', 'source', '/in/<WORKFLOWID>')
+        workflow_id = self.workflows.enqueueWorkflow(action)
+        action_id = self.workflows.workflowState(workflow_id)['head_action_id']
+        transfers = self.workflows.getManager(ActionClass.TRANSFER)
+        transfers._recordSchedulingIntentIfNew(action, workflow_id, action_id)
+        info = transfers.getActionInfo(action_id)
+        self.assertEqual(info['origin'], 'source:/in/<WORKFLOWID>')
+        self.assertEqual(info['destination'], 'destination:/out/<WORKFLOWID>')
+        self.assertEqual(info['workflow_id'], workflow_id)
+        self.assertEqual(info['action_id'], action_id)
+        self.assertEqual(info['action_type'], 'GlobusTransfer')
+        self.assertEqual(info['action_status'], 'SCHEDULING')
+        self.assertEqual(info['submission_attempts'], 0)
+        self.assertIsNone(info['api_key'])
+        self.assertIsNone(info['api_status'])
+        self.assertNotIn('rundir', info)
+
+    def test_unknown_action_id_has_a_clear_error(self):
+        """Report a missing execution record as ValueError, without requesting provider state."""
+        with self.assertRaisesRegex(ValueError, 'Unknown action_id: 999'):
+            self.computes.getActionInfo(999)
 
     def test_filters_combine_using_and_and_statuses_use_or(self):
         """Match wallet waits and provider statuses with exact casing, IDs, and machine normalization."""
@@ -115,9 +209,11 @@ class ComputeActionQueryTests(unittest.TestCase):
              patch.object(self.computes, '_reconcileScheduledAction', side_effect=AssertionError('Inspection submitted')), \
              patch.object(self.workflows, 'progressActiveState', side_effect=AssertionError('Inspection progressed')):
             result = self.computes.listActiveAndPastComputeActions(ComputeActionFilter(action_id=action_id))
+            info = self.computes.getActionInfo(action_id)
         self.assertEqual(result.result[0].api_status, 'queued')
         self.assertEqual(result.result[0].last_submission_attempt, 1234)
         self.assertEqual(result.result[0].submission_attempts, 1)
+        self.assertEqual({key: info[key] for key in result.result[0].model_dump()}, result.result[0].model_dump())
         self.assertEqual(self.workflows.workflowState(workflow), state)
 
     def test_registry_exposes_typed_query_and_rejects_invalid_filters(self):
@@ -130,6 +226,7 @@ class ComputeActionQueryTests(unittest.TestCase):
         self.assertIn('api_status', function.input_schema['properties'])
         result, _ = registry.invoke(self.workflows, 'mcp', function.name, {'api_status': 'INSUFFICIENT_WALLET_BALANCE'})
         self.assertEqual(result['result'][0]['action_id'], action_id)
+        self.assertEqual(result['result'][0]['rundir'], '/tmp/run')
         for arguments in ({'action_id': True}, {'workflow_id': 0}, {'statuses': ['UNKNOWN']},
                           {'api_status': 42}, {'machine': False}, {'refresh': True}):
             with self.subTest(arguments=arguments), self.assertRaises(ValidationError):

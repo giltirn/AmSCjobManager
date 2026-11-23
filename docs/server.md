@@ -549,6 +549,8 @@ workflows.
 ```bash
 python utilities/manager_client.py list_active_and_past_compute_actions
 python utilities/manager_client.py list_active_and_past_compute_actions --workflow-id 1
+python utilities/manager_client.py list_active_and_past_compute_actions --statuses FAILED
+python utilities/manager_client.py list_active_and_past_compute_actions --action-id 42
 python utilities/manager_client.py list_active_and_past_compute_actions \
     --machine frontier --api-status INSUFFICIENT_WALLET_BALANCE
 python utilities/manager_client.py -h list_active_and_past_compute_actions
@@ -564,9 +566,19 @@ values return an empty list.
 Results are ordered by `action_id`. Each record includes independent action and
 workflow database IDs, machine and compute definition class, recorded action and
 API statuses, provider job identifier (`api_key`, not an authentication token),
-requested nodes/walltime/account/queue, manager timestamps, and submission
-diagnostics. Executable arguments and script contents are excluded. Detailed
+requested nodes/walltime/account/queue, target-machine run directory (`rundir`),
+manager timestamps, and submission diagnostics. Executable arguments and script contents are excluded. Detailed
 field descriptions are available through generated command help.
+
+Use `machine` and `rundir` from a failed action to locate its remote logs;
+IRI compute submissions normally write `run.log` and `err.log` in that directory.
+`rundir` is the stored path on the target machine, without resolving it against
+the client or server host's filesystem. It is `null` for custom compute actions
+that do not define a run directory. Both built-in compute forms provide it.
+The listing obtains its details through the compute manager's Python
+`getActionInfo(action_id)` method. That Python method additionally includes all
+declared compute fields, including scripts, arguments, launch hooks, and dependency
+metadata; the MCP/CLI listing selects only its documented summary fields.
 
 For the full wallet-blocked inspection and recharge procedure, see
 [finding actions waiting for funds](compute_wallets.md#finding-actions-waiting-for-funds).

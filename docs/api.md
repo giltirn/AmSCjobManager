@@ -49,12 +49,25 @@ session-local. Running servers expose listing through MCP's
 | `WorkflowData.cancelWorkflow(workflow_id)` | Marks cancellation while retaining records and cancels executing work. Returns `None`; may raise while leaving `CANCELING`. |
 | `WorkflowData.getManager(action_class)` | Returns the existing manager for an `ActionClass` (COMPUTE, TRANSFER, or API). Call its public methods under the WorkflowManager lock; each manager owns its action state and implementation-specific operations. |
 | `workflows.getManager(action_class).getLiveActions()` | Returns info dictionaries for ACTIVE or PROVIDER_HELD actions of the selected `ActionClass`. Entries include workflow ID, remote `api_key`, and raw `api_status`. `ActionClass.API` returns an empty list because unfinished API sequences retain `SCHEDULING`. |
+| `workflows.getManager(action_class).getActionInfo(action_id)` | Returns recorded action details without polling; unknown IDs raise `ValueError`. Compute/transfer managers combine the definition's `getInfo()` fields with action/workflow IDs, class name, recorded `action_status` name, provider ID/status, Unix timestamps, and submission-attempt diagnostics. Built-in compute actions include all declared fields, including `rundir`, executable/arguments or script, launch options, and dependency metadata. API actions retain their operation names/count, checkpoint, and error fields. |
 | `WorkflowData.countWorkflowsWithStatus(statuses)` | Accepts one `ActionStatus` or a list; counts matching persisted overall workflow statuses, including terminal workflows. Submission and intermediate action completion belong to ACTIVE workflows. |
 | `WorkflowData.startWorkflows(workflow_ids=None)` | Reconciles submissions, then starts selected eligible workflows or fills automatic slots. |
 | `WorkflowData.progressActiveState(force_poll=False)` | Restores missing supervision, observes recorded action states, and progresses successful workflows. Forced polling requests an early worker poll without waiting or changing its interval. Failed polls are logged and deferred per action while other workflows progress. Used by WorkflowManager or an application driving WorkflowData manually. |
 
 When a manager thread runs, call these WorkflowData operations through its lock.
 See [operations](operations.md) for status semantics and recovery limits.
+
+Compute `listActiveAndPastComputeActions(ComputeActionFilter(...))` selects
+matching action IDs and obtains each record through `getActionInfo()`, returning
+a typed `ComputeActionListing`. The MCP/CLI command
+`list_active_and_past_compute_actions` exposes that listing, including `rundir`.
+`ComputeActionBase.getInfo()` combines common resource metadata with
+`_getDetailedActionInfo()`. Both built-in compute definitions implement that hook
+with `TypeAdapter(type(self)).dump_python(self, mode="python")`, returning all
+declared dataclass fields, including optional `None` values. Python details
+therefore include scripts, arguments, hooks, and dependencies; the MCP/CLI
+listing selects only its documented summary fields. A custom action's summary
+has `rundir=None` if its detailed metadata omits that field.
 
 ## Action constructors
 

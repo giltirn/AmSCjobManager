@@ -158,9 +158,15 @@ compute base implements the IRI/local query for both compute action types;
 the transfer base currently returns `None`. Override it when a new action has a
 better resource signal.
 
-`getInfo()` returns a dictionary of human-readable details; compute actions
-inherit machine/queue/time fields, while transfer actions must supply their own
-origin/destination description. The existing manager for that action class must
+`getInfo()` returns a dictionary of action details. `ComputeActionBase` builds
+common machine/account/queue/time/nodes metadata and merges the concrete action's
+`_getDetailedActionInfo()` dictionary. Both built-in compute classes implement
+that hook using Pydantic's `TypeAdapter(type(self)).dump_python(self, mode="python")`
+to include all declared dataclass fields, including `rundir`, scripts/arguments,
+launch options, dependency fields, and optional `None` values. Custom compute
+definitions can implement the same hook; its default empty dictionary keeps
+common metadata available to existing custom actions. Transfer actions supply
+their own origin/destination description. The existing manager for that action class must
 support its remote ID, status query, name lookup, and cancellation semantics.
 If introducing a new action category, also extend `ActionClass`, `actionClass()`,
 and WorkflowData's manager registry.
@@ -177,6 +183,14 @@ adds SCHEDULING and is used for execution supervision and recovery. These are
 mapping views from the same definitions, including for standalone action managers.
 `getMaxActionId` reports execution history, not IDs of stages that are still queued.
 Internal reconciliation hooks are not part of the interface.
+`AsyncActionManager.getActionInfo()` merges the definition's `getInfo()` with
+recorded identity, status, timestamps, and submission diagnostics. Compute action
+listings filter IDs in SQL and call this method under the same reentrant
+connection lock, retaining consistent results while workers update state.
+The typed compute listing selects its documented summary fields from these
+complete Python details; scripts and arguments remain excluded from MCP/CLI
+listing output. If custom metadata omits `rundir`, the summary reports `None`.
+Keep stored remote paths unchanged rather than resolving them locally.
 WorkflowData allocates all action IDs as primary keys when the workflow is enqueued and supplies the
 same ID during recovery. "Resume" in `startOrResumeAction` specifically means
 recovering supervision from persisted state after a worker stopped, for example

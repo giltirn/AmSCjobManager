@@ -657,15 +657,36 @@ class AsyncActionManager(ActionManager):
                 out.append(dc)
         return out
 
-    def getActionInfo(self, action_id)->dict:
+    def getActionInfo(self, action_id: int) -> dict:
+        """Read action-defined metadata and its recorded execution state without polling.
+
+        action_id (positive int) is the global action database ID, not a workflow
+        ID or stage index. Unknown IDs raise ValueError. Return a new dict merging
+        the definition's getInfo fields with these manager-owned fields:
+            action_id/workflow_id (int): Independent action/workflow database IDs.
+            action_type (str): Stored definition class name.
+            action_status (str): Recorded ActionStatus name.
+            api_key/api_status (str | None): Provider ID (not an authentication
+                token) and provider status or manager reason; None means unknown.
+            last_update (int): Manager timestamp in whole Unix seconds.
+            submission_attempts (int): Attempted API submissions.
+            last_submission_attempt (int | None): Last attempt in whole Unix
+                seconds, or None if no attempt is recorded.
+            last_submission_error (str | None): Latest recorded diagnostic,
+                or None if none is retained.
+        Manager fields take precedence over definition fields with those names.
+        No records change. Use the WorkflowManager lock while it runs.
         """
-        For the given action, return a dictionary containing "api_key", "api_status" and other custom fields defined on a per-action basis
-        """        
         with self.conn as conn:
-            entry = conn.execute(f"SELECT workflow_id, details, api_status, api_key FROM {self.table_name} WHERE action_id = ?", (action_id,) ).fetchone()
+            # Read the complete owned record once, then combine its execution
+            # metadata with the definition's public description, without blobs.
+            entry = conn.execute(f'SELECT * FROM {self.table_name} WHERE action_id = ?', (action_id,)).fetchone()
+            if entry is None:
+                raise ValueError(f'Unknown action_id: {action_id}')
             action = _unser(entry['details'])
-            dc = action.getInfo()
-            dc['workflow_id'] = entry['workflow_id']
-            dc['api_key'] = entry['api_key']
-            dc['api_status'] = entry['api_status']
-            return dc
+            return dict(action.getInfo(), action_id=entry['action_id'], workflow_id=entry['workflow_id'],
+                        action_type=type(action).__name__, action_status=entry['action_status'],
+                        api_key=entry['api_key'], api_status=entry['api_status'], last_update=entry['last_update'],
+                        submission_attempts=entry['submission_attempts'],
+                        last_submission_attempt=entry['last_submission_attempt'],
+                        last_submission_error=entry['last_submission_error'])

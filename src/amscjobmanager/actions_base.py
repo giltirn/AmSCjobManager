@@ -154,12 +154,29 @@ class ComputeActionBase(ActionDefinition):
         return queryMachineStatus(self.machine)
 
     def getInfo(self)->dict:
-        """Return the common compute resource description without making API calls.
+        """Return common compute metadata merged with the concrete action's fields.
 
-        Take no arguments. Return dict with machine/queue/time (str, walltime in
-        seconds) and nodes (positive int). Subclasses may add execution metadata.
+        Take no arguments. Return dict with machine/account/queue/time (str,
+        walltime in seconds), nodes (positive int), and all fields returned by
+        _getDetailedActionInfo(). Built-in actions include rundir, execution
+        parameters, dependency metadata, and scripts/arguments/hooks where
+        applicable. Stored paths are not normalized locally. No API calls occur.
         """
-        return {"machine" : self.machine, "queue" : self.queue, "time" : self.time, "nodes": self.nodes}
+        info = {"machine": self.machine, "account": self.account, "queue": self.queue,
+                "time": self.time, "nodes": self.nodes}
+        info.update(self._getDetailedActionInfo())
+        return info
+
+    def _getDetailedActionInfo(self) -> dict:
+        """Supply concrete-action fields to append to the common compute description.
+
+        Take no arguments. Derived implementations return dict[str, object]
+        containing all declared fields in their Python representation, including
+        common fields and optional values. The default empty dict preserves
+        common metadata for custom actions without this hook. Perform no API
+        calls or path probes.
+        """
+        return {}
 
     def initiateAction(self, workflow_id, name: str | None = None)->str:
         """Submit a compute job and return its provider job identifier (str).

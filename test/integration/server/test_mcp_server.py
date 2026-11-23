@@ -541,6 +541,7 @@ class MCPToolTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(actions), 1)
             self.assertEqual(actions[0]['workflow_id'], workflow)
             self.assertEqual(actions[0]['machine'], 'local')
+            self.assertEqual(actions[0]['rundir'], '/tmp')
             self.assertEqual(actions[0]['action_status'], 'SCHEDULING')
             self.assertEqual(actions[0]['api_status'], 'INSUFFICIENT_WALLET_BALANCE')
             self.assertIsNone(actions[0]['api_key'])
@@ -988,10 +989,24 @@ class MCPSubprocessTests(unittest.TestCase):
                 actions = json.loads(completed.stdout)['results'][0]['result']
                 self.assertEqual(len(actions), 1)
                 self.assertEqual(actions[0]['workflow_id'], workflow_id)
+                self.assertEqual(actions[0]['machine'], 'local')
+                self.assertEqual(actions[0]['rundir'], directory)
+
+                # A failed job exposes its actual machine/run directory through
+                # the same query, so callers can locate remote log files.
+                completed = run_client(base + ['list_active_and_past_compute_actions', '--statuses', 'FAILED'],
+                                       capture_output=True, text=True, timeout=15)
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                failures = json.loads(completed.stdout)['results'][0]['result']
+                self.assertEqual(len(failures), 1)
+                self.assertEqual(failures[0]['machine'], 'local')
+                self.assertEqual(failures[0]['workflow_id'], info['failed'])
+                self.assertEqual(failures[0]['rundir'], str(Path(directory) / 'failed'))
                 completed = run_client(base + ['-h', 'list_active_and_past_compute_actions'],
                                        capture_output=True, text=True, timeout=15)
                 self.assertEqual(completed.returncode, 0, completed.stderr)
                 self.assertIn('--api-status', completed.stdout)
+                self.assertIn('rundir', completed.stdout)
                 self.assertIn('INSUFFICIENT_WALLET_BALANCE', completed.stdout)
                 completed = run_client(base + ['list_workflows', '--help'], capture_output=True, text=True, timeout=15)
                 self.assertEqual(completed.returncode, 0, completed.stderr)

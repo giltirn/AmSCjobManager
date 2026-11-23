@@ -1,6 +1,6 @@
 from .actions_base import ComputeActionBase
 from dataclasses import field
-from pydantic import ConfigDict, Field, StrictBool, StrictStr
+from pydantic import ConfigDict, Field, StrictBool, StrictStr, TypeAdapter
 from pydantic.dataclasses import dataclass
 from typing import Annotated, List, Literal
 from .api_general import executeBatchJobCompat, executeJob
@@ -22,6 +22,15 @@ class ExecuteBatchScriptComputeAction(ComputeActionBase):
     gpus_per_rank: Annotated[int, Field(strict=True, ge=0, description="GPUs per MPI rank.")]
     exclusive: StrictBool = True
     type: Literal["batch_script"] = field(default="batch_script", kw_only=True)
+
+    def _getDetailedActionInfo(self) -> dict:
+        """Return all batch-action dataclass fields as a dictionary of Python values.
+
+        Take no arguments. Include common fields, script_body, rundir, rank/GPU
+        counts, exclusive, dependency metadata, and the type discriminator.
+        Preserve optional None values; do not execute code or resolve paths.
+        """
+        return TypeAdapter(type(self)).dump_python(self, mode='python')
 
     def initiateAction(self, workflow_id, name: str | None = None)->str:
         """Submit the batch script and return its provider job ID (str).
@@ -52,6 +61,15 @@ class ExecuteJobComputeAction(ComputeActionBase):
     post_launch: StrictStr | None = None
     exclusive: StrictBool = True
     type: Literal["execute_job"] = field(default="execute_job", kw_only=True)
+
+    def _getDetailedActionInfo(self) -> dict:
+        """Return all executable-action dataclass fields as a dictionary of Python values.
+
+        Take no arguments. Include common fields, executable, arguments, rundir,
+        rank/GPU counts, launch hooks, exclusive, dependency metadata, and type.
+        Preserve optional None values; do not execute code or resolve paths.
+        """
+        return TypeAdapter(type(self)).dump_python(self, mode='python')
 
     def initiateAction(self, workflow_id, name: str | None = None) -> str:
         """Submit the executable and return its provider job ID (str).

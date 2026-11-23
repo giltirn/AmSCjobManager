@@ -388,7 +388,10 @@ class ActionManager(ABC):
         (provider identifier, str or None), api_status (latest provider state,
         str or None), and implementation-specific details/checkpoints. None
         denotes an unavailable or inapplicable provider field. This is a cached
-        inspection operation: it neither executes work nor contacts providers."""
+        inspection operation: it neither executes work nor contacts providers.
+        Asynchronous managers also return recorded action identity/status and
+        submission diagnostics; see their concrete method for additional fields.
+        """
         raise NotImplementedError
 
     def stopWorkers(self) -> None:

@@ -34,6 +34,40 @@ replace those defaults in full. Calls requiring a provider fail if its credentia
 were not configured. API v1 and v2 differ in available queries and request
 formats; for example, remote `getUsername()` requires v2.
 
+### Perlmutter CPU and GPU requests
+
+Use the single `perlmutter` target for both CPU and GPU submissions. The packaged
+machine-specific preparation policy applies to executable and compatibility-script
+submissions, including direct API calls:
+
+| `gpus_per_rank` | Supplied account | Submitted account | GPU resource field |
+| --- | --- | --- | --- |
+| `0` | `amsc013` | `amsc013` | Omitted |
+| `1` (or another positive count) | `amsc013` | `amsc013_g` | Requested count |
+| `1` (or another positive count) | `amsc013_g` | `amsc013_g` | Requested count |
+| `0` | `amsc013_g` | Wrapper raises `ValueError` before submission | No request |
+
+Thus CPU requests use the base account name; GPU requests accept either form,
+appending `_g` internally only when it is missing. Account discovery returns
+names unchanged, so callers can use the same discovered base account for both.
+The provider field `gpu_cores_per_process` is omitted for zero-GPU IRI requests.
+See [argument preparation](configuration.md#machine-specific-compute-argument-preparation)
+for the JSON hook and cache-override behavior.
+
+The acceptance-only probe submits `/bin/true` for the three valid combinations,
+cancels returned jobs immediately, and checks the fourth combination is rejected
+by the wrapper. It neither waits for execution nor polls/downloads job logs:
+
+```bash
+python test/live/iri/test_perlmutter_resources_live.py manager-config.json \
+    --cpu-account amsc013 --gpu-account amsc013_g
+```
+
+Use accounts you can access. The script retains a local `/tmp` summary and remote
+sandbox directories. Acceptance checks submission policy, not actual node placement.
+
+### Other IRI implementations
+
 ALCF's configuration routes file upload/download operations through Globus where
 the filesystem API does not supply them. Those fallbacks require transfer
 authentication and a personal collection. Its `pathStat` operation uses Globus

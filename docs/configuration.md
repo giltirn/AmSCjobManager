@@ -102,8 +102,9 @@ neither the JSON file nor the loaded configuration object is changed. If
 discovery fails, existing configured/discovered names remain usable. If there
 are no names, the exception explains which `accounts` field to populate.
 Configured names do not grant account access or provide project IDs for
-allocation queries. Perlmutter's machine-level listing adds `_g` when missing,
-and preserves names already ending in `_g`.
+allocation queries. Names are listed unchanged, including on Perlmutter.
+Perlmutter compute submission adds `_g` internally when `gpus_per_rank>0` and
+the account lacks that suffix; `gpus_per_rank=0` requires an account without `_g`.
 
 OLCF's packaged definition sets `supports_account_discovery` to `false`, so it
 uses your account names without requesting `account/projects`. Other providers
@@ -222,6 +223,44 @@ Machine names cannot belong to two different providers.
 
 Discovery writes only to the user cache; it does not modify packaged defaults.
 Loading definitions does not authenticate or query remote APIs.
+
+### Machine-specific compute argument preparation
+
+An optional string at
+`configuration.machines.<machine>.prepare_compute_arguments` contains trusted
+Python code executed before `executeJob` or `executeBatchJobCompat` performs
+path checks or submits a job. Missing, `null`, or empty code leaves the job
+arguments unchanged. Syntax is checked when loading the definition, without
+executing the code.
+
+The snippet receives `machine` (normalized lowercase name) and `job_args` (a
+deep copy of the submission parameters, excluding `machine` and `allow_unsafe`).
+Modify existing dictionary values in place; no return value is required. Common
+keys include `account`, `nodes`, `ranks_per_node`, `gpus_per_rank`, `time`
+(seconds as a string), `queue`, `job_run_dir`, `exclusive`, and `name`.
+Executable submissions also supply `executable`, `arguments`, `pre_launch`, and
+`post_launch`; compatibility submissions supply `script_body`. Changes do not
+mutate caller arguments. Each invocation gets a fresh namespace, and exceptions
+propagate before submission. Local targets do not run machine snippets.
+
+The packaged Perlmutter snippet is stored as a JSON string with escaped newlines;
+its Python body is:
+
+```python
+account = job_args["account"]
+if job_args["gpus_per_rank"] == 0:
+    if account.endswith("_g"):
+        raise ValueError("Perlmutter CPU jobs require an account without '_g'")
+elif job_args["gpus_per_rank"] > 0:
+    if not account.endswith("_g"):
+        job_args["account"] = account + "_g"
+```
+
+These snippets execute through `exec` in the manager process with its permissions;
+they are trusted configuration, not sandboxed code. This applies equally to
+packaged definitions and user-cache overrides. Cache overrides replace the
+entire implementation, so an older `nersc.json` can remove this policy: copy the
+snippet into its Perlmutter machine entry or use the packaged definition.
 
 To discover a selected provider from the command line, put its credentials in
 the manager configuration and run:

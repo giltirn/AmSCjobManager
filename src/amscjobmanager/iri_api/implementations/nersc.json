@@ -50,7 +50,8 @@
             "regular",
             "use for standard, production jobs or those too large for debug"
           ]
-        ]
+        ],
+        "prepare_compute_arguments": "account = job_args[\"account\"]\nif job_args[\"gpus_per_rank\"] == 0:\n    if account.endswith(\"_g\"):\n        raise ValueError(\"Perlmutter CPU jobs require an account without '_g'\")\nelif job_args[\"gpus_per_rank\"] > 0:\n    if not account.endswith(\"_g\"):\n        job_args[\"account\"] = account + \"_g\"\n"
       },
       "perlmutter_login": {
         "iriapi_group": "perlmutter",

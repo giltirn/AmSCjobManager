@@ -1,10 +1,13 @@
 """IRI compute submission and job management."""
 
 import base64
+from copy import deepcopy
+from functools import wraps
+from inspect import signature
 import json
 import shlex
 import uuid
-from typing import List
+from typing import Callable, List
 
 from .. import local_api
 from ..globals import checkSafePath
@@ -83,6 +86,55 @@ fi
 exit "$application_status"
 """
     
+def _prepareComputeJobArguments(submit: Callable[..., str]) -> Callable[..., str]:
+    """Decorate an IRI submission function to apply machine-specific argument preparation.
+
+    submit is a compute submission callable with machine and allow_unsafe
+    parameters, returning a provider job ID (str). Return a callable preserving
+    its public signature and documentation. Bind positional/keyword arguments
+    and defaults, normalize machine, and deep-copy the other job parameters.
+    A configured snippet can modify those parameters before the original call;
+    machine and allow_unsafe are not exposed for modification. Local targets
+    skip snippets. Preparation errors propagate before path checks or API work.
+    """
+    call_signature = signature(submit)
+    job_parameters = tuple(name for name in call_signature.parameters if name not in {'machine', 'allow_unsafe'})
+
+    @wraps(submit)
+    def _submitPrepared(*args, **kwargs) -> str:
+        """Prepare bound job arguments and invoke the decorated submission function.
+
+        args (tuple) and kwargs (dict) follow the original submission function's
+        signature. Return its provider job ID (str). Each preparation gets copied job_args and a
+        fresh exec namespace; caller-owned values remain unchanged.
+        """
+        # Bind before preparation so ordinary Python argument errors occur
+        # before evaluating configuration, and snippets see optional defaults.
+        bound = call_signature.bind(*args, **kwargs)
+        bound.apply_defaults()
+        machine = bound.arguments['machine'].lower()
+        job_args = deepcopy({name: bound.arguments[name] for name in job_parameters})
+
+        # Machine policy runs once at the public entry point, before the
+        # original function performs sandbox checks or contacts a provider.
+        if machine != 'local':
+            implementation = getMachineImplementation(machine)
+            specification = IRI_IMPLEMENTATIONS[implementation]['machines'][machine]
+            if snippet := specification.get('prepare_compute_arguments'):
+                code = compile(snippet, f'<{implementation}:{machine}:prepare_compute_arguments>', 'exec')
+                exec(code, {'machine': machine, 'job_args': job_args})
+
+        # Only declared job parameters can be changed by the snippet; retain
+        # the original sandbox-bypass control and normalized target machine.
+        bound.arguments['machine'] = machine
+        for name in job_parameters:
+            bound.arguments[name] = job_args[name]
+        return submit(*bound.args, **bound.kwargs)
+
+    return _submitPrepared
+
+
+@_prepareComputeJobArguments
 def executeJob(machine: str, executable: str, arguments: List[str], nodes: int, ranks_per_node: int,
                gpus_per_rank: int, time: str, queue: str, account: str,
                job_run_dir: str, exclusive=True, allow_unsafe=False,
@@ -97,10 +149,14 @@ def executeJob(machine: str, executable: str, arguments: List[str], nodes: int, 
     every rank has completed the executable.
     For machine='local', nodes must equal one and ranks_per_node sets the local
     rank count. A configured local MPI launcher is required for more than one rank.
+    gpus_per_rank is the requested GPUs per MPI rank; zero omits the
+    gpu_cores_per_process field from the IRI resource request.
+    Machine-specific prepare_compute_arguments runs before path checks. On
+    Perlmutter, zero GPUs require an account without '_g'; positive GPU counts
+    accept either account form and append '_g' internally when absent.
     """
     if "~" in job_run_dir or "~" in executable:
         raise ValueError("Paths containing '~' are not supported; use an explicit path")
-    machine = machine.lower()
     if machine == "local":
         if type(nodes) is not int or nodes != 1:
             raise ValueError("Local execution requires nodes=1")
@@ -154,7 +210,9 @@ def executeJob(machine: str, executable: str, arguments: List[str], nodes: int, 
                 )
                 if command
             )
-        return executeBatchJobCompat(
+        # Arguments are already prepared; do not run the hook again when
+        # translating this executable request to ALCF's batch-script path.
+        return _submitPreparedBatchJob(
             machine, script_body, nodes, ranks_per_node, gpus_per_rank,
             time, queue, account, job_run_dir, exclusive=exclusive,
             allow_unsafe=allow_unsafe, name=name,
@@ -173,7 +231,6 @@ def executeJob(machine: str, executable: str, arguments: List[str], nodes: int, 
             "node_count": nodes,
             "processes_per_node": ranks_per_node,
             "exclusive_node_use": exclusive,
-            "gpu_cores_per_process": gpus_per_rank,
         },
         "attributes": {
             "duration": time,
@@ -181,6 +238,8 @@ def executeJob(machine: str, executable: str, arguments: List[str], nodes: int, 
             "queue_name": queue,
         },
     }
+    if gpus_per_rank != 0:
+        spec["resources"]["gpu_cores_per_process"] = gpus_per_rank
     if launcher := machine_specification.get("launcher"):
         spec["launcher"] = launcher
     if pre_launch is not None:
@@ -199,6 +258,7 @@ def executeJob(machine: str, executable: str, arguments: List[str], nodes: int, 
     )
 
 
+@_prepareComputeJobArguments
 def executeBatchJobCompat(machine: str, script_body: str,
                     nodes : int, ranks_per_node : int, gpus_per_rank : int,
                     time : str, queue : str, account : str,
@@ -210,12 +270,32 @@ def executeBatchJobCompat(machine: str, script_body: str,
     Note that any SLURM/PBS headers will be ignored; ensure that SLURM headers that are usually passed to srun are manually passed instead
 
     time: the job duration. Currently it seems to only accept integers, which my testing indicates is in *seconds*
+    gpus_per_rank: GPUs requested per MPI rank; zero omits gpu_cores_per_process from the IRI resources.
+    Perlmutter requires a base account for zero GPUs. Positive GPU counts accept
+    base or '_g'-suffixed accounts, appending '_g' internally when absent.
 
     NOTE: This relies on hacking the API to bypass the automatic srun command in favor of the (more flexible) script contents. Hopefully they will allow arbitrary batch script submission as part of the API eventually!
     """
+    return _submitPreparedBatchJob(machine, script_body, nodes, ranks_per_node, gpus_per_rank,
+                                  time, queue, account, job_run_dir, exclusive, allow_unsafe, name)
+
+
+def _submitPreparedBatchJob(machine: str, script_body: str,
+                    nodes: int, ranks_per_node: int, gpus_per_rank: int,
+                    time: str, queue: str, account: str, job_run_dir: str,
+                    exclusive=True, allow_unsafe=False, name: str | None = None) -> str:
+    """Submit an already-prepared compatibility script without reapplying machine policy.
+
+    machine (lowercase str) selects the target. script_body (str) is shell code;
+    nodes/ranks_per_node/gpus_per_rank (int) describe resources, time (str) is
+    seconds, queue/account (str) select scheduler allocation, job_run_dir (str)
+    is the target working directory, exclusive (bool) requests whole nodes,
+    allow_unsafe (bool) controls the existing sandbox bypass, and name (str | None)
+    optionally labels the provider job. Return its ID (str). Called by both
+    public submission paths after argument preparation; path checks still apply.
+    """
     if "~" in job_run_dir:
         raise ValueError("Paths containing '~' are not supported; use an explicit path")
-    machine = machine.lower()
     if machine == "local":
         return local_api.executeJobScript(
             script_body, job_run_dir, allow_unsafe, name=name
@@ -270,12 +350,13 @@ def executeBatchJobCompat(machine: str, script_body: str,
                 "node_count": nodes,
                 "processes_per_node": ranks_per_node,
                 "exclusive_node_use": exclusive,
-                "gpu_cores_per_process": gpus_per_rank,
             },
             "attributes": attributes,
             "pre_launch": f"cd {job_run_dir}\n" + script_body,
             "post_launch": None,
         }
+        if gpus_per_rank != 0:
+            spec["resources"]["gpu_cores_per_process"] = gpus_per_rank
         if launcher := machine_specification.get("launcher"):
             spec["launcher"] = launcher
     

@@ -107,13 +107,14 @@ class IRIQueryTests(unittest.TestCase):
         self.assertEqual(len(self.requests), 1)
         self.assertEqual(self.requests[0].url.params.get_list("capability"), ["cpu", "gpu"])
 
-    def test_project_queries_accept_implementation_and_preserve_account_suffix(self):
+    def test_project_queries_preserve_base_accounts_and_resolve_gpu_allocations(self):
+        """Discover unchanged base names while retaining suffixed-account allocation lookup."""
         self.response = lambda request: httpx.Response(200, json=(
             [{"name": "example", "id": "project-id"}]
             if request.url.path.endswith("/projects") else [{"entries": [{"allocation": 10}]}]
         ))
         self.assertEqual(resources.getUserAccountProjects(implementation="nersc"), ["example"])
-        self.assertEqual(resources.getUserAccountProjects("perlmutter"), ["example_g"])
+        self.assertEqual(resources.getUserAccountProjects("perlmutter"), ["example"])
         self.assertEqual(resources.getProjectAllocation(project_name="example", implementation="nersc"), [{"allocation": 10}])
         self.assertEqual(resources.getProjectAllocation("perlmutter", "example_g"), [{"allocation": 10}])
 
@@ -219,6 +220,7 @@ class IRIQueryTests(unittest.TestCase):
         self.assertEqual(len(attempts), 2)
 
     def test_compute_discovery_filters_inventory_and_reuses_cache(self):
+        """Cache discovered machines with no executable preparation policy inferred from inventory."""
         inventory = [
             {"id": "node-id", "name": "Node", "resource_type": "urn:doe-iri:resource:compute:node"},
             {"id": "gpu-id", "resource_type": "urn:doe-iri:resource:compute:gpu"},
@@ -241,8 +243,9 @@ class IRIQueryTests(unittest.TestCase):
             for machine in result["machines"].values():
                 self.assertEqual(set(machine), {
                     "iriapi_group", "iriapi_resource_name", "iriapi_resource_id",
-                    "mounted_filesystems", "queues",
+                    "mounted_filesystems", "queues", "prepare_compute_arguments",
                 })
+                self.assertIsNone(machine['prepare_compute_arguments'])
             self.assertEqual(IRI_IMPLEMENTATIONS["esnet"], result)
             self.assertEqual(MACHINE_IMPLEMENTATIONS["esnet_test-compute"], "esnet")
             self.assertEqual(discovery.loadCachedImplementation("esnet", result["api_base"], directory), result)

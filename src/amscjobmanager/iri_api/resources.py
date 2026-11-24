@@ -162,11 +162,10 @@ def getUserAccountProjects(machine=None, *, implementation=None):
     discovered names are appended without duplicates and retained in memory for
     this process. The user JSON is not modified. If discovery fails, use known
     names and log the failure; with no names, raise an error explaining the
-    accounts configuration. Perlmutter adds the GPU '_g' suffix when absent.
+    accounts configuration. Names are returned unchanged; Perlmutter's GPU
+    account suffix is applied only when preparing compute submissions.
     """
     implementation = resolveImplementation(machine=machine, implementation=implementation)
-    if machine is not None:
-        machine = machine.lower()
     discovery_supported = IRI_IMPLEMENTATIONS[implementation].get("supports_account_discovery", True)
     discovery_error = None
     if discovery_supported:
@@ -186,11 +185,7 @@ def getUserAccountProjects(machine=None, *, implementation=None):
             f"Set iri_implementations.{implementation}.accounts in your manager configuration "
             'to a list of account names, for example ["YOUR_PROJECT"].'
         ) from discovery_error
-    # Preserve manually supplied GPU account names without appending '_g' twice.
-    return list(dict.fromkeys(
-        name + "_g" if machine == "perlmutter" and not name.endswith("_g") else name
-        for name in accounts
-    ))
+    return accounts
 
 
 def getProjectAllocation(machine=None, project_name: str | None = None, *, implementation=None) -> List[dict]:

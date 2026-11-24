@@ -95,11 +95,11 @@ class IRIAccountTests(unittest.TestCase):
         state._implementation_accounts["nersc"] = ["manual"]
         self.assertEqual(resources.getUserAccountProjects(implementation="nersc"), ["manual"])
 
-    def test_perlmutter_account_suffix_is_applied_once_and_deduplicated(self):
-        """Manual GPU account names and discovered base names resolve consistently."""
+    def test_perlmutter_discovery_preserves_base_and_configured_account_names(self):
+        """Keep discovery names unchanged; GPU suffix preparation belongs to compute submission."""
         state._implementation_accounts["nersc"] = ["example_g", "other"]
         self.get.return_value = [{"name": "example", "id": "id-example"}]
-        self.assertEqual(resources.getUserAccountProjects("perlmutter"), ["example_g", "other_g"])
+        self.assertEqual(resources.getUserAccountProjects("perlmutter"), ["example_g", "other", "example"])
         self.assertEqual(resources.getUserProjectIDmap("perlmutter"), {"example": "id-example"})
 
     def test_configured_names_do_not_fabricate_ids_for_allocations(self):

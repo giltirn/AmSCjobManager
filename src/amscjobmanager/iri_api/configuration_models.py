@@ -4,7 +4,7 @@ import re
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator, model_validator
 
 
 class DiscoveredMachine(BaseModel):
@@ -15,6 +15,23 @@ class DiscoveredMachine(BaseModel):
     iriapi_resource_id: str | None = None
     mounted_filesystems: list[str] = Field(default_factory=list)
     queues: list[tuple[str, str]] = Field(default_factory=list)
+    prepare_compute_arguments: StrictStr | None = Field(default=None,
+        description='Trusted Python snippet modifying job_args before compute submission; machine is the normalized target name. None disables preparation.')
+
+    @field_validator('prepare_compute_arguments')
+    @classmethod
+    def validateComputeArgumentPreparation(cls, value: str | None) -> str | None:
+        """Check snippet syntax without executing it and return value unchanged.
+
+        cls is DiscoveredMachine; value (str | None) is trusted preparation code
+        or None to disable it. Invalid Python raises a configuration error.
+        """
+        if value is not None:
+            try:
+                compile(value, '<prepare_compute_arguments>', 'exec')
+            except SyntaxError as exc:
+                raise ValueError(f'Invalid prepare_compute_arguments: {exc}') from exc
+        return value
 
     @model_validator(mode="after")
     def _validate_resource_reference(self):

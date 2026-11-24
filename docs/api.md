@@ -225,6 +225,14 @@ Direct submissions are not added to WorkflowData. Use actions when the manager
 should own ordering, monitoring, and cancellation. See [transfers](transfers.md)
 for namespaces and staging.
 
+On Perlmutter, `gpus_per_rank=0` selects a CPU request and requires an account
+without a trailing `_g`; the IRI GPU resource field is omitted. Positive GPU
+counts accept accounts with or without `_g`, appending the suffix internally
+when missing. Account discovery returns the original names without adding it.
+This policy is supplied by the machine's
+[`prepare_compute_arguments` snippet](configuration.md#machine-specific-compute-argument-preparation)
+and applies to both IRI submission functions before sandbox checks and submission.
+
 ## Local write primitives
 
 `amscjobmanager.local_api` provides `localMkdir(path, create_parents=True,

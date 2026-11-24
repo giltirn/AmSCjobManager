@@ -126,7 +126,7 @@ class FunctionDefinition:
         return FunctionDescription(
             name=self.name, description=self.description,
             input_schema=input_model.model_json_schema(),
-            output_schema=result_model.model_json_schema(),
+            output_schema=result_model.model_json_schema(mode='serialization'),
             parameter_order=list(input_model.model_fields),
             read_only=self.read_only, idempotent=self.idempotent, destructive=self.destructive,
         )

@@ -46,8 +46,8 @@ class WorkflowStorageTests(unittest.TestCase):
         """
         expression = ['prepared', 'AND', ['prepared', 'OR', 'prepared']]
         stages = [APIAction(producer_key='prepared'),
-                  ExecuteJobComputeAction('local', '', '', '60', '/bin/true', [], '/tmp', 1, 0,
-                                          depends_on=expression, producer_key='computed', nodes=1),
+                  ExecuteJobComputeAction('local', '', '', '60', '/bin/true', [], 1, 0,
+                                          depends_on=expression, producer_key='computed', rundir='/tmp', nodes=1),
                   GlobusTransfer('dest', '/output', 'source', '/input', depends_on='computed')]
         workflow_id = self.workflows.enqueueWorkflow(stages)
         with self.workflows.conn as conn:

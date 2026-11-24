@@ -573,15 +573,50 @@ field descriptions are available through generated command help.
 Use `machine` and `rundir` from a failed action to locate its remote logs;
 IRI compute submissions normally write `run.log` and `err.log` in that directory.
 `rundir` is the stored path on the target machine, without resolving it against
-the client or server host's filesystem. It is `null` for custom compute actions
-that do not define a run directory. Both built-in compute forms provide it.
-The listing obtains its details through the compute manager's Python
-`getActionInfo(action_id)` method. That Python method additionally includes all
-declared compute fields, including scripts, arguments, launch hooks, and dependency
-metadata; the MCP/CLI listing selects only its documented summary fields.
+the client or server host's filesystem. Every compute action inherits its required
+run directory from `ComputeActionBase`. The listing obtains its fields through
+the compute manager's Python `getActionSummary(action_id)` method, selecting
+only its documented fields. Use `get_action_info` for complete definitions,
+including scripts, arguments, launch hooks, and dependency metadata.
 
 For the full wallet-blocked inspection and recharge procedure, see
 [finding actions waiting for funds](compute_wallets.md#finding-actions-waiting-for-funds).
+
+## Complete action details
+
+Use `get_action_info` to inspect any global action ID, including a future stage
+that has no execution-manager record:
+
+```bash
+python utilities/manager_client.py get_action_info --action-id 42
+python utilities/manager_client.py -h get_action_info
+```
+
+The result contains `action_id`, `workflow_id`, zero-based `workflow_stage`,
+`action_class`, `action_type`, `action_status`, `definition`, and `execution`.
+`definition` includes every declared field of the compute, transfer or API action:
+scripts, arguments, launch hooks, paths, operation contents, and dependency metadata.
+Paths retain stored `<WORKFLOWID>` placeholders. Binary content is represented as
+`{"base64": "..."}` in JSON. These full contents are visible to connected clients.
+
+`execution` contains the manager's recorded provider IDs/statuses, timestamps,
+submission diagnostics or API-operation checkpoint/error as applicable.
+Its `execution_type` discriminator selects a registered manager-owned schema:
+`async` for compute/transfer execution, or `api` for API sequences. It is
+`null` before the action has a manager record. `api_key` means a provider job/task
+ID, not an authentication token. Timestamps are Unix seconds and `next_operation`
+is zero-based. The top-level action status comes from the manager when it has a
+record, otherwise from the workflow's queued action. Inspection never polls a
+provider or starts work. An unknown ID returns `action_not_found`.
+
+Tool discovery advertises the registered definition variants as a discriminated
+union selected by `type`, with nested built-in and registered API-operation schemas.
+The execution variants are also registered and advertised directly by the same
+`ActionInfo` model used by Python; there is no intermediate response subclass.
+Python uses `WorkflowData.getActionDetails(action_id)`; curated
+`getActionSummary()` dictionaries are not exposed through MCP. Unregistered custom action classes return
+`unsupported_action_schema`; an unregistered execution model returns
+`unsupported_execution_schema`. Python inspection remains available independently.
 
 ## Compute wallets
 

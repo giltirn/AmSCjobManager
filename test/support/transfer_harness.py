@@ -78,7 +78,7 @@ class HarnessGlobusTransfer(TransferActionBase):
         """
         return self.harness.submit(name)
 
-    def getInfo(self):
+    def getActionSummary(self):
         """Return an empty metadata dict; take no arguments and perform no remote work."""
         return {}
 

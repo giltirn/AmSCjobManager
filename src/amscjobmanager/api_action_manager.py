@@ -1,12 +1,29 @@
 """Durable execution of synchronous API operation sequences."""
 
 import time
+from typing import Literal
 
 from .action_manager import ActionManager, ActionStatus, SimulatedCrash, initializeActionStatusViews, _ser, _unser
 from .api_actions import APIAction
+from .action_info import ActionExecutionDetails, ManagedActionDetails, registerActionExecutionSchema
 from .logging import wfmanLog
 from .database import DatabaseClosed, LockedConnection
 from .workers import Workers, WorkerInterrupted, checkForThreadCurrentWorkerInterruption
+
+
+@registerActionExecutionSchema
+class APIActionExecutionDetails(ActionExecutionDetails):
+    """Manager-owned API sequence checkpoint and diagnostic.
+
+    execution_type ('api') identifies this schema. next_operation is the
+    zero-based index to execute next, equal to the operation count on completion.
+    error is the retained diagnostic or None. Other fields inherit the common
+    execution identity/status contract.
+    """
+
+    execution_type: Literal['api'] = 'api'
+    next_operation: int
+    error: str | None
 
 
 class APIActions(ActionManager):
@@ -58,6 +75,7 @@ class APIActions(ActionManager):
         with self.conn as conn:
             if self.hasAction(action_id):
                 return False
+            action = self.validateAction(action)
             conn.execute('INSERT INTO api_actions '
                          '(action_id, workflow_id, details, action_status, last_update) VALUES (?, ?, ?, ?, ?)',
                          (action_id, workflow_id, _ser(action), status.name, int(time.time())))
@@ -221,16 +239,22 @@ class APIActions(ActionManager):
         """Take no arguments; return [] because API sequences never enter the LIVE group."""
         return []
 
-    def getActionInfo(self, action_id: int) -> dict:
-        """Return progress/details for positive integer action_id; raise ValueError if unknown.
+    def getActionDetails(self, action_id: int) -> ManagedActionDetails:
+        """Read a complete API sequence and its recorded operation checkpoint.
 
-        The dictionary includes workflow_id (int), api_key/api_status (both None),
-        next_operation (zero-based int, equal to operation_count on completion),
-        operation_count (int), operations (list[str] names), and error (str | None).
+        action_id (positive int) is the global action database ID. Return
+        ManagedActionDetails with the validated APIAction dataclass and
+        APIActionExecutionDetails: action/workflow IDs, class/status names,
+        last_update (Unix seconds), next_operation (zero-based next operation,
+        equal to the operation count on completion), error (str | None), and
+        api_key/api_status (both None). Unknown IDs raise ValueError. No work
+        executes; callers supply any running WorkflowManager lock.
         """
         with self.conn as conn:
             row = conn.execute('SELECT * FROM api_actions WHERE action_id = ?', (action_id,)).fetchone()
-        if row is None:
-            raise ValueError(f'Unknown action_id: {action_id}')
-        return dict(_unser(row['details']).getInfo(), workflow_id=row['workflow_id'], api_key=None,
-                    api_status=None, next_operation=row['next_operation'], error=row['error'])
+            if row is None:
+                raise ValueError(f'Unknown action_id: {action_id}')
+            action = _unser(row['details'])
+            return ManagedActionDetails(definition=action.getActionDetails(),
+                execution=APIActionExecutionDetails.model_validate(dict(row, action_type=type(action).__name__,
+                                                                         api_key=None, api_status=None)))

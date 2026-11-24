@@ -1,5 +1,6 @@
 from pathlib import Path
 import sqlite3
+from pydantic import BaseModel, Field
 from .actions_base import ActionClass, actionClass, evaluateDependencies
 from .globus_transfer_action import GlobusDataTransfers
 from .compute_action_manager import ComputeActions
@@ -8,7 +9,8 @@ from .database import LockedConnection
 from .action_manager import ActionManager, ActionStatus, ActionStatusGroup, SimulatedCrash, initializeActionStatusViews, _ser, _unser
 from .logging import wfmanLog
 from .globals import addSandboxDirs, getSandboxDirs, removeSandboxDirs
-from .manager_functions import EmptyFunctionResult, FunctionDefinition, FunctionError
+from .manager_functions import EmptyFunctionResult, FunctionArguments, FunctionDefinition, FunctionError
+from .action_info import ActionInfo, hasActionSchema, hasActionExecutionSchema
 from .manager_models import (
     ListWorkflowArguments, MachineFilter, SandboxArguments, SandboxDirectoryListing,
     SubmitWorkflowArguments, WorkflowIdArguments, WorkflowListing, WorkflowReceipt, WorkflowSummary,
@@ -17,6 +19,19 @@ from .manager_models import (
 import time
 import json
 from typing import Tuple
+
+
+class ActionInfoArguments(FunctionArguments):
+    """action_id (positive strict int) selects a global action database record."""
+
+    action_id: int = Field(gt=0, strict=True, description='Global action database ID, not a workflow ID or stage index.')
+
+
+class ActionInfoResult(BaseModel):
+    """result (ActionInfo) wraps one recorded action for the MCP/CLI response envelope."""
+
+    result: ActionInfo = Field(description='Recorded details for one queued, executing or historical action.')
+
 
 class WorkflowData:
     """Submit, track and progress workflows backed by a database.
@@ -131,6 +146,25 @@ class WorkflowData:
         output models. The caller supplies any required WorkflowManager lock;
         discovery does not execute operations.
         """
+        def _get_action_info(workflows: WorkflowData, args: ActionInfoArguments) -> ActionInfoResult:
+            """Inspect args.action_id (global int) through workflows (WorkflowData).
+
+            Return ActionInfoResult containing the same ActionInfo instance without provider polls.
+            The caller supplies the workflow-manager lock. Missing IDs and
+            definitions without an advertised schema produce public errors.
+            """
+            try:
+                info = workflows.getActionDetails(args.action_id)
+            except ValueError as exc:
+                raise FunctionError('action_not_found', str(exc)) from exc
+            if not hasActionSchema(type(info.definition)):
+                raise FunctionError('unsupported_action_schema',
+                                    f"No inspection schema registered for {info.action_type}")
+            if info.execution is not None and not hasActionExecutionSchema(type(info.execution)):
+                raise FunctionError('unsupported_execution_schema',
+                                    f'No inspection schema registered for {type(info.execution).__name__}')
+            return ActionInfoResult(result=info)
+
         def _submit_workflow(workflows: WorkflowData, args: SubmitWorkflowArguments) -> WorkflowReceipt:
             """Submit args (SubmitWorkflowArguments) through workflows (WorkflowData).
 
@@ -211,12 +245,60 @@ class WorkflowData:
             ] for group in groups])
 
         return (
+            FunctionDefinition('get_action_info', 'Read a complete action definition and recorded execution details by global action_id, including pending stages. Includes scripts and arguments; does not poll providers.', _get_action_info, read_only=True, idempotent=True),
             FunctionDefinition('submit_workflow', 'Persist an ordered workflow for background execution, or retrieve a keyed submission.', _submit_workflow),
             FunctionDefinition('cancel_workflow', 'Request workflow cancellation, including its current compute or transfer job.', _cancel_workflow, idempotent=True),
             FunctionDefinition('list_workflows', 'List all workflows, or select one by its positive workflow_id.', _list_workflows, read_only=True, idempotent=True),
             FunctionDefinition('list_workflow_dependency_groups', 'List connected workflow dependency groups, or the full group containing one workflow_id. Includes all declared AND/OR alternatives, future stages and historical workflows; reads recorded state without polling.', _list_dependency_groups, read_only=True, idempotent=True),
             FunctionDefinition('list_sandbox_directories', 'List registered sandbox directories for all machines or one selected machine.', _list_sandboxes, read_only=True, idempotent=True),
         )
+
+    def getActionSummary(self, action_id: int) -> dict:
+        """Read curated action information alongside its identity and execution state.
+
+        action_id (positive int) is a global database ID. Return a dictionary
+        with identity/status/stage fields, summary (the action's curated dict),
+        and execution (recorded field dict or None before manager registration).
+        Unknown IDs raise ValueError. This Python-only query does not poll or
+        start work; callers supply any running WorkflowManager lock.
+        """
+        details = self.getActionDetails(action_id)
+        return dict(details.model_dump(exclude={'definition'}),
+                    summary=details.definition.getActionSummary())
+
+    def getActionDetails(self, action_id: int) -> ActionInfo:
+        """Read a complete action definition and recorded state as a Pydantic model.
+
+        action_id (positive int) is the global action database ID, not a workflow
+        ID or list position. Return ActionInfo: action_id/workflow_id (int),
+        workflow_stage (zero-based int), action_class/action_type (str),
+        action_status (ActionStatus name), definition (concrete Pydantic action
+        dataclass), and execution (manager-owned Pydantic model, or None before
+        registration). Stored paths remain unexpanded. Manager status takes
+        precedence over the workflow's copied status. Unknown IDs raise
+        ValueError. Do not poll or change records; callers supply any running
+        WorkflowManager lock. Returned models are detached from stored state.
+        """
+        with self.conn as conn:
+            # All queued stages have definitions, even before an execution
+            # manager has created its own record for the action.
+            row = conn.execute('SELECT * FROM actions WHERE action_id = ?', (action_id,)).fetchone()
+            if row is None:
+                raise ValueError(f'Unknown action_id: {action_id}')
+            action = _unser(row['details']).getActionDetails()
+
+            # Managers own execution state and return typed snapshots through
+            # their public interface. Inspection never initiates remote polling.
+            manager = self.getManager(ActionClass[row['action_class']])
+            execution = None
+            status = row['action_status']
+            if manager.hasAction(action_id):
+                execution = manager.getActionDetails(action_id).execution
+                status = execution.action_status
+            return ActionInfo(action_id=row['action_id'], workflow_id=row['workflow_id'],
+                              workflow_stage=row['workflow_stage'], action_class=row['action_class'],
+                              action_type=row['action_type'], action_status=status,
+                              definition=action, execution=execution)
 
     def getAdminFunctions(self) -> tuple[FunctionDefinition, ...]:
         """Describe privileged sandbox administration through annotated local callables.
@@ -290,7 +372,9 @@ class WorkflowData:
         Dependency keys must already exist in earlier submissions or earlier
         stages of this workflow. Required canceled producers are rejected, while
         successful producers and noncanceled OR alternatives remain valid. A failed
-        validation rolls back the whole chain. Use WorkflowManager's lock while running.
+        validation rolls back the whole chain. Each manager validates its action
+        before any workflow/action records are created. Use WorkflowManager's
+        lock while running.
         """
         if submission_key is not None and not isinstance(submission_key, str):
             raise TypeError('submission_key must be a string or None')
@@ -306,6 +390,13 @@ class WorkflowData:
             if not isinstance(workflow, list):
                 workflow = [workflow]
             assert len(workflow) > 0
+
+            # Let each owning manager validate its stages before persistence;
+            # retain the validated instances without knowing action-specific rules.
+            workflow = [self.getManager(actionClass(action)).validateAction(action) for action in workflow]
+
+            # Persist the validated chain atomically, including dependency checks
+            # against producers inserted earlier in this transaction.
             now = int(time.time())
             workflow_id = conn.execute(
                 'INSERT INTO workflows(workflow_group, submission_key, workflow_stage, workflow_status, last_status_change) '

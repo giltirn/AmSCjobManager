@@ -3,6 +3,7 @@ from pydantic import ConfigDict, StrictStr
 from pydantic.dataclasses import dataclass
 from typing import Literal
 from .actions_base import replaceWorkflowIdSubstring, TransferActionBase
+from .action_info import registerActionSchema
 from .api_general import (
     cancelGlobusTransfer, findGlobusTransferByLabel, globusCopy,
     globusTransferStatus,
@@ -11,6 +12,7 @@ from .action_manager import ActionStatus
 from .async_action_manager import AsyncActionManager
 import sqlite3
 
+@registerActionSchema
 @dataclass(config=ConfigDict(extra="forbid"))
 class GlobusTransfer(TransferActionBase):
     """Transfer between collections, using Globus-visible paths by default.
@@ -46,11 +48,14 @@ class GlobusTransfer(TransferActionBase):
                           allow_unsafe=False, block_until_complete=False, label=name,
                           source_path_type=self.source_path_type, dest_path_type=self.dest_path_type)
 
-    def getInfo(self)->dict:
+    def getActionSummary(self)->dict:
+        """Return curated origin/destination endpoint:path summaries.
+
+        Take no arguments; return dict with origin/destination (str), retaining
+        unexpanded workflow placeholders. No API calls occur.
         """
-        Return the transfer information in a common dictionary format with entries {"origin", "destination"}
-        """
-        return { "origin" : f"{self.source_endpoint}:{self.source_path}",  "destination" : f"{self.dest_endpoint}:{self.dest_path}" }
+        return dict(origin=f'{self.source_endpoint}:{self.source_path}',
+                    destination=f'{self.dest_endpoint}:{self.dest_path}')
 
 class GlobusDataTransfers(AsyncActionManager):
     """Action manager for Globus transfers"""

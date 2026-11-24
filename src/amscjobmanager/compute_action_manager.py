@@ -82,8 +82,8 @@ class ComputeActionSummary(BaseModel):
     a credential) and provider status or manager reason; None means not recorded.
     nodes (int), time (str, requested walltime seconds), account/queue (str) are
     common request fields; empty account/queue may be valid for local execution.
-    rundir (str | None) is the stored target-machine run directory; None means
-    a custom action does not define one. Remote paths are not resolved locally.
+    rundir (str) is the stored target-machine run directory, inherited by every
+    compute action. Remote paths are not resolved locally.
     last_update/last_submission_attempt (int Unix seconds; latter nullable) are
     manager timestamps. submission_attempts (int) counts attempted API submissions;
     last_submission_error (str | None) is its most recent recorded diagnostic.
@@ -92,7 +92,7 @@ class ComputeActionSummary(BaseModel):
     action_id: int = Field(description='Positive global action database ID; not a workflow ID or stage/list position.')
     workflow_id: int = Field(description='Positive database ID of the owning workflow.')
     machine: str = Field(description='Target machine as recorded on the action.')
-    rundir: str | None = Field(default=None, description='Stored run directory on the target machine, without local path normalization; null for custom actions that do not define one.')
+    rundir: str = Field(description='Stored run directory on the target machine, without local path normalization.')
     action_type: str = Field(description='Stored compute definition class name, for example ExecuteJobComputeAction.')
     action_status: ComputeActionStatusName = Field(description='Recorded ActionStatus name; SCHEDULING includes wallet waits, ACTIVE includes provider-queued work.')
     api_key: str | None = Field(description='Recorded provider job identifier, not an authentication token; null before an ID is recovered or accepted.')
@@ -219,9 +219,9 @@ class ComputeActions(AsyncActionManager):
             rows = conn.execute(query, parameters).fetchall()
             # The shared connection lock is reentrant. Hold it across selection
             # and detail reads so workers cannot change statuses after filtering.
-            # getActionInfo supplies all metadata; the public schema keeps custom
-            # fields and executable/script contents out of listing responses.
-            summaries = [ComputeActionSummary.model_validate(self.getActionInfo(row['action_id'])) for row in rows]
+            # The common compute summary includes the run directory; select
+            # only the listing schema's documented fields from each summary.
+            summaries = [ComputeActionSummary.model_validate(self.getActionSummary(row['action_id'])) for row in rows]
         return ComputeActionListing(result=summaries)
 
     def getAdminFunctions(self) -> tuple[FunctionDefinition, ...]:

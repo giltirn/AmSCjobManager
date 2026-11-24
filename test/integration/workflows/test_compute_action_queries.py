@@ -9,7 +9,7 @@ from dataclasses import fields
 import unittest
 from unittest.mock import call, patch
 
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 from pydantic.dataclasses import dataclass
 
 from support.action_manager_helpers import DirectComputeActions
@@ -24,11 +24,11 @@ from amscjobmanager.server.functions import FunctionRegistry
 
 @dataclass
 class DescribedComputeAction(ComputeActionBase):
-    """Custom compute definition extending standard metadata without defining a run directory."""
+    """Custom compute definition inheriting the common run directory and resource fields."""
 
-    def getInfo(self) -> dict:
+    def getActionSummary(self) -> dict:
         """Return the base compute metadata plus custom_detail (str); take no arguments."""
-        return dict(super().getInfo(), custom_detail='custom metadata')
+        return dict(super().getActionSummary(), custom_detail='custom metadata')
 
 
 class ComputeActionQueryTests(unittest.TestCase):
@@ -98,8 +98,8 @@ class ComputeActionQueryTests(unittest.TestCase):
         self.assertNotIn('private', self.computes.listActiveAndPastComputeActions().model_dump_json())
         self.assertNotIn('/secret/program', self.computes.listActiveAndPastComputeActions().model_dump_json())
 
-    def test_listing_delegates_filtered_ids_to_shared_action_details(self):
-        """Use getActionInfo for both compute forms, selecting safe fields for the public summary.
+    def test_listing_delegates_filtered_ids_to_shared_action_summaries(self):
+        """Use curated summaries for both compute forms, selecting documented listing fields.
 
         Queue future stages and a nonmatching ACTIVE record to ensure only
         matching execution records are inspected, in action-ID order.
@@ -110,14 +110,14 @@ class ComputeActionQueryTests(unittest.TestCase):
             script_body='private script', rundir='/remote/batch/run', ranks_per_node=1, gpus_per_rank=0)
         _, batch_id = self.record(batch, ActionStatus.FAILED, 'failed')
         self.record(self.action, ActionStatus.ACTIVE, 'active')
-        with patch.object(self.computes, 'getActionInfo', wraps=self.computes.getActionInfo) as details:
+        with patch.object(self.computes, 'getActionSummary', wraps=self.computes.getActionSummary) as details:
             listing = self.computes.listActiveAndPastComputeActions(ComputeActionFilter(statuses=['FAILED']))
             self.assertEqual(details.call_args_list, [call(executable_id), call(batch_id)])
             details.reset_mock()
             self.assertEqual(self.computes.listActiveAndPastComputeActions(ComputeActionFilter(statuses=[])).result, [])
             details.assert_not_called()
         for result in listing.result:
-            info = self.computes.getActionInfo(result.action_id)
+            info = self.computes.getActionSummary(result.action_id)
             self.assertEqual({key: info[key] for key in result.model_dump()}, result.model_dump())
             self.assertEqual(info['action_status'], 'FAILED')
             self.assertEqual(info['api_key'], 'provider-id')
@@ -127,32 +127,34 @@ class ComputeActionQueryTests(unittest.TestCase):
             self.assertIsInstance(info['last_update'], int)
             self.assertNotIn('details', info)
         for action, action_id in ((self.action, executable_id), (batch, batch_id)):
-            info = self.computes.getActionInfo(action_id)
             expected = {field.name: getattr(action, field.name) for field in fields(action)}
-            self.assertEqual(action._getDetailedActionInfo(), expected)
-            self.assertEqual(action.getInfo(), expected)
-            self.assertTrue(expected.items() <= info.items())
+            self.assertIs(action.getActionDetails(), action)
+            self.assertEqual(self.computes.getActionDetails(action_id).definition, action)
+            self.assertEqual(TypeAdapter(type(action)).dump_python(action.getActionDetails()), expected)
+            self.assertEqual(action.getActionSummary(), {'machine': action.machine, 'account': action.account,
+                'queue': action.queue, 'time': action.time, 'nodes': action.nodes, 'rundir': action.rundir})
         self.assertNotIn('private', listing.model_dump_json())
         self.assertNotIn('/secret/program', listing.model_dump_json())
         self.assertEqual([result.rundir for result in listing.result], ['/tmp/run', '/remote/batch/run'])
 
-    def test_custom_metadata_and_missing_run_directory_preserve_extension_contract(self):
-        """Keep an existing getInfo override working without the new hook or a run-directory field."""
-        action = DescribedComputeAction(machine='custom', account='project', queue='', time='30', nodes=1)
+    def test_custom_metadata_and_inherited_run_directory_preserve_extension_contract(self):
+        """Expose inherited run directories while keeping custom summary fields out of listings."""
+        action = DescribedComputeAction(machine='custom', account='project', queue='', time='30',
+                                       nodes=1, rundir='/custom/run')
         workflow_id, action_id = self.record(action, ActionStatus.SCHEDULING, 'INSUFFICIENT_WALLET_BALANCE')
-        info = self.computes.getActionInfo(action_id)
+        info = self.computes.getActionSummary(action_id)
         self.assertEqual(info['custom_detail'], 'custom metadata')
         self.assertEqual(info['workflow_id'], workflow_id)
         self.assertEqual(info['account'], 'project')
-        self.assertNotIn('rundir', info)
+        self.assertEqual(info['rundir'], '/custom/run')
         self.assertIsNone(info['api_key'])
         self.assertIsNone(info['last_submission_attempt'])
         result = self.computes.listActiveAndPastComputeActions().result[0]
-        self.assertIsNone(result.rundir)
+        self.assertEqual(result.rundir, '/custom/run')
         self.assertNotIn('custom_detail', result.model_dump())
-        # Existing callers constructing summaries without the newly added
-        # optional metadata retain a valid model and receive a null run directory.
-        self.assertIsNone(type(result).model_validate(result.model_dump(exclude={'rundir'})).rundir)
+        # A run directory is now required by the shared base and public schema.
+        with self.assertRaises(ValidationError):
+            type(result).model_validate(result.model_dump(exclude={'rundir'}))
 
     def test_transfer_information_retains_endpoints_and_gains_recorded_metadata(self):
         """Enrich generic asynchronous details without changing the transfer's original path description."""
@@ -161,7 +163,7 @@ class ComputeActionQueryTests(unittest.TestCase):
         action_id = self.workflows.workflowState(workflow_id)['head_action_id']
         transfers = self.workflows.getManager(ActionClass.TRANSFER)
         transfers._recordSchedulingIntentIfNew(action, workflow_id, action_id)
-        info = transfers.getActionInfo(action_id)
+        info = transfers.getActionSummary(action_id)
         self.assertEqual(info['origin'], 'source:/in/<WORKFLOWID>')
         self.assertEqual(info['destination'], 'destination:/out/<WORKFLOWID>')
         self.assertEqual(info['workflow_id'], workflow_id)
@@ -176,7 +178,7 @@ class ComputeActionQueryTests(unittest.TestCase):
     def test_unknown_action_id_has_a_clear_error(self):
         """Report a missing execution record as ValueError, without requesting provider state."""
         with self.assertRaisesRegex(ValueError, 'Unknown action_id: 999'):
-            self.computes.getActionInfo(999)
+            self.computes.getActionSummary(999)
 
     def test_filters_combine_using_and_and_statuses_use_or(self):
         """Match wallet waits and provider statuses with exact casing, IDs, and machine normalization."""
@@ -209,7 +211,7 @@ class ComputeActionQueryTests(unittest.TestCase):
              patch.object(self.computes, '_reconcileScheduledAction', side_effect=AssertionError('Inspection submitted')), \
              patch.object(self.workflows, 'progressActiveState', side_effect=AssertionError('Inspection progressed')):
             result = self.computes.listActiveAndPastComputeActions(ComputeActionFilter(action_id=action_id))
-            info = self.computes.getActionInfo(action_id)
+            info = self.computes.getActionSummary(action_id)
         self.assertEqual(result.result[0].api_status, 'queued')
         self.assertEqual(result.result[0].last_submission_attempt, 1234)
         self.assertEqual(result.result[0].submission_attempts, 1)

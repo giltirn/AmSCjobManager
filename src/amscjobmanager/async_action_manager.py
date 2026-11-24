@@ -2,10 +2,28 @@
 
 import math
 import time
+from typing import Literal
 from .action_manager import ActionManager, ActionStatus, ActionStatusGroup, SimulatedCrash, initializeActionStatusViews, _ser, _unser
+from .action_info import ActionExecutionDetails, ManagedActionDetails, registerActionExecutionSchema
 from .logging import wfmanLog
 from .database import DatabaseClosed, LockedConnection
 from .workers import Workers, WorkerInterrupted, checkForThreadCurrentWorkerInterruption, sleepCurrentThreadWorker
+
+
+@registerActionExecutionSchema
+class AsyncActionExecutionDetails(ActionExecutionDetails):
+    """Manager-owned submission diagnostics for asynchronous compute/transfer actions.
+
+    execution_type ('async') identifies this schema. submission_attempts counts
+    attempted submissions; last_submission_attempt is Unix seconds or None before
+    an attempt; last_submission_error is the latest diagnostic or None. Other
+    fields inherit the common execution identity/status contract.
+    """
+
+    execution_type: Literal['async'] = 'async'
+    submission_attempts: int
+    last_submission_attempt: int | None
+    last_submission_error: str | None
 
 
 class AsyncActionManager(ActionManager):
@@ -161,6 +179,7 @@ class AsyncActionManager(ActionManager):
             if existing is not None:
                 return existing["action_id"]
 
+            action = self.validateAction(action)
             conn.execute(
                 f"INSERT INTO {self.table_name}(action_id, machine, details, api_key, api_status, action_status, last_update, workflow_id) VALUES (?,?,?,?,?,?,?,?)",
                 (
@@ -642,7 +661,7 @@ class AsyncActionManager(ActionManager):
 
         Take no arguments. Return list[dict] with workflow_id (int workflow ID),
         api_key (str | None provider ID), api_status (str | None raw state),
-        and the action definition's getInfo fields.
+        and the action definition's getActionSummary fields.
         """
         out = []
         with self.conn as conn:
@@ -650,43 +669,27 @@ class AsyncActionManager(ActionManager):
                                    "(SELECT action_status FROM action_status_groups WHERE group_name = 'LIVE')").fetchall()
             for entry in entries:
                 action = _unser(entry['details'])
-                dc = action.getInfo()
+                dc = action.getActionSummary()
                 dc['workflow_id'] = entry['workflow_id']
                 dc['api_key'] = entry['api_key']
                 dc['api_status'] = entry['api_status']
                 out.append(dc)
         return out
 
-    def getActionInfo(self, action_id: int) -> dict:
-        """Read action-defined metadata and its recorded execution state without polling.
+    def getActionDetails(self, action_id: int) -> ManagedActionDetails:
+        """Read a complete asynchronous action and its recorded submission/polling state.
 
-        action_id (positive int) is the global action database ID, not a workflow
-        ID or stage index. Unknown IDs raise ValueError. Return a new dict merging
-        the definition's getInfo fields with these manager-owned fields:
-            action_id/workflow_id (int): Independent action/workflow database IDs.
-            action_type (str): Stored definition class name.
-            action_status (str): Recorded ActionStatus name.
-            api_key/api_status (str | None): Provider ID (not an authentication
-                token) and provider status or manager reason; None means unknown.
-            last_update (int): Manager timestamp in whole Unix seconds.
-            submission_attempts (int): Attempted API submissions.
-            last_submission_attempt (int | None): Last attempt in whole Unix
-                seconds, or None if no attempt is recorded.
-            last_submission_error (str | None): Latest recorded diagnostic,
-                or None if none is retained.
-        Manager fields take precedence over definition fields with those names.
-        No records change. Use the WorkflowManager lock while it runs.
+        action_id (positive int) is the global database ID. Return
+        ManagedActionDetails with the concrete Pydantic action definition and
+        AsyncActionExecutionDetails: independent action/workflow IDs, class/status
+        names, provider ID/status, Unix timestamps, submission attempt count and
+        diagnostic. Unknown IDs raise ValueError. No records change or API calls
+        occur; use the WorkflowManager lock while it runs.
         """
         with self.conn as conn:
-            # Read the complete owned record once, then combine its execution
-            # metadata with the definition's public description, without blobs.
             entry = conn.execute(f'SELECT * FROM {self.table_name} WHERE action_id = ?', (action_id,)).fetchone()
             if entry is None:
                 raise ValueError(f'Unknown action_id: {action_id}')
             action = _unser(entry['details'])
-            return dict(action.getInfo(), action_id=entry['action_id'], workflow_id=entry['workflow_id'],
-                        action_type=type(action).__name__, action_status=entry['action_status'],
-                        api_key=entry['api_key'], api_status=entry['api_status'], last_update=entry['last_update'],
-                        submission_attempts=entry['submission_attempts'],
-                        last_submission_attempt=entry['last_submission_attempt'],
-                        last_submission_error=entry['last_submission_error'])
+            return ManagedActionDetails(definition=action.getActionDetails(),
+                execution=AsyncActionExecutionDetails.model_validate(dict(entry, action_type=type(action).__name__)))

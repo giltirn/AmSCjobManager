@@ -99,6 +99,25 @@ class ActionDefinition:
     depends_on: DependencyCondition | None = field(default=None, kw_only=True)
     producer_key: StrictStr | None = field(default=None, kw_only=True)
 
+    def getActionDetails(self):
+        """Return this Pydantic dataclass instance with all declared action fields.
+
+        Take no arguments; return self without copying or executing operations.
+        Pydantic derives validation, serialization and JSON Schema from the
+        concrete class, including nested API operations. Paths stay unexpanded.
+        """
+        return self
+
+    def getActionSummary(self) -> dict:
+        """Return a curated description of the action without performing operations.
+
+        Take no arguments. Derived classes return dict[str, object] containing
+        their chosen action fields, without manager-owned execution state.
+        Implementations document their own keys; no common field names are
+        required. Do not change stored state or perform API calls.
+        """
+        raise NotImplementedError("Derived class must implement getActionSummary")
+
 
 @dataclass(config=ConfigDict(extra="forbid"))
 class TransferActionBase(ActionDefinition):
@@ -111,12 +130,6 @@ class TransferActionBase(ActionDefinition):
         Transfer submission then relies on the normal API error handling.
         """
         return None
-
-    def getInfo(self)->dict:
-        """
-        Return the transfer information in a common dictionary format with entries {"origin", "destination"}
-        """
-        raise NotImplementedError("Derived class must implement getInfo")
 
     def initiateAction(self, workflow_id, name: str | None = None)->str:
         """Submit a transfer and return its provider task identifier (str).
@@ -134,6 +147,8 @@ class ComputeActionBase(ActionDefinition):
     machine (str) selects a configured target or local; account/queue (str)
     select the project and scheduler queue. time (str) is walltime in seconds.
     nodes (positive int, keyword-only) is the requested compute-node count.
+    rundir (str, keyword-only) is the target-machine working directory, inside
+    a configured sandbox; stored workflow placeholders remain unexpanded.
     Subclasses define execution fields and may implement provider operations.
     """
 
@@ -142,6 +157,7 @@ class ComputeActionBase(ActionDefinition):
     queue : StrictStr
     time : StrictStr
     nodes: Annotated[int, Field(strict=True, ge=1, description="Number of compute nodes; local requires one.")] = field(kw_only=True)
+    rundir: Annotated[StrictStr, Field(description="Target working directory inside a configured sandbox.")] = field(kw_only=True)
 
     def queryResourceStatus(self) -> bool:
         """Return whether this action's compute resource reports being up.
@@ -153,30 +169,15 @@ class ComputeActionBase(ActionDefinition):
 
         return queryMachineStatus(self.machine)
 
-    def getInfo(self)->dict:
-        """Return common compute metadata merged with the concrete action's fields.
+    def getActionSummary(self)->dict:
+        """Return curated common compute resource information without inspecting derived fields.
 
-        Take no arguments. Return dict with machine/account/queue/time (str,
-        walltime in seconds), nodes (positive int), and all fields returned by
-        _getDetailedActionInfo(). Built-in actions include rundir, execution
-        parameters, dependency metadata, and scripts/arguments/hooks where
-        applicable. Stored paths are not normalized locally. No API calls occur.
+        Take no arguments. Return dict with machine/account/queue/time/rundir
+        (str; time is walltime in seconds) and nodes (positive int). No API calls occur and
+        the returned dictionary does not include scripts or execution options.
         """
-        info = {"machine": self.machine, "account": self.account, "queue": self.queue,
-                "time": self.time, "nodes": self.nodes}
-        info.update(self._getDetailedActionInfo())
-        return info
-
-    def _getDetailedActionInfo(self) -> dict:
-        """Supply concrete-action fields to append to the common compute description.
-
-        Take no arguments. Derived implementations return dict[str, object]
-        containing all declared fields in their Python representation, including
-        common fields and optional values. The default empty dict preserves
-        common metadata for custom actions without this hook. Perform no API
-        calls or path probes.
-        """
-        return {}
+        return {"machine": self.machine, "account": self.account, "queue": self.queue,
+                "time": self.time, "nodes": self.nodes, "rundir": self.rundir}
 
     def initiateAction(self, workflow_id, name: str | None = None)->str:
         """Submit a compute job and return its provider job identifier (str).

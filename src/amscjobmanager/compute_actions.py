@@ -1,10 +1,12 @@
 from .actions_base import ComputeActionBase
+from .action_info import registerActionSchema
 from dataclasses import field
-from pydantic import ConfigDict, Field, StrictBool, StrictStr, TypeAdapter
+from pydantic import ConfigDict, Field, StrictBool, StrictStr
 from pydantic.dataclasses import dataclass
 from typing import Annotated, List, Literal
 from .api_general import executeBatchJobCompat, executeJob
 
+@registerActionSchema
 @dataclass(config=ConfigDict(extra="forbid"))
 class ExecuteBatchScriptComputeAction(ComputeActionBase):
     """Run a batch-script stage with checked working-directory API access.
@@ -17,20 +19,10 @@ class ExecuteBatchScriptComputeAction(ComputeActionBase):
     """
 
     script_body: StrictStr
-    rundir: Annotated[StrictStr, Field(description="Target working directory inside a configured sandbox.")]
     ranks_per_node: Annotated[int, Field(strict=True, ge=1, description="MPI ranks per node.")]
     gpus_per_rank: Annotated[int, Field(strict=True, ge=0, description="GPUs per MPI rank.")]
     exclusive: StrictBool = True
     type: Literal["batch_script"] = field(default="batch_script", kw_only=True)
-
-    def _getDetailedActionInfo(self) -> dict:
-        """Return all batch-action dataclass fields as a dictionary of Python values.
-
-        Take no arguments. Include common fields, script_body, rundir, rank/GPU
-        counts, exclusive, dependency metadata, and the type discriminator.
-        Preserve optional None values; do not execute code or resolve paths.
-        """
-        return TypeAdapter(type(self)).dump_python(self, mode='python')
 
     def initiateAction(self, workflow_id, name: str | None = None)->str:
         """Submit the batch script and return its provider job ID (str).
@@ -41,6 +33,7 @@ class ExecuteBatchScriptComputeAction(ComputeActionBase):
         return executeBatchJobCompat(self.machine, self.script_body, self.nodes, self.ranks_per_node, self.gpus_per_rank,  time=self.time, queue=self.queue, account=self.account, job_run_dir=self.rundir, exclusive=self.exclusive, allow_unsafe=False, name=name)
 
 
+@registerActionSchema
 @dataclass(config=ConfigDict(extra="forbid"))
 class ExecuteJobComputeAction(ComputeActionBase):
     """Run an executable with optional pre-launch and post-launch shell stages.
@@ -54,22 +47,12 @@ class ExecuteJobComputeAction(ComputeActionBase):
 
     executable: Annotated[StrictStr, Field(description="Executable path or command on the target machine.")]
     arguments: List[StrictStr]
-    rundir: Annotated[StrictStr, Field(description="Target working directory inside a configured sandbox.")]
     ranks_per_node: Annotated[int, Field(strict=True, ge=1, description="MPI ranks per node.")]
     gpus_per_rank: Annotated[int, Field(strict=True, ge=0, description="GPUs per MPI rank.")]
     pre_launch: StrictStr | None = None
     post_launch: StrictStr | None = None
     exclusive: StrictBool = True
     type: Literal["execute_job"] = field(default="execute_job", kw_only=True)
-
-    def _getDetailedActionInfo(self) -> dict:
-        """Return all executable-action dataclass fields as a dictionary of Python values.
-
-        Take no arguments. Include common fields, executable, arguments, rundir,
-        rank/GPU counts, launch hooks, exclusive, dependency metadata, and type.
-        Preserve optional None values; do not execute code or resolve paths.
-        """
-        return TypeAdapter(type(self)).dump_python(self, mode='python')
 
     def initiateAction(self, workflow_id, name: str | None = None) -> str:
         """Submit the executable and return its provider job ID (str).

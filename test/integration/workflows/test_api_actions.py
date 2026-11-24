@@ -144,7 +144,7 @@ class APIActionTests(unittest.TestCase):
                     workflows.startWorkflows([workflow_id])
                 manager = workflows.action_man[ActionClass.API]
                 action_id = workflows.workflowState(workflow_id)['head_action_id']
-                cursor = manager.getActionInfo(action_id)['next_operation'] if manager.hasAction(action_id) else 0
+                cursor = manager.getActionSummary(action_id)['next_operation'] if manager.hasAction(action_id) else 0
                 first.write_text('sentinel')
                 second.write_text('sentinel')
                 workflows.conn.close()
@@ -154,7 +154,7 @@ class APIActionTests(unittest.TestCase):
                     self.assertEqual(first.read_text(), 'sentinel' if cursor >= 1 else 'first')
                     self.assertEqual(second.read_text(), 'sentinel' if cursor >= 2 else 'second')
                     self.assertEqual(recovered.headActionStatus(workflow_id), ActionStatus.COMPLETED)
-                    info = recovered.action_man[ActionClass.API].getActionInfo(action_id)
+                    info = recovered.action_man[ActionClass.API].getActionSummary(action_id)
                     self.assertEqual(info['next_operation'], 2)
                     self.assertEqual(info['operation_count'], 2)
                 finally:
@@ -174,7 +174,7 @@ class APIActionTests(unittest.TestCase):
             self.assertFalse((self.root / 'third').exists())
             self.assertFalse((self.root / 'next').exists())
             manager = workflows.action_man[ActionClass.API]
-            info = manager.getActionInfo(workflows.workflowState(workflow_id)['head_action_id'])
+            info = manager.getActionSummary(workflows.workflowState(workflow_id)['head_action_id'])
             self.assertEqual(info['next_operation'], 1)
             self.assertIn('bad input', info['error'])
             self.assertTrue(any('operation 1 failed' in line for line in self.logs))
@@ -320,7 +320,7 @@ class APIActionTests(unittest.TestCase):
                 workflow = [APIAction([MakeDirectory('local', str(work)), WriteFile('local', str(work / 'input'), '42')]),
                             ExecuteJobComputeAction('local', 'local', 'local', '30', sys.executable,
                                 ['-c', 'from pathlib import Path; Path("output").write_text(Path("input").read_text())'],
-                                str(work), 1, 0, nodes=1),
+                                1, 0, rundir=str(work), nodes=1),
                             GlobusTransfer('destination', '/destination', 'source', '/source'),
                             APIAction([CopyFile(str(result), str(work / 'output'))])]
                 workflow_id = workflows.enqueueWorkflow(workflow)

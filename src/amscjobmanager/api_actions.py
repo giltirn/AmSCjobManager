@@ -3,11 +3,11 @@
 from dataclasses import field
 from abc import ABC, abstractmethod
 import base64
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Union, get_args, get_origin, get_type_hints
 
-from pydantic import BaseModel, ConfigDict, Field, SerializeAsAny, StrictBool, StrictStr, field_serializer, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr, TypeAdapter, field_serializer, field_validator
 from pydantic_core import core_schema
-from pydantic.dataclasses import dataclass
+from pydantic.dataclasses import dataclass, is_pydantic_dataclass
 import io
 from pathlib import Path
 import subprocess
@@ -15,6 +15,7 @@ import tempfile
 
 from . import api_general as api
 from .actions_base import ActionDefinition, replaceWorkflowIdSubstring
+from .action_info import registerActionSchema
 from .globals import checkSafePath
 from .local_api import localCopyFile
 
@@ -22,14 +23,52 @@ from .local_api import localCopyFile
 class APIActionStageBase(ABC):
     """An in-process, replay-safe operation in an APIAction sequence.
 
-    Store recovery inputs in pickleable instance fields and define subclasses
-    in importable modules. Workers share process globals, but those globals are
-    not persisted. Return values are ignored; exceptions fail the action.
+    Define registered Pydantic dataclasses in importable modules, with a unique
+    literal type tag and pickleable fields. Workers share process globals, but
+    those globals are not persisted. Return values are ignored; exceptions fail
+    the action. Registration must occur before loading stored custom operations.
     """
 
     @abstractmethod
     def execute(self, workflow_id: int) -> None:
         """Perform work for workflow database ID workflow_id; tolerate replay."""
+
+
+_api_operation_schemas: dict[str, type[APIActionStageBase]] = {}
+"""Built-in and explicitly registered operation classes, indexed by literal type tag."""
+
+_api_operation_adapter: TypeAdapter | None = None
+"""Current registered operation union, shared by validation, serialization and schema generation."""
+
+
+def registerAPIOperation(operation_type: type[APIActionStageBase]) -> type[APIActionStageBase]:
+    """Register a Pydantic API operation class and return operation_type unchanged.
+
+    Apply above @dataclass. operation_type must derive from APIActionStageBase
+    and declare a unique literal string type tag. Its fields then participate
+    in Python/JSON validation, serialization and advertised schemas. Import
+    trusted custom operations before server discovery and database recovery;
+    registering an operation makes it available for APIAction submission.
+    """
+    if not is_pydantic_dataclass(operation_type) or not issubclass(operation_type, APIActionStageBase):
+        raise ValueError('API operations must be Pydantic dataclasses derived from APIActionStageBase')
+    annotation = get_type_hints(operation_type).get('type')
+    tags = get_args(annotation)
+    if get_origin(annotation) is not Literal or len(tags) != 1 or not isinstance(tags[0], str):
+        raise ValueError('API operations require a single literal string type tag')
+    if tags[0] in _api_operation_schemas and _api_operation_schemas[tags[0]] is not operation_type:
+        raise ValueError(f'Duplicate API operation type: {tags[0]}')
+
+    # Publish only a valid complete union. Existing APIAction adapters consult
+    # this registry at use time, so late imports before server discovery do not
+    # require rebuilding workflow or request-model schemas.
+    schemas = dict(_api_operation_schemas, **{tags[0]: operation_type})
+    adapter = TypeAdapter(Annotated[Union[tuple(schemas.values())], Field(discriminator='type')])
+    adapter.json_schema()
+    global _api_operation_adapter
+    _api_operation_schemas[tags[0]] = operation_type
+    _api_operation_adapter = adapter
+    return operation_type
 
 
 class BinaryContent(BaseModel):
@@ -39,6 +78,7 @@ class BinaryContent(BaseModel):
     base64: str = Field(description='Standard Base64-encoded binary file contents.')
 
 
+@registerAPIOperation
 @dataclass(config=ConfigDict(extra="forbid"))
 class MakeDirectory(APIActionStageBase):
     """Ensure a directory exists; successful replay leaves it unchanged.
@@ -65,6 +105,7 @@ class MakeDirectory(APIActionStageBase):
                         create_parents=self.create_parents, allow_unsafe=False)
 
 
+@registerAPIOperation
 @dataclass(config=ConfigDict(extra="forbid"))
 class WriteFile(APIActionStageBase):
     """Write complete contents, overwriting a partial destination on replay.
@@ -113,6 +154,7 @@ class WriteFile(APIActionStageBase):
                         io.BytesIO(content), allow_unsafe=False)
 
 
+@registerAPIOperation
 @dataclass(config=ConfigDict(extra="forbid"))
 class UploadFile(APIActionStageBase):
     """Upload a small manager-host file, overwriting its destination on replay.
@@ -137,6 +179,7 @@ class UploadFile(APIActionStageBase):
                             allow_unsafe=False, definitely_is_file=True)
 
 
+@registerAPIOperation
 @dataclass(config=ConfigDict(extra="forbid"))
 class DownloadFile(APIActionStageBase):
     """Download a file synchronously to a checked manager-host destination.
@@ -160,6 +203,7 @@ class DownloadFile(APIActionStageBase):
                          replaceWorkflowIdSubstring(self.source_path, workflow_id), allow_unsafe=False)
 
 
+@registerAPIOperation
 @dataclass(config=ConfigDict(extra="forbid"))
 class CopyFile(APIActionStageBase):
     """Copy a file on the manager host using the local API's sandbox checks.
@@ -181,6 +225,7 @@ class CopyFile(APIActionStageBase):
                       replaceWorkflowIdSubstring(self.source_path, workflow_id), allow_unsafe=False)
 
 
+@registerAPIOperation
 @dataclass(config=ConfigDict(extra="forbid"))
 class RunLocal(APIActionStageBase):
     """Run a short, trusted, replay-safe program on the manager host.
@@ -231,40 +276,64 @@ class RunLocal(APIActionStageBase):
                 raise RuntimeError(f'Local command {executable!r} exited with {result.returncode}: {reason}')
 
 
-BuiltinAPIOperation = Annotated[
-    MakeDirectory | WriteFile | UploadFile | DownloadFile | CopyFile | RunLocal,
-    Field(discriminator='type', json_schema_extra={'required': ['type']}),
-]
-
-
 class _APIOperationSchema:
-    """Accept Python extensions while retaining the built-in JSON contract."""
+    """Validate and serialize only explicitly registered Pydantic operations."""
 
     @classmethod
     def __get_pydantic_core_schema__(cls, source_type, handler):
-        """Build a schema for base-class instances or built-in operation data.
+        """Build registry-backed validation/serialization for an API operation.
 
-        source_type is the annotated base; handler generates the built-in
-        discriminated union. Return a core schema with built-in-only JSON input.
+        cls is this schema hook; source_type is the annotated operation base;
+        handler is Pydantic's schema builder. Return a core schema whose hooks
+        consult the current registry for both Python and JSON representations.
         """
-        builtin = handler.generate_schema(BuiltinAPIOperation)
-        return core_schema.json_or_python_schema(
-            json_schema=builtin,
-            python_schema=core_schema.union_schema([
-                core_schema.is_instance_schema(APIActionStageBase), builtin,
-            ]),
-        )
+        return core_schema.no_info_plain_validator_function(cls.validateOperation,
+            serialization=core_schema.plain_serializer_function_ser_schema(cls.serializeOperation, info_arg=True))
+
+    @classmethod
+    def __get_pydantic_json_schema__(cls, schema, handler):
+        """Advertise the current operation union for schema (core schema) using handler.
+
+        cls is this hook; handler is Pydantic's JSON Schema generator. Return
+        its JSON-schema dict, including nested definitions and type mappings.
+        """
+        return handler(_api_operation_adapter.core_schema)
+
+    @staticmethod
+    def validateOperation(value):
+        """Validate value (operation instance or dict); return its registered dataclass.
+
+        Reject unregistered concrete instances, including subclasses of built-in
+        operations, so no extra fields can be silently lost through a parent.
+        """
+        if isinstance(value, APIActionStageBase) and type(value) not in _api_operation_schemas.values():
+            raise ValueError(f'Unregistered API operation: {type(value).__name__}')
+        return _api_operation_adapter.validate_python(value)
+
+    @staticmethod
+    def serializeOperation(value, info):
+        """Serialize a registered operation value using Pydantic's serialization info.
+
+        value is an operation dataclass; info supplies Python/JSON mode. Return
+        its full field dict; binary serializers run only in JSON mode. Reject
+        unregistered objects introduced through mutation after construction.
+        """
+        if type(value) not in _api_operation_schemas.values():
+            raise ValueError(f'Unregistered API operation: {type(value).__name__}')
+        return _api_operation_adapter.dump_python(value, mode=info.mode)
 
 
-APIOperation = SerializeAsAny[Annotated[APIActionStageBase, _APIOperationSchema]]
+APIOperation = Annotated[APIActionStageBase, _APIOperationSchema]
 
 
-@dataclass(config=ConfigDict(extra="forbid"))
+@registerActionSchema
+@dataclass(config=ConfigDict(extra="forbid", validate_assignment=True, revalidate_instances='always'))
 class APIAction(ActionDefinition):
     """An ordered sequence of synchronous, replay-safe workflow operations.
 
     operations (list) contains APIActionStageBase instances, defaulting to an
-    empty sequence. JSON input supports built-in operations only. Indices are
+    empty sequence. All operations must be built-in or registered Pydantic
+    dataclasses; Python and JSON use the same schemas. Indices are
     zero-based. Each operation must tolerate replay after partial execution or
     success before its checkpoint commits. Completed operations are skipped on
     recovery. Local paths and commands refer to the manager host, not a client.
@@ -274,7 +343,11 @@ class APIAction(ActionDefinition):
     operations: list[APIOperation] = field(default_factory=list)
     type: Literal["api"] = field(default="api", kw_only=True)
 
-    def getInfo(self) -> dict:
-        """Take no arguments; return operation_count (int) and operation type names."""
-        return {'operation_count': len(self.operations),
-                'operations': [type(operation).__name__ for operation in self.operations]}
+    def getActionSummary(self) -> dict:
+        """Return curated operation_count (int) and ordered operation_types (list[str]).
+
+        Take no arguments; count operations and name their concrete classes
+        without serializing contents or executing operations.
+        """
+        return dict(operation_count=len(self.operations),
+                    operation_types=[type(operation).__name__ for operation in self.operations])

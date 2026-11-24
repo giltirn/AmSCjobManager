@@ -207,7 +207,7 @@ class MCPQueryTests(unittest.IsolatedAsyncioTestCase):
                     """Prepare a queried workflow and independent API work; return WorkflowManager."""
                     manager = WorkflowManager(self.root / f'{kind}.sqlite', poll_freq=.01)
                     action = (APIAction([WriteFile('local', str(blocked), 'done')]) if kind == 'api' else
-                              ExecuteJobComputeAction('local', '', '', '60', '/bin/true', [], str(self.root), 1, 0, nodes=1))
+                              ExecuteJobComputeAction('local', '', '', '60', '/bin/true', [], 1, 0, rundir=str(self.root), nodes=1))
                     ids['waiting'] = manager.workflow_data.enqueueWorkflow(action)
                     ids['other'] = manager.workflow_data.enqueueWorkflow(APIAction([WriteFile('local', str(other), 'done')]))
                     return manager

@@ -4,8 +4,11 @@ from enum import Enum
 from threading import RLock
 from typing import Callable
 import time
+from pydantic import TypeAdapter
 
+from .actions_base import ActionDefinition
 from .database import DatabaseClosed, LockedConnection
+from .action_info import ManagedActionDetails
 from .manager_functions import FunctionDefinition
 from .logging import wfmanLog
 from .workers import Workers, WorkerInterrupted, clearThreadCurrentWorkerInterruptUnlessStopping
@@ -379,18 +382,37 @@ class ActionManager(ABC):
         IDs. API sequences remain SCHEDULING while running, so they are omitted."""
         raise NotImplementedError
 
-    @abstractmethod
-    def getActionInfo(self, action_id: int) -> dict:
-        """Retrieve a stored action's details and execution progress.
+    def validateAction(self, action: ActionDefinition) -> ActionDefinition:
+        """Validate an action before persistence without performing API operations.
 
-        action_id (int) is its positive global action ID; an unknown ID is an
-        error. Return dict containing workflow_id (positive workflow ID, int), api_key
-        (provider identifier, str or None), api_status (latest provider state,
-        str or None), and implementation-specific details/checkpoints. None
-        denotes an unavailable or inapplicable provider field. This is a cached
-        inspection operation: it neither executes work nor contacts providers.
-        Asynchronous managers also return recorded action identity/status and
-        submission diagnostics; see their concrete method for additional fields.
+        action is a concrete Pydantic action dataclass. Return its validated
+        instance, which may be a new object depending on the class's Pydantic
+        configuration. Validation errors propagate. Do not change database
+        records, submit work or mutate the input. Managers may override this
+        interface for action-specific checks that need no external operations.
+        """
+        return TypeAdapter(type(action)).validate_python(action)
+
+    def getActionSummary(self, action_id: int) -> dict:
+        """Read a curated action summary merged with recorded execution fields.
+
+        action_id (positive int) is the global database ID, not a workflow ID
+        or stage index. Return dict with the action object's hand-written summary
+        and manager-owned execution fields; execution fields take precedence.
+        Unknown IDs raise ValueError. Do not execute work or poll providers.
+        """
+        details = self.getActionDetails(action_id)
+        return dict(details.definition.getActionSummary(), **details.execution.model_dump())
+
+    @abstractmethod
+    def getActionDetails(self, action_id: int) -> ManagedActionDetails:
+        """Read a complete stored definition and its recorded execution metadata.
+
+        action_id (positive int) is the global action database ID. Return a
+        ManagedActionDetails Pydantic model containing definition (concrete
+        action dataclass) and execution (manager-specific Pydantic record).
+        Unknown IDs raise ValueError. Neither execute work nor contact providers;
+        callers supply any running WorkflowManager lock.
         """
         raise NotImplementedError
 

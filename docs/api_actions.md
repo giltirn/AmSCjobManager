@@ -66,18 +66,23 @@ MCP submission through their `type` tags.
 
 ## Application-defined Python operations
 
-Subclass `APIActionStageBase` and implement `execute(workflow_id)`. No registration
-or manager modification is required. For example, define this class in an
-importable application module:
+Subclass `APIActionStageBase`, use Pydantic's `@dataclass`, and apply
+`@registerAPIOperation` above it. Declare a unique literal string `type` tag and
+implement `execute(workflow_id)`. For example, define this class in an importable
+application module:
 
 ```python
-from dataclasses import dataclass
-from amscjobmanager.api_actions import APIAction, APIActionStageBase
+from dataclasses import field
+from typing import Literal
+from pydantic.dataclasses import dataclass
+from amscjobmanager.api_actions import APIAction, APIActionStageBase, registerAPIOperation
 
+@registerAPIOperation
 @dataclass
 class CollectResult(APIActionStageBase):
     source_path: str
     dest_path: str
+    type: Literal["collect_result"] = field(default="collect_result", kw_only=True)
 
     def execute(self, workflow_id: int) -> None:
         """Replay-safe copy for workflow database ID workflow_id."""
@@ -87,14 +92,20 @@ class CollectResult(APIActionStageBase):
 action = APIAction([CollectResult("/tmp/source.txt", "/tmp/result.txt")])
 ```
 
-Python construction accepts subclass instances, including mixtures with built-in
-operations. A Python dictionary or JSON payload still selects from the built-in
-discriminated union; arbitrary application types cannot be reconstructed through
-JSON/MCP. The generated JSON schemas continue to describe the built-ins only.
-JSON export preserves fields of supported dataclasses/models, but exporting a
-custom operation does not make it JSON-importable. Ordinary Python classes may
-need their own serialization support for JSON export; database storage uses
-pickle independently of JSON.
+Built-ins register automatically. Python instances, dictionaries and JSON all
+use the registered operation union. Unregistered operations, including subclasses
+of a registered class, are rejected; ordinary non-Pydantic classes are unsupported.
+The owning manager revalidates current operation lists at workflow submission,
+before any workflow/action records are inserted, covering mutation after
+construction. Direct manager submissions also validate new records. Details
+inspection simply returns the dataclass without revalidation. Full details retain operation dataclass instances and
+Pydantic advertises every registered operation's fields through MCP.
+
+Import trusted custom operation modules before server tool discovery and before
+reopening databases containing their instances. Registration enables their use
+through JSON/MCP submission as well as Python. It does not load arbitrary code
+from client input. Existing adapters consult the registry when validating,
+serializing or generating schemas; no manual model rebuild is needed.
 
 `execute` runs on a worker thread in the existing interpreter, with access to
 module globals. The manager ignores its return value and records exceptions as
@@ -141,14 +152,15 @@ stable and available until the corresponding operation has completed.
 
 Ordinary operation exceptions stop the sequence and mark the action `FAILED`.
 The cursor remains at the failed operation, the reason is available through
-`getActionInfo`, and `wfmanLog` records the action/workflow IDs and operation
+`getActionSummary`, and `wfmanLog` records the action/workflow IDs and operation
 index. There is no automatic retry of failed stages. Status queries never execute
 operations, even when a forced poll is requested.
 
 `queryRecordedStatus` returns `(ActionStatus, None)`: these stages have no provider
-status. `getActionInfo` includes `next_operation`, `operation_count`, operation
-type names, and `error`, alongside the common `workflow_id`, `api_key=None` and
-`api_status=None` fields.
+status. `getActionSummary` returns a dictionary with `next_operation`,
+`operation_count`, operation type names and `error`, alongside identity/status
+fields and `api_key=None`/`api_status=None`. `getActionDetails` returns a Pydantic
+model with the complete `definition` and typed `execution` checkpoint/error data.
 
 Cancellation with no live worker records `CANCELED` directly without replaying
 or undoing operations. If an operation is still running, cancellation retains

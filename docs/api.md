@@ -40,7 +40,7 @@ session-local. Running servers expose listing through MCP's
 | `with manager as workflows:` | Locks access and yields WorkflowData. Does not manage thread lifetime. |
 | `manager(operation)` | Calls `operation(workflow_data)` under lock and returns its result. |
 | `manager.stop(wait_until_done=True, *, close_database=False)` | Waits according to its arguments, permanently shuts down the instance, and joins the thread. Repeated shutdown is safe; recovery requires a new manager. |
-| `WorkflowData.enqueueWorkflow(workflow, workflow_group=None, *, submission_key=None)` | Accepts one action or a nonempty list; returns the integer workflow ID. Validates dependency keys against earlier producers and rejects conditions requiring canceled producers atomically. Reusing an optional submission key returns the original ID without changing or revalidating its replacement payload. |
+| `WorkflowData.enqueueWorkflow(workflow, workflow_group=None, *, submission_key=None)` | Accepts one action or a nonempty list; returns the integer workflow ID. Delegates action validation to each owning manager before creating records, then validates dependency keys against earlier producers and rejects conditions requiring canceled producers atomically. Reusing an optional submission key returns the original ID without changing or revalidating its replacement payload. |
 | `WorkflowData.workflowStatus(workflow_id)` | Returns a coarse `ActionStatus`; scheduling/intermediate completion appear as `ACTIVE`. |
 | `WorkflowData.headActionStatus(workflow_id, force_poll=False, return_api_status=False)` | Returns the head `ActionStatus`, optionally paired with its provider status string; forced polling refreshes all active heads. Options are keyword-only. |
 | `WorkflowData.workflowState(workflow_id)` | Returns workflow/head metadata with enum-valued workflow status, head status, and head class. Action definitions and serialized blobs are excluded. |
@@ -48,8 +48,11 @@ session-local. Running servers expose listing through MCP's
 | `WorkflowData.listWorkflowDependencyGroups(workflow_id=None)` | Returns `list[list[dict]]` of connected workflow groups, or the single complete group containing the selected ID. Records contain `workflow_id`, `workflow_status` (`ActionStatus`), and stage-ordered `producer_keys`/`dependency_conditions` entries with their global `action_id`. Includes future stages and history; follows all declared alternatives in both directions without polling or changing state. Unknown explicit IDs raise `ValueError`. See [dependency groups](workflows.md#inspect-dependency-groups). |
 | `WorkflowData.cancelWorkflow(workflow_id)` | Marks cancellation while retaining records and cancels executing work. Returns `None`; may raise while leaving `CANCELING`. |
 | `WorkflowData.getManager(action_class)` | Returns the existing manager for an `ActionClass` (COMPUTE, TRANSFER, or API). Call its public methods under the WorkflowManager lock; each manager owns its action state and implementation-specific operations. |
+| `workflows.getManager(action_class).validateAction(action)` | Returns a validated concrete Pydantic action instance or raises a validation error. The shared implementation uses the action class's Pydantic configuration; managers may override it. No database changes or API calls occur. Workflow submission and new manager records use this operation. |
+| `WorkflowData.getActionDetails(action_id)` | Returns an `ActionInfo` Pydantic model with the concrete action dataclass in `definition`, identity/status/stage metadata, and typed manager-owned `execution` details (or `None` before registration). Works for future, executing and historical stages. Uses a global action ID; unknown IDs raise `ValueError`. Reads recorded state without polling. MCP/CLI exposes this as `get_action_info`. |
 | `workflows.getManager(action_class).getLiveActions()` | Returns info dictionaries for ACTIVE or PROVIDER_HELD actions of the selected `ActionClass`. Entries include workflow ID, remote `api_key`, and raw `api_status`. `ActionClass.API` returns an empty list because unfinished API sequences retain `SCHEDULING`. |
-| `workflows.getManager(action_class).getActionInfo(action_id)` | Returns recorded action details without polling; unknown IDs raise `ValueError`. Compute/transfer managers combine the definition's `getInfo()` fields with action/workflow IDs, class name, recorded `action_status` name, provider ID/status, Unix timestamps, and submission-attempt diagnostics. Built-in compute actions include all declared fields, including `rundir`, executable/arguments or script, launch options, and dependency metadata. API actions retain their operation names/count, checkpoint, and error fields. |
+| `workflows.getManager(action_class).getActionDetails(action_id)` | Returns `ManagedActionDetails`, a Pydantic model containing the complete action dataclass in `definition` and its manager-owned `execution` record, without polling. Unknown IDs raise `ValueError`. |
+| `WorkflowData.getActionSummary(action_id)` / `workflows.getManager(action_class).getActionSummary(action_id)` | Returns a curated dictionary for Python callers. WorkflowData adds workflow/stage/status metadata; managers merge the action summary with recorded execution fields. These hand-written summaries are not exposed as MCP tools. |
 | `WorkflowData.countWorkflowsWithStatus(statuses)` | Accepts one `ActionStatus` or a list; counts matching persisted overall workflow statuses, including terminal workflows. Submission and intermediate action completion belong to ACTIVE workflows. |
 | `WorkflowData.startWorkflows(workflow_ids=None)` | Reconciles submissions, then starts selected eligible workflows or fills automatic slots. |
 | `WorkflowData.progressActiveState(force_poll=False)` | Restores missing supervision, observes recorded action states, and progresses successful workflows. Forced polling requests an early worker poll without waiting or changing its interval. Failed polls are logged and deferred per action while other workflows progress. Used by WorkflowManager or an application driving WorkflowData manually. |
@@ -58,16 +61,25 @@ When a manager thread runs, call these WorkflowData operations through its lock.
 See [operations](operations.md) for status semantics and recovery limits.
 
 Compute `listActiveAndPastComputeActions(ComputeActionFilter(...))` selects
-matching action IDs and obtains each record through `getActionInfo()`, returning
-a typed `ComputeActionListing`. The MCP/CLI command
-`list_active_and_past_compute_actions` exposes that listing, including `rundir`.
-`ComputeActionBase.getInfo()` combines common resource metadata with
-`_getDetailedActionInfo()`. Both built-in compute definitions implement that hook
-with `TypeAdapter(type(self)).dump_python(self, mode="python")`, returning all
-declared dataclass fields, including optional `None` values. Python details
-therefore include scripts, arguments, hooks, and dependencies; the MCP/CLI
-listing selects only its documented summary fields. A custom action's summary
-has `rundir=None` if its detailed metadata omits that field.
+matching action IDs and obtains dictionaries through `getActionSummary()`,
+returning a `ComputeActionListing`. MCP/CLI exposes that listing, including
+`rundir`, while excluding scripts and arguments. Every compute action inherits
+its required run directory from `ComputeActionBase`.
+
+Action objects separate `getActionSummary()` (a curated dict) from
+`getActionDetails()` (the concrete Pydantic dataclass). Compute summaries contain
+machine, account, queue, walltime in seconds, nodes, and rundir from the base class.
+Complete details include all declared fields and nested operations. The MCP/CLI
+`get_action_info` command exposes details with their inferred schemas, not the
+hand-written summaries. `ActionInfo` and `ManagedActionDetails` advertise both
+their action and execution unions through registry-backed fields. Manager modules
+own their concrete execution models and register them with
+`registerActionExecutionSchema`; their `execution_type` discriminator is `async`
+for compute/transfers or `api` for API sequences. WorkflowData and manager results support `model_dump()`
+and `model_dump_json()`. For a direct action dataclass, use
+`TypeAdapter(type(action)).dump_python(action.getActionDetails())` or `dump_json()`.
+Nested binary content remains bytes in Python mode and becomes a Base64 object
+in JSON mode.
 
 ## Action constructors
 
@@ -76,15 +88,19 @@ Import compute actions from `amscjobmanager.compute_actions`:
 ```python
 ExecuteJobComputeAction(
     machine, account, queue, time,
-    executable, arguments, rundir, nodes, ranks_per_node, gpus_per_rank,
-    pre_launch=None, post_launch=None, exclusive=True,
+    executable, arguments, ranks_per_node, gpus_per_rank,
+    pre_launch=None, post_launch=None, exclusive=True, *, nodes, rundir,
 )
 
 ExecuteBatchScriptComputeAction(
     machine, account, queue, time,
-    script_body, rundir, nodes, ranks_per_node, gpus_per_rank, exclusive=True,
+    script_body, ranks_per_node, gpus_per_rank, exclusive=True, *, nodes, rundir,
 )
 ```
+
+`nodes` and `rundir` are required keyword-only arguments inherited from
+`ComputeActionBase`. `rundir` is a target-machine path and retains stored
+`<WORKFLOWID>` placeholders until execution.
 
 Import transfers from `amscjobmanager.globus_transfer_action`:
 

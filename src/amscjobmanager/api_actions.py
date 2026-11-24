@@ -3,10 +3,9 @@
 from dataclasses import field
 from abc import ABC, abstractmethod
 import base64
-from typing import Annotated, Literal, Union, get_args, get_origin, get_type_hints
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr, TypeAdapter, field_serializer, field_validator
-from pydantic_core import core_schema
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr, field_serializer, field_validator
 from pydantic.dataclasses import dataclass, is_pydantic_dataclass
 import io
 from pathlib import Path
@@ -16,6 +15,7 @@ import tempfile
 from . import api_general as api
 from .actions_base import ActionDefinition, replaceWorkflowIdSubstring
 from .action_info import registerActionSchema
+from .schema_registry import RegisteredSchema
 from .globals import checkSafePath
 from .local_api import localCopyFile
 
@@ -34,11 +34,8 @@ class APIActionStageBase(ABC):
         """Perform work for workflow database ID workflow_id; tolerate replay."""
 
 
-_api_operation_schemas: dict[str, type[APIActionStageBase]] = {}
-"""Built-in and explicitly registered operation classes, indexed by literal type tag."""
-
-_api_operation_adapter: TypeAdapter | None = None
-"""Current registered operation union, shared by validation, serialization and schema generation."""
+_api_operation_schema = RegisteredSchema(APIActionStageBase, 'type', 'API operation')
+"""Strict registered-operation union shared by validation, serialization and schema generation."""
 
 
 def registerAPIOperation(operation_type: type[APIActionStageBase]) -> type[APIActionStageBase]:
@@ -52,23 +49,7 @@ def registerAPIOperation(operation_type: type[APIActionStageBase]) -> type[APIAc
     """
     if not is_pydantic_dataclass(operation_type) or not issubclass(operation_type, APIActionStageBase):
         raise ValueError('API operations must be Pydantic dataclasses derived from APIActionStageBase')
-    annotation = get_type_hints(operation_type).get('type')
-    tags = get_args(annotation)
-    if get_origin(annotation) is not Literal or len(tags) != 1 or not isinstance(tags[0], str):
-        raise ValueError('API operations require a single literal string type tag')
-    if tags[0] in _api_operation_schemas and _api_operation_schemas[tags[0]] is not operation_type:
-        raise ValueError(f'Duplicate API operation type: {tags[0]}')
-
-    # Publish only a valid complete union. Existing APIAction adapters consult
-    # this registry at use time, so late imports before server discovery do not
-    # require rebuilding workflow or request-model schemas.
-    schemas = dict(_api_operation_schemas, **{tags[0]: operation_type})
-    adapter = TypeAdapter(Annotated[Union[tuple(schemas.values())], Field(discriminator='type')])
-    adapter.json_schema()
-    global _api_operation_adapter
-    _api_operation_schemas[tags[0]] = operation_type
-    _api_operation_adapter = adapter
-    return operation_type
+    return _api_operation_schema.register(operation_type)
 
 
 class BinaryContent(BaseModel):
@@ -276,54 +257,7 @@ class RunLocal(APIActionStageBase):
                 raise RuntimeError(f'Local command {executable!r} exited with {result.returncode}: {reason}')
 
 
-class _APIOperationSchema:
-    """Validate and serialize only explicitly registered Pydantic operations."""
-
-    @classmethod
-    def __get_pydantic_core_schema__(cls, source_type, handler):
-        """Build registry-backed validation/serialization for an API operation.
-
-        cls is this schema hook; source_type is the annotated operation base;
-        handler is Pydantic's schema builder. Return a core schema whose hooks
-        consult the current registry for both Python and JSON representations.
-        """
-        return core_schema.no_info_plain_validator_function(cls.validateOperation,
-            serialization=core_schema.plain_serializer_function_ser_schema(cls.serializeOperation, info_arg=True))
-
-    @classmethod
-    def __get_pydantic_json_schema__(cls, schema, handler):
-        """Advertise the current operation union for schema (core schema) using handler.
-
-        cls is this hook; handler is Pydantic's JSON Schema generator. Return
-        its JSON-schema dict, including nested definitions and type mappings.
-        """
-        return handler(_api_operation_adapter.core_schema)
-
-    @staticmethod
-    def validateOperation(value):
-        """Validate value (operation instance or dict); return its registered dataclass.
-
-        Reject unregistered concrete instances, including subclasses of built-in
-        operations, so no extra fields can be silently lost through a parent.
-        """
-        if isinstance(value, APIActionStageBase) and type(value) not in _api_operation_schemas.values():
-            raise ValueError(f'Unregistered API operation: {type(value).__name__}')
-        return _api_operation_adapter.validate_python(value)
-
-    @staticmethod
-    def serializeOperation(value, info):
-        """Serialize a registered operation value using Pydantic's serialization info.
-
-        value is an operation dataclass; info supplies Python/JSON mode. Return
-        its full field dict; binary serializers run only in JSON mode. Reject
-        unregistered objects introduced through mutation after construction.
-        """
-        if type(value) not in _api_operation_schemas.values():
-            raise ValueError(f'Unregistered API operation: {type(value).__name__}')
-        return _api_operation_adapter.dump_python(value, mode=info.mode)
-
-
-APIOperation = Annotated[APIActionStageBase, _APIOperationSchema]
+APIOperation = Annotated[APIActionStageBase, _api_operation_schema]
 
 
 @registerActionSchema

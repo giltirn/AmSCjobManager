@@ -106,6 +106,10 @@ reopening databases containing their instances. Registration enables their use
 through JSON/MCP submission as well as Python. It does not load arbitrary code
 from client input. Existing adapters consult the registry when validating,
 serializing or generating schemas; no manual model rebuild is needed.
+The registry shares its implementation and registered-class requirement with
+action and execution inspection. All reject unregistered concrete classes during
+validation and export. A registration whose fields cannot produce JSON Schema is rejected
+without altering the existing registered operations.
 
 `execute` runs on a worker thread in the existing interpreter, with access to
 module globals. The manager ignores its return value and records exceptions as

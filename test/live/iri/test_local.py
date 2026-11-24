@@ -1,18 +1,23 @@
 from amscjobmanager.manager_config import readManagerConfigFile, setupManager
 from amscjobmanager.manager_config_models import ManagerConfig
 from amscjobmanager.actions_base import ComputeActionBase
+from amscjobmanager.action_info import registerActionSchema
 from amscjobmanager.compute_actions import ExecuteBatchScriptComputeAction
 from amscjobmanager.api_general import executeBatchJobCompat
 from amscjobmanager.manager import WorkflowManager
 from amscjobmanager.action_manager import ActionStatus
 from amscjobmanager.local_api import setStatusManagerDatabasePath
 import sys
-from dataclasses import dataclass
+from dataclasses import field
+from pydantic.dataclasses import dataclass
+from typing import Literal
 import time
 
+@registerActionSchema
 @dataclass
 class TestComputeAction(ComputeActionBase):
     toprint: str
+    type: Literal['local_test_compute'] = field(default='local_test_compute', kw_only=True)
 
     def initiateAction(self, workflow_id, name: str | None = None)->str:
         script_body = f"""

@@ -75,7 +75,9 @@ hand-written summaries. `ActionInfo` and `ManagedActionDetails` advertise both
 their action and execution unions through registry-backed fields. Manager modules
 own their concrete execution models and register them with
 `registerActionExecutionSchema`; their `execution_type` discriminator is `async`
-for compute/transfers or `api` for API sequences. WorkflowData and manager results support `model_dump()`
+for compute/transfers or `api` for API sequences. Every concrete action and
+execution model must register its schema; unregistered actions are rejected
+before submission is persisted. WorkflowData and manager results support `model_dump()`
 and `model_dump_json()`. For a direct action dataclass, use
 `TypeAdapter(type(action)).dump_python(action.getActionDetails())` or `dump_json()`.
 Nested binary content remains bytes in Python mode and becomes a Base64 object

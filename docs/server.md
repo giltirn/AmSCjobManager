@@ -614,9 +614,10 @@ union selected by `type`, with nested built-in and registered API-operation sche
 The execution variants are also registered and advertised directly by the same
 `ActionInfo` model used by Python; there is no intermediate response subclass.
 Python uses `WorkflowData.getActionDetails(action_id)`; curated
-`getActionSummary()` dictionaries are not exposed through MCP. Unregistered custom action classes return
-`unsupported_action_schema`; an unregistered execution model returns
-`unsupported_execution_schema`. Python inspection remains available independently.
+`getActionSummary()` dictionaries are not exposed through MCP. Custom action
+classes must register before submission; custom manager execution models must
+also register before they can be used in details responses. Python and MCP
+share this contract, including for subclasses of registered classes.
 
 ## Compute wallets
 

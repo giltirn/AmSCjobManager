@@ -1,6 +1,6 @@
 from pathlib import Path
 import sqlite3
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from .actions_base import ActionClass, actionClass, evaluateDependencies
 from .globus_transfer_action import GlobusDataTransfers
 from .compute_action_manager import ComputeActions
@@ -10,7 +10,7 @@ from .action_manager import ActionManager, ActionStatus, ActionStatusGroup, Simu
 from .logging import wfmanLog
 from .globals import addSandboxDirs, getSandboxDirs, removeSandboxDirs
 from .manager_functions import EmptyFunctionResult, FunctionArguments, FunctionDefinition, FunctionError
-from .action_info import ActionInfo, hasActionSchema, hasActionExecutionSchema
+from .action_info import ActionInfo
 from .manager_models import (
     ListWorkflowArguments, MachineFilter, SandboxArguments, SandboxDirectoryListing,
     SubmitWorkflowArguments, WorkflowIdArguments, WorkflowListing, WorkflowReceipt, WorkflowSummary,
@@ -150,19 +150,16 @@ class WorkflowData:
             """Inspect args.action_id (global int) through workflows (WorkflowData).
 
             Return ActionInfoResult containing the same ActionInfo instance without provider polls.
-            The caller supplies the workflow-manager lock. Missing IDs and
-            definitions without an advertised schema produce public errors.
+            The caller supplies the workflow-manager lock. Unknown IDs produce
+            public errors; details models enforce registered schemas.
             """
             try:
                 info = workflows.getActionDetails(args.action_id)
+            except ValidationError:
+                # Invalid manager details are backend schema errors, not missing IDs.
+                raise
             except ValueError as exc:
                 raise FunctionError('action_not_found', str(exc)) from exc
-            if not hasActionSchema(type(info.definition)):
-                raise FunctionError('unsupported_action_schema',
-                                    f"No inspection schema registered for {info.action_type}")
-            if info.execution is not None and not hasActionExecutionSchema(type(info.execution)):
-                raise FunctionError('unsupported_execution_schema',
-                                    f'No inspection schema registered for {type(info.execution).__name__}')
             return ActionInfoResult(result=info)
 
         def _submit_workflow(workflows: WorkflowData, args: SubmitWorkflowArguments) -> WorkflowReceipt:

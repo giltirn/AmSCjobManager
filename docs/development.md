@@ -179,8 +179,9 @@ and WorkflowData's manager registry.
 
 To expose a custom action definition through `get_action_info`, apply
 `@registerActionSchema` (from `amscjobmanager.action_info`) above its Pydantic
-`@dataclass` decorator. Declare a unique single-string `Literal` field named
-`type`. Register/import the class before server function discovery. For example:
+`@dataclass` decorator. Every concrete action must register before submission or
+inspection, with a unique single-string `Literal` field named `type`. Import
+custom classes before server startup or database recovery. For example:
 
 ```python
 @registerActionSchema
@@ -225,12 +226,27 @@ without listing implementations centrally. Built-in async and API execution
 models live in `async_action_manager.py` and `api_action_manager.py`; their tags
 are `async` and `api`. Tags are added to inspection responses, not database tables.
 Registrations reject missing/invalid discriminator fields and conflicting tags.
-Native Python inspection can retain unregistered extensions, while MCP returns
-`unsupported_action_schema` or `unsupported_execution_schema` rather than
-advertising a parent schema that omits their fields. `ActionInfoArguments` and
+Unregistered action types are rejected at workflow submission, before records
+are created. Both native Python details models and MCP responses require
+registered concrete action and execution classes; inheriting from a registered
+class does not register its subclasses. `ActionInfoArguments` and
 `ActionInfoResult` live in `workflow_data.py` beside their tool callable;
 `ActionInfoResult` is only the conventional result envelope around the same
 `ActionInfo` instance.
+
+All three registries use `RegisteredSchema` in `schema_registry.py`. It owns
+literal-tag and duplicate checks, union adapters, JSON Schema generation, and
+Pydantic validation/serialization hooks. Registration checks the proposed class
+individually as well as the complete union in validation and serialization modes;
+failed registration leaves the previous registry usable.
+
+All three registries reject unregistered concrete classes during validation and
+export, including subclasses that share a registered parent's tag. Known Python
+instances retain their identity without revalidation; dictionary/JSON input is
+validated using the registered discriminator. API-operation registration also
+requires Pydantic dataclasses. All serializers retain concrete fields,
+nested include/exclude filters, and Python/JSON field-serializer behavior.
+The public registration decorators remain owned by their domain modules.
 
 `ActionManager` is the abstract workflow-facing interface in `action_manager.py`.
 Implementations own their database schemas and transitions. Its public methods

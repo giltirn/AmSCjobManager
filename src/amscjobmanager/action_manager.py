@@ -8,7 +8,7 @@ from pydantic import TypeAdapter
 
 from .actions_base import ActionDefinition
 from .database import DatabaseClosed, LockedConnection
-from .action_info import ManagedActionDetails
+from .action_info import ManagedActionDetails, hasActionSchema
 from .manager_functions import FunctionDefinition
 from .logging import wfmanLog
 from .workers import Workers, WorkerInterrupted, clearThreadCurrentWorkerInterruptUnlessStopping
@@ -385,12 +385,15 @@ class ActionManager(ABC):
     def validateAction(self, action: ActionDefinition) -> ActionDefinition:
         """Validate an action before persistence without performing API operations.
 
-        action is a concrete Pydantic action dataclass. Return its validated
+        action is a registered concrete Pydantic action dataclass. Return its validated
         instance, which may be a new object depending on the class's Pydantic
         configuration. Validation errors propagate. Do not change database
         records, submit work or mutate the input. Managers may override this
-        interface for action-specific checks that need no external operations.
+        interface for action-specific checks that need no external operations,
+        retaining the registered-type requirement.
         """
+        if not hasActionSchema(type(action)):
+            raise ValueError(f'Unregistered action: {type(action).__name__}')
         return TypeAdapter(type(action)).validate_python(action)
 
     def getActionSummary(self, action_id: int) -> dict:

@@ -5,7 +5,8 @@ Fixtures create execution/history records without starting workers or contacting
 providers. Live manager/MCP wallet-wait coverage is in test_mcp_server.
 """
 
-from dataclasses import fields
+from dataclasses import field, fields
+from typing import Literal
 import unittest
 from unittest.mock import call, patch
 
@@ -14,6 +15,7 @@ from pydantic.dataclasses import dataclass
 
 from support.action_manager_helpers import DirectComputeActions
 from amscjobmanager.action_manager import ActionStatus
+from amscjobmanager.action_info import registerActionSchema
 from amscjobmanager.actions_base import ActionClass, ComputeActionBase
 from amscjobmanager.compute_action_manager import ComputeActionFilter
 from amscjobmanager.compute_actions import ExecuteBatchScriptComputeAction, ExecuteJobComputeAction
@@ -22,9 +24,12 @@ from amscjobmanager.workflow_data import WorkflowData
 from amscjobmanager.server.functions import FunctionRegistry
 
 
+@registerActionSchema
 @dataclass
 class DescribedComputeAction(ComputeActionBase):
     """Custom compute definition inheriting the common run directory and resource fields."""
+
+    type: Literal['described_compute'] = field(default='described_compute', kw_only=True)
 
     def getActionSummary(self) -> dict:
         """Return the base compute metadata plus custom_detail (str); take no arguments."""

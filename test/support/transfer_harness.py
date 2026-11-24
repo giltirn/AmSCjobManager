@@ -1,8 +1,11 @@
 """Deterministic remote transfer fixtures shared by workflow recovery tests."""
 
-from dataclasses import dataclass
+from dataclasses import field
+from typing import ClassVar, Literal
+from pydantic.dataclasses import dataclass
 
 from amscjobmanager.actions_base import TransferActionBase
+from amscjobmanager.action_info import registerActionSchema
 from amscjobmanager.globus_transfer_action import GlobusDataTransfers
 from support.action_manager_helpers import DirectAsyncActions
 
@@ -65,11 +68,13 @@ class TransferHarness:
         self.status_by_api_key[api_key] = "FAILED"
 
 
+@registerActionSchema
 @dataclass
 class HarnessGlobusTransfer(TransferActionBase):
     """Transfer action whose remote side effect is owned by the test harness."""
 
-    harness = None
+    harness: ClassVar[TransferHarness | None] = None
+    type: Literal['harness_transfer'] = field(default='harness_transfer', kw_only=True)
 
     def initiateAction(self, workflow_id, name=None):
         """Submit name (str | None) to the harness; return its transfer ID (str).
@@ -83,18 +88,24 @@ class HarnessGlobusTransfer(TransferActionBase):
         return {}
 
 
+@registerActionSchema
 @dataclass
 class RaisingHarnessGlobusTransfer(HarnessGlobusTransfer):
     """Action-layer failure used to verify ActionManager exception handling."""
+
+    type: Literal['raising_harness_transfer'] = field(default='raising_harness_transfer', kw_only=True)
 
     def initiateAction(self, workflow_id, name=None):
         """Raise a submission failure without accepting work; workflow_id (int) and name are unused."""
         raise RuntimeError("simulated action-layer submission failure")
 
 
+@registerActionSchema
 @dataclass
 class AcceptedThenRaisingHarnessGlobusTransfer(HarnessGlobusTransfer):
     """Simulate a response failure after the remote service accepts work."""
+
+    type: Literal['accepted_raising_harness_transfer'] = field(default='accepted_raising_harness_transfer', kw_only=True)
 
     def initiateAction(self, workflow_id, name=None):
         """Accept name (str | None), then raise instead of returning its provider ID.

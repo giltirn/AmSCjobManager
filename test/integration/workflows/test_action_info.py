@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from pydantic import ConfigDict, ValidationError
+from pydantic_core import PydanticSerializationError
 from pydantic.dataclasses import dataclass
 from typing import Literal
 
@@ -136,6 +137,11 @@ class ActionInfoTests(unittest.TestCase):
         transfers._recordSchedulingIntentIfNew(self.stages[2], 1, 3)
         api = self.workflows.getManager(ActionClass.API)
         api._recordAction(self.stages[3], 1, 4, ActionStatus.SCHEDULING)
+        # Registration checks must not revalidate or copy known instances when
+        # constructing details, even though APIAction revalidates on submission.
+        snapshot = api.getActionDetails(4)
+        self.assertIs(ManagedActionDetails(definition=snapshot.definition,
+                                         execution=snapshot.execution).definition, snapshot.definition)
         with api.conn as conn:
             conn.execute('UPDATE api_actions SET next_operation = 1, error = ? WHERE action_id = 4',
                          ('operation diagnostic',))
@@ -148,15 +154,31 @@ class ActionInfoTests(unittest.TestCase):
         self.assertEqual(sequence['result']['execution']['error'], 'operation diagnostic')
         self.assertEqual(sequence['result']['definition']['operations'][1]['content'], {'base64': 'AP8='})
 
-    def test_unregistered_custom_definition_returns_clear_tool_error(self):
-        """Keep native inspection available while refusing to trim an unadvertised custom schema."""
+    def test_unregistered_custom_definition_is_rejected_before_persistence(self):
+        """Reject unregistered actions at submission and in details models, including export.
+
+        An invalid later stage must not persist a partial workflow. Direct
+        manager submission and details construction use the same registration
+        contract, rather than allowing a native-only type that MCP cannot show.
+        """
         custom = CustomCompute(**{entry.name: getattr(self.compute, entry.name)
                                   for entry in fields(self.compute) if entry.name != 'type'})
-        self.workflows.enqueueWorkflow(custom)
-        self.assertEqual(self.workflows.getActionDetails(1).model_dump()['definition']['note'], 'custom field')
-        with self.assertRaises(FunctionError) as caught:
-            FunctionRegistry(self.workflows).invoke(self.workflows, 'mcp', 'get_action_info', {'action_id': 1})
-        self.assertEqual(caught.exception.code, 'unsupported_action_schema')
+        with self.assertRaisesRegex(ValueError, 'Unregistered action'):
+            self.workflows.enqueueWorkflow([self.compute, custom])
+        self.assertEqual(self.workflows.listWorkflows(), [])
+        manager = self.workflows.getManager(ActionClass.COMPUTE)
+        with self.assertRaisesRegex(ValueError, 'Unregistered action'):
+            manager.startOrResumeAction(custom, workflow_id=1, action_id=1)
+        self.assertFalse(manager.hasAction(1))
+
+        self.workflows.enqueueWorkflow(self.compute)
+        manager._recordSchedulingIntentIfNew(self.compute, 1, 1)
+        details = manager.getActionDetails(1)
+        with self.assertRaisesRegex(ValidationError, 'Unregistered action'):
+            ManagedActionDetails(definition=custom, execution=details.execution)
+        details.definition = custom
+        with self.assertRaises(PydanticSerializationError):
+            details.model_dump()
 
     def test_registered_custom_class_and_duplicate_tag(self):
         """Register a custom dataclass and include its added fields in schemas.
@@ -240,25 +262,39 @@ class ActionInfoTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Duplicate execution schema type'):
             registerActionExecutionSchema(ConflictingTag)
 
-    def test_unregistered_execution_model_returns_clear_tool_error(self):
-        """Preserve native custom execution snapshots but reject incomplete MCP schema coverage."""
+    def test_unregistered_execution_model_is_rejected_by_details_models(self):
+        """Reject unregistered execution subclasses even when they inherit a registered tag.
+
+        Validate both manager and workflow containers. Also attempt export
+        after bypassing construction through assignment, ensuring an unknown
+        subclass cannot silently lose fields or reach the MCP response.
+        """
         self.workflows.enqueueWorkflow(self.compute)
         manager = self.workflows.getManager(ActionClass.COMPUTE)
         manager._recordSchedulingIntentIfNew(self.compute, 1, 1)
         original = manager.getActionDetails(1)
 
         class UnregisteredExecution(AsyncActionExecutionDetails):
-            """A native-only extension whose fields must not be trimmed to its parent."""
+            """An unregistered extension whose fields must not be trimmed to its parent."""
 
             extra_progress: str = 'native detail'
 
         execution = UnregisteredExecution.model_validate(original.execution.model_dump())
-        snapshot = ManagedActionDetails(definition=original.definition, execution=execution)
-        with patch.object(manager, 'getActionDetails', return_value=snapshot):
-            self.assertEqual(self.workflows.getActionDetails(1).model_dump()['execution']['extra_progress'], 'native detail')
+        with self.assertRaisesRegex(ValidationError, 'Unregistered execution') as invalid:
+            ManagedActionDetails(definition=original.definition, execution=execution)
+        # A broken manager implementation must report a backend schema error,
+        # rather than claiming that this existing action ID does not exist.
+        with patch.object(manager, 'getActionDetails', side_effect=invalid.exception):
             with self.assertRaises(FunctionError) as caught:
                 FunctionRegistry(self.workflows).invoke(self.workflows, 'mcp', 'get_action_info', {'action_id': 1})
-        self.assertEqual(caught.exception.code, 'unsupported_execution_schema')
+        self.assertEqual(caught.exception.code, 'operation_failed')
+        info = self.workflows.getActionDetails(1)
+        with self.assertRaisesRegex(ValidationError, 'Unregistered execution'):
+            ActionInfo(**dict(info.model_dump(exclude={'definition', 'execution'})),
+                       definition=info.definition, execution=execution)
+        original.execution = execution
+        with self.assertRaises(PydanticSerializationError):
+            original.model_dump()
 
     def test_pending_details_survive_reopening_database(self):
         """Read complete future-stage metadata after reopening storage without starting workers."""

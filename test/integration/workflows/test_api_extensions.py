@@ -5,13 +5,14 @@ import json
 import os
 from pathlib import Path
 import tempfile
-from threading import get_ident
+from threading import Event, get_ident
 import time
 import unittest
 from unittest.mock import patch
 from typing import Literal
 
-from pydantic import ValidationError
+from pydantic import ConfigDict, PydanticInvalidForJsonSchema, ValidationError
+from pydantic_core import PydanticSerializationError
 from pydantic.dataclasses import dataclass as validated_dataclass
 
 from amscjobmanager.actions_base import ActionClass
@@ -96,7 +97,15 @@ class APIExtensionTests(unittest.TestCase):
         Inspection merely returns the existing dataclass without validation.
         """
         operation = UnregisteredOperation()
-        for value in (operation, {'type': 'unregistered_operation'}):
+
+        @validated_dataclass
+        class UnregisteredWriteFile(WriteFile):
+            """An unregistered subclass sharing a built-in tag but declaring an extra field."""
+
+            extra_data: str = 'must not disappear'
+
+        for value in (operation, {'type': 'unregistered_operation'},
+                      UnregisteredWriteFile('local', '/tmp/unused', 'data')):
             with self.assertRaises(ValidationError):
                 APIAction([value])
         action = APIAction()
@@ -104,6 +113,10 @@ class APIExtensionTests(unittest.TestCase):
             action.operations = [operation]
         action.operations.append(operation)
         self.assertIs(action.getActionDetails(), action)
+        # The shared registry must also reject mutated unregistered values on
+        # export, rather than silently serializing them as a registered parent.
+        with self.assertRaises(PydanticSerializationError):
+            workflow_adapter.dump_json([action])
         workflows = WorkflowData(max_workflows_active=0)
         try:
             manager = workflows.getManager(ActionClass.API)
@@ -157,10 +170,10 @@ class APIExtensionTests(unittest.TestCase):
             workflows.conn.close()
 
     def test_registration_rejects_duplicate_and_invalid_classes(self):
-        """Reject invalid class interfaces and duplicate tags without replacing registered operations."""
+        """Reject invalid, conflicting and non-JSON schemas without replacing registered operations."""
         with self.assertRaisesRegex(ValueError, 'Pydantic dataclasses'):
             registerAPIOperation(object)
-        with self.assertRaisesRegex(ValueError, 'Duplicate API operation type'):
+        with self.assertRaisesRegex(ValueError, 'Duplicate API operation'):
             @validated_dataclass
             class DuplicateOperation(UnregisteredOperation):
                 """A different class claiming the already-registered validation fixture's tag."""
@@ -168,6 +181,22 @@ class APIExtensionTests(unittest.TestCase):
                 type: Literal['validated_operation'] = 'validated_operation'
 
             registerAPIOperation(DuplicateOperation)
+
+        # A failed schema build must leave the previous registered union intact.
+        @validated_dataclass(config=ConfigDict(arbitrary_types_allowed=True))
+        class RuntimeOnlyOperation(APIActionStageBase):
+            """An operation with a Python-only field that cannot be advertised as JSON Schema."""
+
+            event: Event
+            type: Literal['runtime_only_operation'] = field(default='runtime_only_operation', kw_only=True)
+
+            def execute(self, workflow_id: int) -> None:
+                """Take workflow_id (int), return None without work; registration must reject this schema."""
+
+        with self.assertRaises(PydanticInvalidForJsonSchema):
+            registerAPIOperation(RuntimeOnlyOperation)
+        with self.assertRaises(ValidationError):
+            APIAction([{'type': 'runtime_only_operation'}])
         self.assertIsInstance(APIAction([{'type': 'validated_operation', 'message': 'still valid'}]).operations[0],
                               ValidatedOperation)
 
@@ -180,6 +209,10 @@ class APIExtensionTests(unittest.TestCase):
         encoded = json.loads(workflow_adapter.dump_json([action]))
         self.assertEqual(encoded[0]['operations'][0], {'message': 'captured', 'type': 'validated_operation'})
         self.assertEqual(encoded[0]['operations'][1]['content'], {'base64': '/w=='})
+        # Nested filters reach the concrete operation's serializer through the
+        # same shared registry hook used by action/execution inspection.
+        filtered = workflow_adapter.dump_python([action], exclude={0: {'operations': {0: {'message'}}}})
+        self.assertEqual(filtered[0]['operations'][0], {'type': 'validated_operation'})
         builtin = APIAction([{'type': 'write_file', 'machine': 'local', 'path': '/tmp/example', 'content': 'x'}])
         self.assertIsInstance(builtin.operations[0], WriteFile)
         for mode in ('validation', 'serialization'):

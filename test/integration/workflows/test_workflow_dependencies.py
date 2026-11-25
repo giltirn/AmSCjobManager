@@ -19,6 +19,7 @@ from support.transfer_harness import HarnessGlobusTransfer, HarnessGlobusDataTra
 from amscjobmanager.action_manager import ActionStatus, SimulatedCrash
 from amscjobmanager.actions_base import ActionClass
 from amscjobmanager.api_actions import APIAction, WriteFile
+from amscjobmanager.workflow import CancellationReason
 from amscjobmanager.workflow_data import WorkflowData
 
 
@@ -222,11 +223,60 @@ class WorkflowDependencyTests(unittest.TestCase):
         self.workflows.cancelWorkflow(root)
         for workflow_id in (root, required, active, descendant):
             self.assertEqual(self.workflows.workflowStatus(workflow_id), ActionStatus.CANCELED)
+        self.assertEqual(self.workflows.workflowState(root)['cancellation_reason'], CancellationReason.User)
+        for workflow_id in (required, active, descendant):
+            self.assertEqual(self.workflows.workflowState(workflow_id)['cancellation_reason'],
+                             CancellationReason.UnsatisfiableDependency)
+        for workflow_id in (alternative, unrelated):
+            self.assertIsNone(self.workflows.workflowState(workflow_id)['cancellation_reason'])
         self.assertEqual(self.workflows.workflowStatus(alternative), ActionStatus.PENDING)
         self.assertEqual(self.workflows.workflowStatus(unrelated), ActionStatus.ACTIVE)
         self.assertEqual(self.harness.cancellation_count, 1)
         with self.assertRaisesRegex(ValueError, 'canceled dependency'):
             self.workflows.enqueueWorkflow(APIAction(depends_on='tail'))
+
+    def test_user_cancellation_overrides_dependency_reason_and_remains_idempotent(self):
+        """Explicit requests supersede cascade reasons even after cancellation completes.
+
+        Cancel a producer chain, explicitly cancel its already-canceled consumer,
+        then process another dependency wave. Only that consumer upgrades to User;
+        descendants keep UnsatisfiableDependency. Repeated requests make no writes.
+        """
+        root = self.workflows.enqueueWorkflow(APIAction(producer_key='root'))
+        consumer = self.workflows.enqueueWorkflow(APIAction(depends_on='root', producer_key='tail'))
+        final = self.workflows.enqueueWorkflow(APIAction(depends_on='tail'))
+        self.workflows.cancelWorkflow(root)
+        self.assertEqual(self.workflows.workflowState(consumer)['cancellation_reason'],
+                         CancellationReason.UnsatisfiableDependency)
+        self.workflows.cancelWorkflow(consumer)
+        with self.workflows.conn as conn:
+            # An observed action cancellation must preserve the existing origin.
+            self.workflows._recordCancellationIntents(conn, [final])
+            changes = conn.total_changes
+        self.workflows.cancelWorkflow(root)
+        self.workflows.cancelWorkflow(consumer)
+        with self.workflows.conn as conn:
+            self.assertEqual(conn.total_changes, changes)
+        self.assertEqual(self.workflows.workflowState(root)['cancellation_reason'], CancellationReason.User)
+        self.assertEqual(self.workflows.workflowState(consumer)['cancellation_reason'], CancellationReason.User)
+        self.assertEqual(self.workflows.workflowState(final)['cancellation_reason'],
+                         CancellationReason.UnsatisfiableDependency)
+
+    def test_explicit_reason_survives_later_producer_cancellation(self):
+        """A consumer manually canceled before its producer retains User provenance.
+
+        Leave a sibling consumer pending, then cancel the shared producer. The
+        sibling is canceled by the cascade; the previously canceled consumer's
+        explicit origin remains unchanged.
+        """
+        root = self.workflows.enqueueWorkflow(APIAction(producer_key='root'))
+        manual = self.workflows.enqueueWorkflow(APIAction(depends_on='root'))
+        cascaded = self.workflows.enqueueWorkflow(APIAction(depends_on='root'))
+        self.workflows.cancelWorkflow(manual)
+        self.workflows.cancelWorkflow(root)
+        self.assertEqual(self.workflows.workflowState(manual)['cancellation_reason'], CancellationReason.User)
+        self.assertEqual(self.workflows.workflowState(cascaded)['cancellation_reason'],
+                         CancellationReason.UnsatisfiableDependency)
 
     def test_reused_keys_cannot_supply_their_own_missing_prerequisites(self):
         """Cancel circular fallback producers after their real starting producer is canceled.
@@ -256,6 +306,8 @@ class WorkflowDependencyTests(unittest.TestCase):
             self.workflows.progressActiveState()
         self.assertEqual(self.workflows.workflowStatus(producer), ActionStatus.FAILED)
         self.assertEqual(self.workflows.workflowStatus(consumer), ActionStatus.PENDING)
+        self.assertIsNone(self.workflows.workflowState(producer)['cancellation_reason'])
+        self.assertIsNone(self.workflows.workflowState(consumer)['cancellation_reason'])
         self.assertEqual(self.harness.cancellation_count, 0)
         with self.workflows.conn as conn:
             self.assertEqual(self.workflows._dependencyKeyState(conn, 'failed'), {
@@ -272,6 +324,9 @@ class WorkflowDependencyTests(unittest.TestCase):
         self.workflows.progressActiveState(force_poll=True)
         self.assertEqual(self.workflows.workflowStatus(producer), ActionStatus.CANCELED)
         self.assertEqual(self.workflows.workflowStatus(consumer), ActionStatus.CANCELED)
+        self.assertEqual(self.workflows.workflowState(producer)['cancellation_reason'], CancellationReason.User)
+        self.assertEqual(self.workflows.workflowState(consumer)['cancellation_reason'],
+                         CancellationReason.UnsatisfiableDependency)
         with self.workflows.conn as conn:
             self.assertEqual([row[0] for row in conn.execute(
                 'SELECT action_status FROM actions WHERE workflow_id = ? ORDER BY workflow_stage', (producer,))],
@@ -294,10 +349,21 @@ class WorkflowDependencyTests(unittest.TestCase):
         self.assertEqual(self.workflows.workflowStatus(active), ActionStatus.CANCELING)
         self.assertEqual(self.workflows.workflowStatus(final), ActionStatus.CANCELING)
         self.assertEqual(self.harness.cancellation_count, 0)
+        expected_reasons = {root: CancellationReason.User, active: CancellationReason.UnsatisfiableDependency,
+                            final: CancellationReason.UnsatisfiableDependency}
+        for workflow_id, reason in expected_reasons.items():
+            self.assertEqual(self.workflows.workflowState(workflow_id)['cancellation_reason'], reason)
+        # Upgrade the still-CANCELING descendant before process recovery. The
+        # crash hook leaves cancellation effects pending but commits its reason.
+        with self.assertRaises(SimulatedCrash):
+            self.workflows.cancelWorkflow(active)
+        expected_reasons[active] = CancellationReason.User
         self.workflows.conn.close()
         recovered = self._openWorkflows()
         recovered.progressActiveState()
         self.assertTrue(all(recovered.workflowStatus(workflow) == ActionStatus.CANCELED for workflow in (root, active, final)))
+        for workflow_id, reason in expected_reasons.items():
+            self.assertEqual(recovered.workflowState(workflow_id)['cancellation_reason'], reason)
         self.assertEqual(self.harness.cancellation_count, 1)
         self.assertEqual(self.harness.submission_count, 1)
 

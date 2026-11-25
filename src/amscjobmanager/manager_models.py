@@ -1,11 +1,11 @@
 """Transport-independent input/output models for workflow operations."""
 
-from typing import Literal
+from typing import Annotated, Literal
 from pydantic import BaseModel, Field, StrictBool, StrictStr
 
 from .manager_functions import ConfiguredMachineArguments, FunctionArguments
 from .actions_base import DependencyCondition
-from .workflow import Workflow
+from .workflow import CancellationReason, Workflow
 
 
 class SubmitWorkflowArguments(FunctionArguments):
@@ -23,16 +23,20 @@ class WorkflowIdArguments(FunctionArguments):
 
 
 class ListWorkflowArguments(FunctionArguments):
-    """Optional workflow ID, recorded-state refresh request, and overall-status filter.
+    """Filter recorded workflows by ID, overall status and cancellation reason.
 
     workflow_id (int | None) selects one row; refresh (bool) requests earlier
     polling without waiting. statuses (list[str] | None) uses OR for its uppercase
-    workflow states, combined with ID using AND; None means all and [] means none.
+    workflow states; None means all and [] means none. cancellation_reason
+    (CancellationReason | None) selects one origin, or all when None. All filters
+    combine with AND.
     """
 
     workflow_id: int | None = Field(default=None, gt=0, strict=True, description='Optional positive workflow database ID; omit for all workflows.')
     refresh: StrictBool = Field(default=False, description='Wake supervisors to poll active workflow heads before filtering; return recorded state without waiting or advancing stages.')
     statuses: list[Literal['PENDING', 'ACTIVE', 'COMPLETED', 'FAILED', 'CANCELING', 'CANCELED']] | None = Field(default=None, description='Filter overall workflow statuses using OR. COMPLETED selects fully finished workflows. Omit for all; [] matches none.')
+    # JSON requests supply enum strings despite the strict argument-model default.
+    cancellation_reason: Annotated[CancellationReason, Field(strict=False)] | None = Field(default=None, description='Filter by recorded cancellation reason: User or UnsatisfiableDependency. Omit or null for all reasons. Combines with workflow ID and status filters using AND.')
 
 
 class WorkflowDependencyFilter(FunctionArguments):
@@ -102,6 +106,8 @@ class WorkflowSummary(BaseModel):
         workflow_group (str | None): Optional group supplied at submission.
         workflow_status (str): Overall ActionStatus name. ACTIVE includes
             scheduling and completed intermediate steps; COMPLETED means done.
+        cancellation_reason (CancellationReason | None): Recorded cancellation
+            origin; User overrides UnsatisfiableDependency, None before cancellation.
         workflow_stage (int): Zero-based action position, -1 before starting,
             or the action count after full completion.
         head_action_id (int | None): Positive action ID, assigned at enqueue
@@ -121,6 +127,7 @@ class WorkflowSummary(BaseModel):
 
     workflow_id: int = Field(description='Positive workflow database ID, not a response-list index.')
     workflow_group: str | None = Field(description='Optional group supplied when the workflow was enqueued.')
+    cancellation_reason: CancellationReason | None = Field(description='User for explicit or observed root cancellation; UnsatisfiableDependency for a dependency cascade; null when no cancellation was recorded. Explicit User takes precedence.')
     workflow_status: str = Field(description='Overall status. COMPLETED means every step finished; ACTIVE includes provider-queued work and intermediate completion; dependency waits are PENDING.')
     workflow_stage: int = Field(description='Zero-based action position; -1 before starting, or the action count after full completion.')
     head_action_id: int | None = Field(description='Current positive action ID, assigned at enqueue and independent of workflow ID; null after full workflow completion.')

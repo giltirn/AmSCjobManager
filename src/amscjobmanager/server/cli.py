@@ -121,6 +121,14 @@ def parse_function_arguments(function: FunctionDescription, arguments: list[str]
             branches = field.get('anyOf', [])
             non_null = [branch for branch in branches if branch.get('type') != 'null']
             shape = {**field, **non_null[0]} if len(non_null) == 1 else field
+            # Resolve named schemas (including enums) before choosing the CLI
+            # converter, so a string enum accepts User rather than JSON text.
+            reference = shape.get('$ref', '')
+            if reference.startswith('#/'):
+                target = schema
+                for part in reference[2:].split('/'):
+                    target = target[part.replace('~1', '/').replace('~0', '~')]
+                shape = {**target, **{key: value for key, value in shape.items() if key != '$ref'}}
             kind = shape.get('type')
             if isinstance(kind, list):
                 kinds = [value for value in kind if value != 'null']

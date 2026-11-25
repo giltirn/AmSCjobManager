@@ -1,5 +1,6 @@
 """Native Pydantic schema and JSON adapter for supported workflow stage lists."""
 
+from enum import Enum
 from typing import Annotated
 
 from pydantic import Field, TypeAdapter
@@ -7,6 +8,18 @@ from pydantic import Field, TypeAdapter
 from .api_actions import APIAction
 from .compute_actions import ExecuteBatchScriptComputeAction, ExecuteJobComputeAction
 from .globus_transfer_action import GlobusTransfer
+
+
+class CancellationReason(Enum):
+    """Workflow cancellation origin, persisted by name independently of status.
+
+    User covers explicit workflow/action requests and observed provider
+    cancellations. UnsatisfiableDependency means required producers were canceled.
+    User takes precedence when both reasons apply.
+    """
+
+    User = 'User'
+    UnsatisfiableDependency = 'UnsatisfiableDependency'
 
 
 # A type tag selects one of the built-in action classes; arbitrary Python

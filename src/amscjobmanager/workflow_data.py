@@ -1,6 +1,7 @@
 from pathlib import Path
 import sqlite3
 from pydantic import BaseModel, Field, StrictBool, ValidationError
+from .workflow import CancellationReason
 from .actions_base import ActionClass, actionClass, evaluateDependencies
 from .globus_transfer_action import GlobusDataTransfers
 from .compute_action_manager import ComputeActions
@@ -97,6 +98,7 @@ class WorkflowData:
                     workflow_stage INTEGER NOT NULL,
                     workflow_status TEXT NOT NULL CHECK (workflow_status IN (
                         'PENDING', 'ACTIVE', 'COMPLETED', 'FAILED', 'CANCELING', 'CANCELED')),
+                    cancellation_reason TEXT CHECK (cancellation_reason IN ('User', 'UnsatisfiableDependency')),
                     last_status_change INTEGER NOT NULL
                 )
             """)
@@ -124,7 +126,7 @@ class WorkflowData:
             conn.execute("""
                 CREATE VIEW IF NOT EXISTS workflow_heads AS
                 SELECT j.workflow_id, j.workflow_group, j.submission_key, j.workflow_stage,
-                       j.workflow_status,
+                       j.workflow_status, j.cancellation_reason,
                        MAX(j.last_status_change, COALESCE(a.last_status_change, 0)) AS last_status_change,
                        a.action_id AS head_action_id,
                        COALESCE(a.action_class, 'NONE') AS head_action_class,
@@ -219,10 +221,10 @@ class WorkflowData:
             # Validate an explicit ID even if filters exclude it, and apply
             # filtering again after a requested asynchronous status refresh.
             try:
-                states = workflows.listWorkflows(args.workflow_id, statuses)
+                states = workflows.listWorkflows(args.workflow_id, statuses, cancellation_reason=args.cancellation_reason)
                 if args.refresh:
                     workflows.progressActiveActions(force_poll=True)
-                    states = workflows.listWorkflows(args.workflow_id, statuses)
+                    states = workflows.listWorkflows(args.workflow_id, statuses, cancellation_reason=args.cancellation_reason)
             except ValueError as exc:
                 raise FunctionError('workflow_not_found', str(exc)) from exc
 
@@ -234,6 +236,7 @@ class WorkflowData:
                 summaries.append(WorkflowSummary(
                     workflow_id=workflow_id, workflow_group=state['workflow_group'],
                     workflow_status=workflows.workflowStatus(workflow_id).name, workflow_stage=state['workflow_stage'],
+                    cancellation_reason=state['cancellation_reason'],
                     head_action_id=state['head_action_id'], head_action_type=state['head_action_type'],
                     head_action_class=state['head_action_class'].name, head_action_status=head_status.name,
                     api_status=api_status, last_status_change=state['last_status_change'],
@@ -509,32 +512,49 @@ class WorkflowData:
         return {field: bool(row[field]) for field in
                 ('producer_is_known', 'producer_has_completed', 'depends_on_canceled_action')}
 
-    def _recordCancellationIntents(self, conn: sqlite3.Connection, workflow_ids: list[int]) -> list[int]:
+    def _recordCancellationIntents(self, conn: sqlite3.Connection, workflow_ids: list[int],
+                                   *, reason: CancellationReason | None = None) -> list[int]:
         """Persist requested cancellations and their dependency closure without provider calls.
 
         conn (sqlite3.Connection) is inside this WorkflowData's transaction. workflow_ids
-        (list[int]) supplies positive workflow IDs to cancel. Return sorted list[int] of affected
+        (list[int]) supplies positive workflow IDs to cancel. reason
+        (CancellationReason | None) specifies their origin; None preserves a
+        recorded reason or defaults to User for newly observed cancellations.
+        Cascaded workflows use UnsatisfiableDependency. User always takes
+        precedence, including explicit requests for already canceled workflows.
+        Return sorted list[int] of affected
         CANCELING workflow IDs, not stage positions. All heads enter pending
         cancellation processing, including pending and completed ones. Action
         rows remain unchanged until that processing. All new intents commit with
         the caller's transaction; failed producers alone do not cascade.
         """
-        pending = set(workflow_ids)
+        requested = set(workflow_ids)
+        pending = requested.copy()
         canceling = set()
         while True:
             # Persist one wave of workflow intents before evaluating consumers.
             # Their unfinished producers can no longer satisfy dependencies.
             for workflow_id in sorted(pending):
-                workflow = conn.execute('SELECT workflow_status FROM workflows WHERE workflow_id = ?', (workflow_id,)).fetchone()
+                workflow = conn.execute('SELECT workflow_status, cancellation_reason FROM workflows WHERE workflow_id = ?',
+                                        (workflow_id,)).fetchone()
                 if workflow is None:
                     raise ValueError(f'Unknown workflow_id: {workflow_id}')
-                if workflow['workflow_status'] != ActionStatus.CANCELED.name:
-                    # Keep retries idempotent. Action status and submission
-                    # history are left for pending cancellation processing.
-                    conn.execute('UPDATE workflows SET workflow_status = ?, last_status_change = ? '
-                                 'WHERE workflow_id = ? AND workflow_status != ?',
-                                 (ActionStatus.CANCELING.name, int(time.time()),
-                                  workflow_id, ActionStatus.CANCELING.name))
+
+                # Preserve explicit cancellations when later dependency waves
+                # or observed action statuses revisit the same workflow.
+                cancellation_reason = workflow['cancellation_reason']
+                if workflow_id in requested and reason is not None and cancellation_reason != CancellationReason.User.name:
+                    cancellation_reason = reason.name
+                if cancellation_reason is None:
+                    cancellation_reason = (CancellationReason.User if workflow_id in requested
+                                           else CancellationReason.UnsatisfiableDependency).name
+                status = (ActionStatus.CANCELED if workflow['workflow_status'] == ActionStatus.CANCELED.name
+                          else ActionStatus.CANCELING)
+                if workflow['workflow_status'] != status.name or workflow['cancellation_reason'] != cancellation_reason:
+                    conn.execute('UPDATE workflows SET workflow_status = ?, cancellation_reason = ?, '
+                                 'last_status_change = ? WHERE workflow_id = ?',
+                                 (status.name, cancellation_reason, int(time.time()), workflow_id))
+                if status == ActionStatus.CANCELING:
                     canceling.add(workflow_id)
 
             # Ordinary passes without canceled producers need no graph scan.
@@ -603,7 +623,9 @@ class WorkflowData:
         """Cancel a workflow and consumers requiring its unfinished producers.
 
         workflow_id (positive int) is a workflow database ID. Stop executing heads
-        throughout the cancellation cascade. Return None. Preserve successful
+        throughout the cancellation cascade. Record User for this workflow and
+        UnsatisfiableDependency for cascaded consumers; preserve prior User
+        reasons. Return None. Preserve successful
         action history and OR alternatives with another noncanceled producer. Persist
         the entire cascade before external calls; failures retain retryable intent
         across retries and recovery.
@@ -612,7 +634,7 @@ class WorkflowData:
         if type(workflow_id) is not int or workflow_id < 1:
             raise ValueError('workflow_id must be a positive integer')
         with self.conn as conn:
-            canceling = self._recordCancellationIntents(conn, [workflow_id])
+            canceling = self._recordCancellationIntents(conn, [workflow_id], reason=CancellationReason.User)
         self._maybeSimulateCrash('workflow_cancellation_cascade_persisted')
         if canceling:
             self._maybeSimulateCrash('workflow_head_canceling_persisted')
@@ -688,19 +710,22 @@ class WorkflowData:
         No execution or API poll occurs.
         """
         with self.conn as conn:
-            result = conn.execute('SELECT workflow_id, workflow_group, submission_key, workflow_stage, workflow_status, '
+            result = conn.execute('SELECT workflow_id, workflow_group, submission_key, workflow_stage, workflow_status, cancellation_reason, '
                                   'last_status_change, head_action_id, head_action_class, head_action_type, '
                                   'head_action_status FROM workflow_heads WHERE workflow_id = ?', (workflow_id,)).fetchone()
             if result is None:
                 raise ValueError(f'Workflow {workflow_id} does not exist')
             row = dict(result)
             row['workflow_status'] = ActionStatus[row['workflow_status']]
+            row['cancellation_reason'] = (None if row['cancellation_reason'] is None
+                                          else CancellationReason[row['cancellation_reason']])
             row['head_action_status'] = ActionStatus[row['head_action_status']]
             row['head_action_class'] = ActionClass[row['head_action_class']]
             return row
 
     def listWorkflows(self, workflow_id: int | None = None,
-                      statuses: ActionStatus | list[ActionStatus] | None = None) -> list[dict]:
+                      statuses: ActionStatus | list[ActionStatus] | None = None,
+                      *, cancellation_reason: CancellationReason | None = None) -> list[dict]:
         """Return workflow state dictionaries, ordered by workflow ID.
 
         Args:
@@ -712,6 +737,9 @@ class WorkflowData:
                 combined with OR and the ID/status filters with AND. None
                 permits all statuses; [] matches none. COMPLETED means every
                 step finished, not intermediate head-action completion.
+            cancellation_reason (CancellationReason | None, keyword-only): Select
+                one recorded cancellation origin, combined with other filters
+                using AND. None imposes no reason filter, including uncanceled work.
 
         Returns:
             list[dict]: Matching workflowState dictionaries in ascending workflow_id
@@ -723,6 +751,9 @@ class WorkflowData:
                     identifier, retained after completion/cancellation.
                 workflow_status (ActionStatus): Persisted overall status; ACTIVE
                     includes scheduling, provider-held, and completed intermediate heads.
+                cancellation_reason (CancellationReason | None): User for explicit
+                    or observed root cancellations, UnsatisfiableDependency for
+                    cascades, None when no cancellation has been recorded.
                 workflow_stage (int): Zero-based action position, -1 before
                     the first action, or the action count after full completion.
                 head_action_id (int | None): Positive action database key,
@@ -737,7 +768,7 @@ class WorkflowData:
 
         Raises:
             ValueError: workflow_id is invalid or an explicit ID does not exist.
-            TypeError: statuses is not an ActionStatus or a list of them.
+            TypeError: statuses or cancellation_reason has an unsupported type.
 
         This reads recorded state without polling or progressing workflows.
         Use the WorkflowManager lock when its background thread is running.
@@ -750,8 +781,10 @@ class WorkflowData:
             not isinstance(statuses, list) or any(not isinstance(status, ActionStatus) for status in statuses)
         ):
             raise TypeError("statuses must be an ActionStatus or a list of ActionStatus values")
+        if cancellation_reason is not None and not isinstance(cancellation_reason, CancellationReason):
+            raise TypeError('cancellation_reason must be a CancellationReason or None')
         with self.conn as conn:
-            # Filter by the persisted overall status in SQL, retaining the error
+            # Filter persisted workflow fields in SQL, retaining the error
             # for an unknown explicit ID even when a status filter is supplied.
             if workflow_id is not None and conn.execute('SELECT 1 FROM workflows WHERE workflow_id = ?', (workflow_id,)).fetchone() is None:
                 raise ValueError(f'Workflow {workflow_id} does not exist')
@@ -765,6 +798,10 @@ class WorkflowData:
             if statuses is not None:
                 query += (' AND ' if has_where else ' WHERE ') + 'workflow_status IN (' + ','.join('?' for _ in statuses) + ')'
                 params.extend(status.name for status in statuses)
+                has_where = True
+            if cancellation_reason is not None:
+                query += (' AND ' if has_where else ' WHERE ') + 'cancellation_reason = ?'
+                params.append(cancellation_reason.name)
             rows = conn.execute(query + ' ORDER BY workflow_id', params).fetchall()
             return [self.workflowState(row['workflow_id']) for row in rows]
 

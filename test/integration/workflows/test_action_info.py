@@ -25,6 +25,7 @@ from amscjobmanager.compute_actions import ExecuteBatchScriptComputeAction, Exec
 from amscjobmanager.globus_transfer_action import GlobusTransfer
 from amscjobmanager.manager_functions import FunctionError
 from amscjobmanager.server.functions import FunctionRegistry
+from amscjobmanager.workflow import CancellationReason
 from amscjobmanager.workflow_data import ActionInfoResult, WorkflowData
 
 
@@ -54,6 +55,46 @@ class ActionInfoTests(unittest.TestCase):
             GlobusTransfer('destination', '/out/<WORKFLOWID>', 'source', '/in', source_path_type='filesystem'),
             APIAction([MakeDirectory('local', '/tmp/example'), WriteFile('local', '/tmp/example/data', b'\x00\xff')]),
         ]
+
+    def test_workflow_listing_filters_cancellation_reason(self):
+        """Combine reason, ID and status filters for Python and MCP without polling.
+
+        Cancel a producer to create both reason values and leave another
+        workflow pending. Exercise every SQL filter combination, omitted/null
+        reasons, malformed inputs, and filtering after a requested refresh.
+        """
+        root = self.workflows.enqueueWorkflow(APIAction(producer_key='root'))
+        dependent = self.workflows.enqueueWorkflow(APIAction(depends_on='root'))
+        pending = self.workflows.enqueueWorkflow(self.compute)
+        self.workflows.cancelWorkflow(root)
+        registry = FunctionRegistry(self.workflows)
+        for reason, expected in ((CancellationReason.User, root),
+                                 (CancellationReason.UnsatisfiableDependency, dependent)):
+            for workflow_id in (None, expected):
+                for statuses in (None, [ActionStatus.CANCELED]):
+                    rows = self.workflows.listWorkflows(workflow_id, statuses, cancellation_reason=reason)
+                    self.assertEqual([row['workflow_id'] for row in rows], [expected])
+            args = {'cancellation_reason': reason.value, 'statuses': ['CANCELED'], 'refresh': True}
+            with patch.object(self.workflows, 'progressActiveActions') as refresh:
+                result, _ = registry.invoke(self.workflows, 'mcp', 'list_workflows', args)
+            refresh.assert_called_once_with(force_poll=True)
+            self.assertEqual([row['workflow_id'] for row in result['result']], [expected])
+            self.assertEqual(result['result'][0]['cancellation_reason'], reason.value)
+            self.assertEqual(self.workflows.listWorkflows(pending, cancellation_reason=reason), [])
+            self.assertEqual(self.workflows.listWorkflows(statuses=[], cancellation_reason=reason), [])
+            self.assertEqual(self.workflows.listWorkflows(statuses=ActionStatus.FAILED, cancellation_reason=reason), [])
+        for args in ({}, {'cancellation_reason': None}):
+            result, _ = registry.invoke(self.workflows, 'mcp', 'list_workflows', args)
+            self.assertEqual([row['workflow_id'] for row in result['result']], [root, dependent, pending])
+        for invalid in ('user', 'Other', True, ['User']):
+            with self.assertRaises(ValidationError):
+                registry.invoke(self.workflows, 'mcp', 'list_workflows', {'cancellation_reason': invalid})
+        with self.assertRaises(TypeError):
+            self.workflows.listWorkflows(cancellation_reason='User')
+        with self.assertRaises(FunctionError) as caught:
+            registry.invoke(self.workflows, 'mcp', 'list_workflows',
+                            {'workflow_id': 999, 'cancellation_reason': 'User'})
+        self.assertEqual(caught.exception.code, 'workflow_not_found')
 
     def test_workflow_action_listing_covers_all_stages_and_recorded_states(self):
         """List mixed stages in order, preferring manager state without polling or mutation.

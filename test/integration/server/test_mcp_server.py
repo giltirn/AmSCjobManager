@@ -191,10 +191,12 @@ class MCPToolTests(unittest.IsolatedAsyncioTestCase):
             'count': {'type': 'integer', 'minimum': 0, 'default': 3},
             'enabled': {'type': 'boolean', 'default': True},
             'label': {'type': 'string'},
+            'reason': {'anyOf': [{'$ref': '#/$defs/Reason'}, {'type': 'null'}]},
             'offset': {'type': 'number'},
             'statuses': {'anyOf': [{'type': 'array', 'items': {'type': 'string', 'enum': ['FAILED', 'COMPLETED']}}, {'type': 'null'}]},
             'metadata': {'type': 'object', 'properties': {'mode': {'type': 'string'}}, 'required': ['mode']},
         }}
+        schema['$defs'] = {'Reason': {'type': 'string', 'enum': ['User', 'UnsatisfiableDependency']}}
         tool = Tool(name='example', description='Synthetic tool for schema conversion', input_schema=schema,
                     output_schema={'type': 'object', 'properties': {'items': {'type': 'array', 'items': {'$ref': '#/$defs/Item'}}},
                                    '$defs': {'Item': {'type': 'object', 'properties': {
@@ -203,6 +205,7 @@ class MCPToolTests(unittest.IsolatedAsyncioTestCase):
         cases = [([], {}), (['--no-enabled'], {'enabled': False}), (['--enabled'], {'enabled': True}),
                  (['--count', '0'], {'count': 0}), (['--offset', '0.5'], {'offset': 0.5}),
                  (['--label', 'hello world'], {'label': 'hello world'}),
+                 (['--reason', 'User'], {'reason': 'User'}),
                  (['--statuses', 'FAILED', 'COMPLETED'], {'statuses': ['FAILED', 'COMPLETED']}),
                  (['--metadata', '{"mode":"test"}'], {'metadata': {'mode': 'test'}})]
         for tokens, expected in cases:
@@ -219,7 +222,7 @@ class MCPToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('show this help message and exit', help_text)
         self.assertIn('manager_client.py -h example', help_text)
         self.assertIn('manager_client.py --help example', help_text)
-        for tokens in (['--count', '-1'], ['--count'], ['--statuses', 'INVALID'],
+        for tokens in (['--count', '-1'], ['--count'], ['--statuses', 'INVALID'], ['--reason', 'Invalid'],
                        ['--unknown'], ['--offset', 'nan'], ['--metadata', '{broken']):
             with self.subTest(invalid_tokens=tokens), self.assertRaises(ValueError):
                 parse_function_arguments(tool, tokens)
@@ -688,6 +691,17 @@ class MCPToolTests(unittest.IsolatedAsyncioTestCase):
             records = result.structured_content['result']
             self.assertEqual([row['workflow_id'] for row in records], [first, second])
             self.assertEqual([row['workflow_status'] for row in records], ['PENDING', 'CANCELED'])
+            self.assertEqual([row['cancellation_reason'] for row in records], [None, 'User'])
+            # The enum filter is advertised and validated by the SDK, and
+            # combines with existing workflow status and identity filters.
+            filtered = await call_mcp(client, 'list_workflows',
+                                      {'cancellation_reason': 'User', 'statuses': ['CANCELED']})
+            self.assertFalse(filtered.is_error)
+            self.assertEqual([row['workflow_id'] for row in filtered.structured_content['result']], [second])
+            excluded = await call_mcp(client, 'list_workflows',
+                                      {'workflow_id': second, 'cancellation_reason': 'UnsatisfiableDependency'})
+            self.assertEqual(excluded.structured_content, {'result': []})
+
             self.assertEqual(records[0]['head_action_status'], 'PENDING')
             self.assertIsNone(records[0]['api_status'])
             self.assertNotIn('workflow', records[0])
@@ -988,6 +1002,18 @@ class MCPSubprocessTests(unittest.TestCase):
                                        capture_output=True, text=True, timeout=15)
                 self.assertEqual(completed.returncode, 0, completed.stderr)
                 self.assertEqual(len(json.loads(completed.stdout)['results'][0]['result']), 2)
+
+                # No fixture workflow was canceled: the reason filter must
+                # exclude all of them and remain discoverable in generated help.
+                completed = run_client(base + ['list_workflows', '--cancellation-reason', 'User'],
+                                       capture_output=True, text=True, timeout=15)
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                self.assertEqual(json.loads(completed.stdout)['results'][0]['result'], [])
+                completed = run_client(base + ['-h', 'list_workflows'],
+                                       capture_output=True, text=True, timeout=15)
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                self.assertIn('--cancellation-reason', completed.stdout)
+                self.assertIn('UnsatisfiableDependency', completed.stdout)
 
                 # The CLI discovers action listing and its help from the server,
                 # returning all stages in workflow order as parseable JSON.

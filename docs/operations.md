@@ -171,6 +171,24 @@ requests. A direct cancellation error is
 raised to the caller while leaving its persisted intent available for retry.
 Cancellation has no fixed attempt limit.
 
+Workflow cancellation intent also persists `cancellation_reason`, using the
+`CancellationReason` enum from `amscjobmanager.workflow`:
+
+- `User`: an explicit workflow/action cancellation or an observed provider
+  cancellation at the root of a cascade.
+- `UnsatisfiableDependency`: cancellation propagated because required unfinished
+  producers were canceled.
+
+The reason is recorded in the same transaction as the cascade, before remote
+cancellation calls, and survives recovery from `CANCELING` to `CANCELED`.
+Explicitly canceling a workflow already canceled by a dependency upgrades its
+reason to `User`; later cascades or status observations cannot overwrite that
+choice. Repeated requests with the same reason leave recorded state unchanged.
+`workflowState()` and `listWorkflows()` return the enum or `None` when no
+cancellation has been recorded. MCP/CLI `list_workflows` returns its string value
+or JSON `null`. This records provenance only; canceled workflows are not
+restarted automatically.
+
 An ambiguously submitted action is looked up by name without submitting more
 work. If indexing may lag, reconciliation waits for the submission backoff
 interval before accepting that no task was found. If a remote task is already

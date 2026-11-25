@@ -84,7 +84,10 @@ that require its unfinished producers, transitively, including chains already
 executing earlier stages. Successful producer history remains valid; OR branches
 and repeated keys survive while another producer is not ruled out by cancellation. New
 submissions requiring canceled producers are rejected. Later replacement
-producers do not restart workflows already canceled by a cascade.
+producers do not restart workflows already canceled by a cascade. Workflow
+records distinguish `CancellationReason.User` from
+`CancellationReason.UnsatisfiableDependency`; an explicit cancellation always
+retains or upgrades to `User`. See [cancellation](operations.md#cancellation).
 
 ### Inspect dependency groups
 

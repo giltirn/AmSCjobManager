@@ -383,6 +383,8 @@ python utilities/manager_client.py list_workflows
 python utilities/manager_client.py list_workflows --workflow-id 1 --refresh
 
 python utilities/manager_client.py list_workflows --statuses FAILED COMPLETED
+# Find workflows canceled by a dependency cascade
+python utilities/manager_client.py list_workflows --statuses CANCELED --cancellation-reason UnsatisfiableDependency
 
 python utilities/manager_client.py list_workflows --no-refresh
 
@@ -455,7 +457,7 @@ Use `--url` to select an endpoint other than `http://127.0.0.1:8765/mcp`.
 The client does not load manager configuration, site credentials, or databases.
 Traditional commands cannot be combined with --request, --file, or --list-tools.
 
-`list_workflows(workflow_id=None, refresh=False, statuses=None)` returns all recorded workflows
+`list_workflows(workflow_id=None, refresh=False, statuses=None, cancellation_reason=None)` returns all recorded workflows
 in ID order, including completed and canceled ones, or a one-element list for
 an explicit ID. An empty database returns an empty list; an unknown explicit
 ID is an error. Each record contains:
@@ -474,6 +476,12 @@ workflow excluded by its status returns an empty list. `null` includes every
 status, and `[]` matches none. Filtering by `COMPLETED` selects finished workflows,
 not workflows whose head completed an intermediate step. Refresh happens before
 filtering, so newly observed failures/completions can appear immediately.
+
+`cancellation_reason` optionally selects `User` or `UnsatisfiableDependency`,
+combined with the workflow ID and status filters using AND. Omitting it or passing
+`null` imposes no reason restriction, including workflows never canceled. For
+example, MCP arguments `{"statuses": ["CANCELED"], "cancellation_reason":
+"UnsatisfiableDependency"}` select canceled consumers of canceled producers.
 
 Enums are returned as their string names. Serialized action definitions are
 excluded. The MCP structured result wraps the list in `result`, following the
@@ -581,6 +589,12 @@ including scripts, arguments, launch hooks, and dependency metadata.
 
 For the full wallet-blocked inspection and recharge procedure, see
 [finding actions waiting for funds](compute_wallets.md#finding-actions-waiting-for-funds).
+
+`list_workflows` includes `cancellation_reason`: `"User"` for explicit or observed
+root cancellations, `"UnsatisfiableDependency"` for dependency cascades, or `null`
+when no cancellation has been recorded. Explicit cancellation overrides a prior
+dependency reason, including for an already canceled workflow. These reasons
+persist through recovery and do not automatically restart canceled workflows.
 
 ## Finding a workflow's actions
 

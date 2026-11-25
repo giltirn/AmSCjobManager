@@ -1,6 +1,6 @@
 from pathlib import Path
 import sqlite3
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, StrictBool, ValidationError
 from .actions_base import ActionClass, actionClass, evaluateDependencies
 from .globus_transfer_action import GlobusDataTransfers
 from .compute_action_manager import ComputeActions
@@ -10,7 +10,7 @@ from .action_manager import ActionManager, ActionStatus, ActionStatusGroup, Simu
 from .logging import wfmanLog
 from .globals import addSandboxDirs, getSandboxDirs, removeSandboxDirs
 from .manager_functions import EmptyFunctionResult, FunctionArguments, FunctionDefinition, FunctionError
-from .action_info import ActionInfo
+from .action_info import ActionInfo, ActionSummaryInfo
 from .manager_models import (
     ListWorkflowArguments, MachineFilter, SandboxArguments, SandboxDirectoryListing,
     SubmitWorkflowArguments, WorkflowIdArguments, WorkflowListing, WorkflowReceipt, WorkflowSummary,
@@ -18,19 +18,24 @@ from .manager_models import (
 )
 import time
 import json
-from typing import Tuple
+from typing import Annotated, Tuple
 
 
 class ActionInfoArguments(FunctionArguments):
-    """action_id (positive strict int) selects a global action database record."""
+    """Select action_id (positive strict int); detailed (strict bool) defaults False.
+
+    False returns curated summary fields; True returns the complete definition.
+    Both forms include recorded identity and execution metadata without polling.
+    """
 
     action_id: int = Field(gt=0, strict=True, description='Global action database ID, not a workflow ID or stage index.')
+    detailed: StrictBool = Field(default=False, description='Return the complete definition, including scripts and arguments, instead of the curated summary.')
 
 
 class ActionInfoResult(BaseModel):
-    """result (ActionInfo) wraps one recorded action for the MCP/CLI response envelope."""
+    """result (ActionSummaryInfo | ActionInfo) wraps one recorded action for the MCP/CLI response envelope."""
 
-    result: ActionInfo = Field(description='Recorded details for one queued, executing or historical action.')
+    result: Annotated[ActionSummaryInfo | ActionInfo, Field(discriminator='detailed')] = Field(description='Recorded summary by default, or complete definition when detailed is true.')
 
 
 class WorkflowData:
@@ -149,12 +154,14 @@ class WorkflowData:
         def _get_action_info(workflows: WorkflowData, args: ActionInfoArguments) -> ActionInfoResult:
             """Inspect args.action_id (global int) through workflows (WorkflowData).
 
-            Return ActionInfoResult containing the same ActionInfo instance without provider polls.
+            Return ActionInfoResult containing a summary by default or full details
+            when args.detailed is True, without provider polls.
             The caller supplies the workflow-manager lock. Unknown IDs produce
             public errors; details models enforce registered schemas.
             """
             try:
-                info = workflows.getActionDetails(args.action_id)
+                info = (workflows.getActionDetails(args.action_id) if args.detailed
+                        else workflows.getActionSummary(args.action_id))
             except ValidationError:
                 # Invalid manager details are backend schema errors, not missing IDs.
                 raise
@@ -242,7 +249,7 @@ class WorkflowData:
             ] for group in groups])
 
         return (
-            FunctionDefinition('get_action_info', 'Read a complete action definition and recorded execution details by global action_id, including pending stages. Includes scripts and arguments; does not poll providers.', _get_action_info, read_only=True, idempotent=True),
+            FunctionDefinition('get_action_info', 'Read a curated action summary and recorded execution details by global action_id, including pending stages. Set detailed=true for the complete definition, including scripts and arguments. Does not poll providers.', _get_action_info, read_only=True, idempotent=True),
             FunctionDefinition('submit_workflow', 'Persist an ordered workflow for background execution, or retrieve a keyed submission.', _submit_workflow),
             FunctionDefinition('cancel_workflow', 'Request workflow cancellation, including its current compute or transfer job.', _cancel_workflow, idempotent=True),
             FunctionDefinition('list_workflows', 'List all workflows, or select one by its positive workflow_id.', _list_workflows, read_only=True, idempotent=True),
@@ -250,18 +257,19 @@ class WorkflowData:
             FunctionDefinition('list_sandbox_directories', 'List registered sandbox directories for all machines or one selected machine.', _list_sandboxes, read_only=True, idempotent=True),
         )
 
-    def getActionSummary(self, action_id: int) -> dict:
-        """Read curated action information alongside its identity and execution state.
+    def getActionSummary(self, action_id: int) -> ActionSummaryInfo:
+        """Read curated action fields alongside recorded workflow and execution metadata.
 
-        action_id (positive int) is a global database ID. Return a dictionary
-        with identity/status/stage fields, summary (the action's curated dict),
-        and execution (recorded field dict or None before manager registration).
-        Unknown IDs raise ValueError. This Python-only query does not poll or
-        start work; callers supply any running WorkflowManager lock.
+        action_id (positive int) is a global database ID, not a workflow ID or
+        stage index. Return ActionSummaryInfo with a registered summary model,
+        identity/status/stage fields, and optional execution model (None before
+        manager registration). Unknown IDs raise ValueError. Reads do not poll
+        or start work; callers supply any running WorkflowManager lock.
         """
         details = self.getActionDetails(action_id)
-        return dict(details.model_dump(exclude={'definition'}),
-                    summary=details.definition.getActionSummary())
+        return ActionSummaryInfo(
+            **details.model_dump(exclude={'definition', 'execution', 'detailed'}),
+            summary=details.definition.getActionSummary(), execution=details.execution)
 
     def getActionDetails(self, action_id: int) -> ActionInfo:
         """Read a complete action definition and recorded state as a Pydantic model.
@@ -270,7 +278,7 @@ class WorkflowData:
         ID or list position. Return ActionInfo: action_id/workflow_id (int),
         workflow_stage (zero-based int), action_class/action_type (str),
         action_status (ActionStatus name), definition (concrete Pydantic action
-        dataclass), and execution (manager-owned Pydantic model, or None before
+        dataclass), detailed (always True), and execution (manager-owned Pydantic model, or None before
         registration). Stored paths remain unexpanded. Manager status takes
         precedence over the workflow's copied status. Unknown IDs raise
         ValueError. Do not poll or change records; callers supply any running

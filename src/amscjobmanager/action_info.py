@@ -1,10 +1,11 @@
 """Registry-backed Pydantic action definitions and manager execution details."""
 
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
 
 from .actions_base import ActionDefinition
+from .action_summaries import ActionSummaryType
 from .schema_registry import RegisteredSchema
 
 
@@ -73,15 +74,21 @@ class ManagedActionDetails(BaseModel):
     execution: Annotated[ActionExecutionDetails, _execution_schema]
 
 
-class ActionInfo(BaseModel):
-    """Action identity, complete definition, and optional recorded execution details.
+class ManagedActionSummary(BaseModel):
+    """Registered curated summary and recorded manager execution model, without provider polls."""
 
-    IDs are positive database keys; workflow_stage is zero-based. action_status
-    is the latest recorded manager status when present, otherwise the queued
-    status. definition is the concrete action dataclass, retaining unexpanded
-    paths. execution is the manager's concrete details model, or None before a
-    manager record exists. Both fields advertise their registered unions
-    directly. Reads do not poll providers or change stored records.
+    summary: ActionSummaryType
+    execution: Annotated[ActionExecutionDetails, _execution_schema]
+
+
+class ActionRecordInfo(BaseModel):
+    """Shared recorded action identity and optional execution metadata.
+
+    IDs are positive database keys; workflow_stage is zero-based. action_class
+    selects the manager category; action_type names the concrete Python class.
+    action_status is the latest recorded manager status, otherwise the queued
+    status. execution is a registered manager model, or None before a manager
+    record exists. Timestamps use Unix seconds. Reads do not poll providers.
     """
 
     action_id: int = Field(description='Positive global action database ID.')
@@ -90,5 +97,18 @@ class ActionInfo(BaseModel):
     action_class: str = Field(description='Manager category: COMPUTE, TRANSFER or API.')
     action_type: str = Field(description='Concrete Python action class name.')
     action_status: str = Field(description='Recorded ActionStatus name; no remote poll is performed.')
-    definition: Annotated[ActionDefinition, _action_schema] = Field(description='Complete Pydantic action dataclass, including scripts, arguments and dependency metadata.')
     execution: Annotated[ActionExecutionDetails, _execution_schema] | None = Field(description='Registered manager-owned execution details, or null before a manager record exists. execution_type selects the concrete schema. Timestamps use Unix seconds; api_key is a provider task/job ID, never an authentication token.')
+
+
+class ActionInfo(ActionRecordInfo):
+    """Complete action definition and recorded identity/execution; detailed is always True."""
+
+    detailed: Literal[True] = True
+    definition: Annotated[ActionDefinition, _action_schema] = Field(description='Complete Pydantic action dataclass, including scripts, arguments and dependency metadata.')
+
+
+class ActionSummaryInfo(ActionRecordInfo):
+    """Curated registered summary and recorded identity/execution; detailed is always False."""
+
+    detailed: Literal[False] = False
+    summary: ActionSummaryType = Field(description='Curated action fields; summary_type selects the registered schema.')

@@ -15,13 +15,22 @@ from pydantic.dataclasses import dataclass
 
 from support.action_manager_helpers import DirectComputeActions
 from amscjobmanager.action_manager import ActionStatus
+from amscjobmanager.action_summaries import registerActionSummarySchema
 from amscjobmanager.action_info import registerActionSchema
-from amscjobmanager.actions_base import ActionClass, ComputeActionBase
+from amscjobmanager.actions_base import ActionClass, ComputeActionBase, ComputeSummary
 from amscjobmanager.compute_action_manager import ComputeActionFilter
 from amscjobmanager.compute_actions import ExecuteBatchScriptComputeAction, ExecuteJobComputeAction
 from amscjobmanager.globus_transfer_action import GlobusTransfer
 from amscjobmanager.workflow_data import WorkflowData
 from amscjobmanager.server.functions import FunctionRegistry
+
+
+@registerActionSummarySchema
+class DescribedComputeSummary(ComputeSummary):
+    """Custom registered compute summary retaining custom_detail (str)."""
+
+    summary_type: Literal['described_compute'] = 'described_compute'
+    custom_detail: str
 
 
 @registerActionSchema
@@ -31,9 +40,10 @@ class DescribedComputeAction(ComputeActionBase):
 
     type: Literal['described_compute'] = field(default='described_compute', kw_only=True)
 
-    def getActionSummary(self) -> dict:
+    def getActionSummary(self) -> DescribedComputeSummary:
         """Return the base compute metadata plus custom_detail (str); take no arguments."""
-        return dict(super().getActionSummary(), custom_detail='custom metadata')
+        return DescribedComputeSummary(**super().getActionSummary().model_dump(exclude={'summary_type'}),
+                                       custom_detail='custom metadata')
 
 
 class ComputeActionQueryTests(unittest.TestCase):
@@ -123,20 +133,21 @@ class ComputeActionQueryTests(unittest.TestCase):
             details.assert_not_called()
         for result in listing.result:
             info = self.computes.getActionSummary(result.action_id)
-            self.assertEqual({key: info[key] for key in result.model_dump()}, result.model_dump())
-            self.assertEqual(info['action_status'], 'FAILED')
-            self.assertEqual(info['api_key'], 'provider-id')
-            self.assertEqual(info['last_submission_error'], 'server diagnostic')
-            self.assertEqual(info['submission_attempts'], 1)
-            self.assertEqual(info['last_submission_attempt'], 1234)
-            self.assertIsInstance(info['last_update'], int)
-            self.assertNotIn('details', info)
+            self.assertEqual({key: dict(info.summary.model_dump(), **info.execution.model_dump())[key]
+                              for key in result.model_dump()}, result.model_dump())
+            self.assertEqual(info.execution.action_status, 'FAILED')
+            self.assertEqual(info.execution.api_key, 'provider-id')
+            self.assertEqual(info.execution.last_submission_error, 'server diagnostic')
+            self.assertEqual(info.execution.submission_attempts, 1)
+            self.assertEqual(info.execution.last_submission_attempt, 1234)
+            self.assertIsInstance(info.execution.last_update, int)
+            self.assertNotIn('details', info.model_dump())
         for action, action_id in ((self.action, executable_id), (batch, batch_id)):
             expected = {field.name: getattr(action, field.name) for field in fields(action)}
             self.assertIs(action.getActionDetails(), action)
             self.assertEqual(self.computes.getActionDetails(action_id).definition, action)
             self.assertEqual(TypeAdapter(type(action)).dump_python(action.getActionDetails()), expected)
-            self.assertEqual(action.getActionSummary(), {'machine': action.machine, 'account': action.account,
+            self.assertEqual(action.getActionSummary().model_dump(), {'summary_type': 'compute', 'machine': action.machine, 'account': action.account,
                 'queue': action.queue, 'time': action.time, 'nodes': action.nodes, 'rundir': action.rundir})
         self.assertNotIn('private', listing.model_dump_json())
         self.assertNotIn('/secret/program', listing.model_dump_json())
@@ -148,12 +159,12 @@ class ComputeActionQueryTests(unittest.TestCase):
                                        nodes=1, rundir='/custom/run')
         workflow_id, action_id = self.record(action, ActionStatus.SCHEDULING, 'INSUFFICIENT_WALLET_BALANCE')
         info = self.computes.getActionSummary(action_id)
-        self.assertEqual(info['custom_detail'], 'custom metadata')
-        self.assertEqual(info['workflow_id'], workflow_id)
-        self.assertEqual(info['account'], 'project')
-        self.assertEqual(info['rundir'], '/custom/run')
-        self.assertIsNone(info['api_key'])
-        self.assertIsNone(info['last_submission_attempt'])
+        self.assertEqual(info.summary.custom_detail, 'custom metadata')
+        self.assertEqual(info.execution.workflow_id, workflow_id)
+        self.assertEqual(info.summary.account, 'project')
+        self.assertEqual(info.summary.rundir, '/custom/run')
+        self.assertIsNone(info.execution.api_key)
+        self.assertIsNone(info.execution.last_submission_attempt)
         result = self.computes.listActiveAndPastComputeActions().result[0]
         self.assertEqual(result.rundir, '/custom/run')
         self.assertNotIn('custom_detail', result.model_dump())
@@ -169,16 +180,16 @@ class ComputeActionQueryTests(unittest.TestCase):
         transfers = self.workflows.getManager(ActionClass.TRANSFER)
         transfers._recordSchedulingIntentIfNew(action, workflow_id, action_id)
         info = transfers.getActionSummary(action_id)
-        self.assertEqual(info['origin'], 'source:/in/<WORKFLOWID>')
-        self.assertEqual(info['destination'], 'destination:/out/<WORKFLOWID>')
-        self.assertEqual(info['workflow_id'], workflow_id)
-        self.assertEqual(info['action_id'], action_id)
-        self.assertEqual(info['action_type'], 'GlobusTransfer')
-        self.assertEqual(info['action_status'], 'SCHEDULING')
-        self.assertEqual(info['submission_attempts'], 0)
-        self.assertIsNone(info['api_key'])
-        self.assertIsNone(info['api_status'])
-        self.assertNotIn('rundir', info)
+        self.assertEqual(info.summary.origin, 'source:/in/<WORKFLOWID>')
+        self.assertEqual(info.summary.destination, 'destination:/out/<WORKFLOWID>')
+        self.assertEqual(info.execution.workflow_id, workflow_id)
+        self.assertEqual(info.execution.action_id, action_id)
+        self.assertEqual(info.execution.action_type, 'GlobusTransfer')
+        self.assertEqual(info.execution.action_status, 'SCHEDULING')
+        self.assertEqual(info.execution.submission_attempts, 0)
+        self.assertIsNone(info.execution.api_key)
+        self.assertIsNone(info.execution.api_status)
+        self.assertNotIn('rundir', info.summary.model_dump())
 
     def test_unknown_action_id_has_a_clear_error(self):
         """Report a missing execution record as ValueError, without requesting provider state."""
@@ -220,7 +231,8 @@ class ComputeActionQueryTests(unittest.TestCase):
         self.assertEqual(result.result[0].api_status, 'queued')
         self.assertEqual(result.result[0].last_submission_attempt, 1234)
         self.assertEqual(result.result[0].submission_attempts, 1)
-        self.assertEqual({key: info[key] for key in result.result[0].model_dump()}, result.result[0].model_dump())
+        self.assertEqual({key: dict(info.summary.model_dump(), **info.execution.model_dump())[key]
+                          for key in result.result[0].model_dump()}, result.result[0].model_dump())
         self.assertEqual(self.workflows.workflowState(workflow), state)
 
     def test_registry_exposes_typed_query_and_rejects_invalid_filters(self):

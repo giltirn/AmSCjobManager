@@ -119,7 +119,7 @@ class ActionWorkerTests(unittest.TestCase):
             action_id = workflows.workflowState(workflow_id)['head_action_id']
             self.assertEqual(manager.waitForAction(action_id, check_freq=.005), ActionStatus.COMPLETED)
             self.assertEqual((first.read_text(), second.read_text()), ('1', '2'))
-            self.assertEqual(manager.getActionSummary(action_id)['next_operation'], 2)
+            self.assertEqual(manager.getActionSummary(action_id).execution.next_operation, 2)
             workflows.progressActiveState()
             self.assertEqual(workflows.workflowStatus(workflow_id), ActionStatus.COMPLETED)
         finally:
@@ -504,7 +504,7 @@ class ActionWorkerTests(unittest.TestCase):
                 self.assertTrue(finished.wait(2))
                 cancel.assert_not_called()
                 self.assertEqual(manager.queryRecordedStatus(action_id)[0], ActionStatus.CANCELING)
-                self.assertEqual(manager.getActionSummary(action_id)['api_key'], 'remote-1')
+                self.assertEqual(manager.getActionSummary(action_id).execution.api_key, 'remote-1')
                 self.assertEqual(manager._action_workers, {})
         finally:
             self.answer.set()
@@ -670,7 +670,7 @@ class ActionWorkerTests(unittest.TestCase):
                         self.answer.set()
                         self.assertEqual(manager.waitForAction(action_id, check_freq=.005), ActionStatus.CANCELED)
                         self.assertEqual(manager.queryRecordedStatus(action_id)[0], ActionStatus.CANCELED)
-                        self.assertEqual(manager.getActionSummary(action_id)['next_operation'], 1)
+                        self.assertEqual(manager.getActionSummary(action_id).execution.next_operation, 1)
                         self.assertEqual(first.read_text(), 'done')
                         self.assertFalse(second.exists())
                         workflows.progressActiveState()

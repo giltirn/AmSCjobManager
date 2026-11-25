@@ -6,9 +6,10 @@ from typing import Callable
 import time
 from pydantic import TypeAdapter
 
+from .action_summaries import ActionSummaryType
 from .actions_base import ActionDefinition
 from .database import DatabaseClosed, LockedConnection
-from .action_info import ManagedActionDetails, hasActionSchema
+from .action_info import ManagedActionDetails, ManagedActionSummary, hasActionSchema
 from .manager_functions import FunctionDefinition
 from .logging import wfmanLog
 from .workers import Workers, WorkerInterrupted, clearThreadCurrentWorkerInterruptUnlessStopping
@@ -387,25 +388,29 @@ class ActionManager(ABC):
 
         action is a registered concrete Pydantic action dataclass. Return its validated
         instance, which may be a new object depending on the class's Pydantic
-        configuration. Validation errors propagate. Do not change database
+        configuration. Its curated summary must also use a registered schema.
+        Validation errors propagate. Do not change database
         records, submit work or mutate the input. Managers may override this
         interface for action-specific checks that need no external operations,
         retaining the registered-type requirement.
         """
         if not hasActionSchema(type(action)):
             raise ValueError(f'Unregistered action: {type(action).__name__}')
-        return TypeAdapter(type(action)).validate_python(action)
+        action = TypeAdapter(type(action)).validate_python(action)
+        # Reject missing or unregistered summary schemas before storing work.
+        TypeAdapter(ActionSummaryType).validate_python(action.getActionSummary())
+        return action
 
-    def getActionSummary(self, action_id: int) -> dict:
-        """Read a curated action summary merged with recorded execution fields.
+    def getActionSummary(self, action_id: int) -> ManagedActionSummary:
+        """Read a curated action summary alongside recorded execution fields.
 
         action_id (positive int) is the global database ID, not a workflow ID
-        or stage index. Return dict with the action object's hand-written summary
-        and manager-owned execution fields; execution fields take precedence.
+        or stage index. Return ManagedActionSummary containing summary (registered model)
+        and execution (manager-owned registered metadata model).
         Unknown IDs raise ValueError. Do not execute work or poll providers.
         """
         details = self.getActionDetails(action_id)
-        return dict(details.definition.getActionSummary(), **details.execution.model_dump())
+        return ManagedActionSummary(summary=details.definition.getActionSummary(), execution=details.execution)
 
     @abstractmethod
     def getActionDetails(self, action_id: int) -> ManagedActionDetails:

@@ -1,10 +1,12 @@
 import re
 from dataclasses import field
-from typing import Annotated, Callable, Union
+from typing import Annotated, Callable, Literal, Union
 from typing_extensions import TypeAliasType
 from pydantic import AfterValidator, ConfigDict, Field, StrictStr, TypeAdapter
 from pydantic.dataclasses import dataclass
 from enum import Enum
+
+from .action_summaries import ActionSummary, registerActionSummarySchema
 
 """Actions are classes of operations that can be performed via the AmSC infrastructure"""
 
@@ -108,12 +110,12 @@ class ActionDefinition:
         """
         return self
 
-    def getActionSummary(self) -> dict:
+    def getActionSummary(self) -> ActionSummary:
         """Return a curated description of the action without performing operations.
 
-        Take no arguments. Derived classes return dict[str, object] containing
+        Take no arguments. Derived classes return a registered ActionSummary model containing
         their chosen action fields, without manager-owned execution state.
-        Implementations document their own keys; no common field names are
+        Implementations document their own fields; no common field names are
         required. Do not change stored state or perform API calls.
         """
         raise NotImplementedError("Derived class must implement getActionSummary")
@@ -139,6 +141,23 @@ class TransferActionBase(ActionDefinition):
         Implementations perform API calls; the action manager owns recorded state.
         """
         raise NotImplementedError("Derived class must implement initiateAction")
+
+@registerActionSummarySchema
+class ComputeSummary(ActionSummary):
+    """Common compute fields: machine/account/queue/rundir strings, nodes integer.
+
+    time is requested walltime in seconds as a string; paths retain placeholders.
+    summary_type identifies this curated schema and excludes scripts and arguments.
+    """
+
+    summary_type: Literal['compute'] = 'compute'
+    machine: str
+    account: str
+    queue: str
+    time: str = Field(description='Requested walltime in seconds, as a string.')
+    nodes: int = Field(description='Requested positive number of compute nodes.')
+    rundir: str = Field(description='Target-machine working directory; stored placeholders remain unexpanded.')
+
 
 @dataclass(config=ConfigDict(extra="forbid"))
 class ComputeActionBase(ActionDefinition):
@@ -169,15 +188,15 @@ class ComputeActionBase(ActionDefinition):
 
         return queryMachineStatus(self.machine)
 
-    def getActionSummary(self)->dict:
+    def getActionSummary(self) -> ComputeSummary:
         """Return curated common compute resource information without inspecting derived fields.
 
-        Take no arguments. Return dict with machine/account/queue/time/rundir
+        Take no arguments. Return ComputeSummary with machine/account/queue/time/rundir
         (str; time is walltime in seconds) and nodes (positive int). No API calls occur and
-        the returned dictionary does not include scripts or execution options.
+        the returned model does not include scripts or execution options.
         """
-        return {"machine": self.machine, "account": self.account, "queue": self.queue,
-                "time": self.time, "nodes": self.nodes, "rundir": self.rundir}
+        return ComputeSummary(machine=self.machine, account=self.account, queue=self.queue,
+                              time=self.time, nodes=self.nodes, rundir=self.rundir)
 
     def initiateAction(self, workflow_id, name: str | None = None)->str:
         """Submit a compute job and return its provider job identifier (str).

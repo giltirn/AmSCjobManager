@@ -4,6 +4,7 @@ from dataclasses import field
 from typing import ClassVar, Literal
 from pydantic.dataclasses import dataclass
 
+from amscjobmanager.action_summaries import ActionSummary, registerActionSummarySchema
 from amscjobmanager.actions_base import TransferActionBase
 from amscjobmanager.action_info import registerActionSchema
 from amscjobmanager.globus_transfer_action import GlobusDataTransfers
@@ -68,6 +69,13 @@ class TransferHarness:
         self.status_by_api_key[api_key] = "FAILED"
 
 
+@registerActionSummarySchema
+class HarnessTransferSummary(ActionSummary):
+    """Empty curated transfer fixture, identified by its literal summary_type."""
+
+    summary_type: Literal['harness_transfer'] = 'harness_transfer'
+
+
 @registerActionSchema
 @dataclass
 class HarnessGlobusTransfer(TransferActionBase):
@@ -84,8 +92,8 @@ class HarnessGlobusTransfer(TransferActionBase):
         return self.harness.submit(name)
 
     def getActionSummary(self):
-        """Return an empty metadata dict; take no arguments and perform no remote work."""
-        return {}
+        """Return a registered empty summary model; take no arguments and perform no remote work."""
+        return HarnessTransferSummary()
 
 
 @registerActionSchema

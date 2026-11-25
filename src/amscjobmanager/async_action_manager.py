@@ -669,7 +669,7 @@ class AsyncActionManager(ActionManager):
                                    "(SELECT action_status FROM action_status_groups WHERE group_name = 'LIVE')").fetchall()
             for entry in entries:
                 action = _unser(entry['details'])
-                dc = action.getActionSummary()
+                dc = action.getActionSummary().model_dump()
                 dc['workflow_id'] = entry['workflow_id']
                 dc['api_key'] = entry['api_key']
                 dc['api_status'] = entry['api_status']

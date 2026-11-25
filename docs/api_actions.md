@@ -156,15 +156,18 @@ stable and available until the corresponding operation has completed.
 
 Ordinary operation exceptions stop the sequence and mark the action `FAILED`.
 The cursor remains at the failed operation, the reason is available through
-`getActionSummary`, and `wfmanLog` records the action/workflow IDs and operation
+`getActionSummary(action_id).execution.error` on the manager, and `wfmanLog` records the action/workflow IDs and operation
 index. There is no automatic retry of failed stages. Status queries never execute
 operations, even when a forced poll is requested.
 
 `queryRecordedStatus` returns `(ActionStatus, None)`: these stages have no provider
-status. `getActionSummary` returns a dictionary with `next_operation`,
-`operation_count`, operation type names and `error`, alongside identity/status
-fields and `api_key=None`/`api_status=None`. `getActionDetails` returns a Pydantic
-model with the complete `definition` and typed `execution` checkpoint/error data.
+status. Manager `getActionSummary` returns a `ManagedActionSummary` model:
+`summary` contains `operation_count` and `operation_types`, while `execution`
+contains identity/status fields, `next_operation`, `error`, and
+`api_key=None`/`api_status=None`. `getActionDetails` returns a Pydantic model
+with the complete `definition` and typed `execution` checkpoint/error data.
+MCP `get_action_info` uses the summary by default and includes the complete
+definition when `detailed=true`.
 
 Cancellation with no live worker records `CANCELED` directly without replaying
 or undoing operations. If an operation is still running, cancellation retains

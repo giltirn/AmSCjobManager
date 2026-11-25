@@ -661,7 +661,13 @@ class MCPToolTests(unittest.IsolatedAsyncioTestCase):
             # Complete definitions are available before manager registration;
             # the real SDK must validate and return the advertised union schema.
             action_id = manager(lambda workflows: workflows.workflowState(first)['head_action_id'])
-            detail = await call_mcp(client, 'get_action_info', {'action_id': action_id})
+            # Default inspection advertises and returns curated metadata only.
+            summary = await call_mcp(client, 'get_action_info', {'action_id': action_id})
+            self.assertFalse(summary.is_error)
+            self.assertFalse(summary.structured_content['result']['detailed'])
+            self.assertEqual(summary.structured_content['result']['summary']['machine'], 'local')
+            self.assertNotIn('definition', summary.structured_content['result'])
+            detail = await call_mcp(client, 'get_action_info', {'action_id': action_id, 'detailed': True})
             self.assertFalse(detail.is_error)
             self.assertEqual(detail.structured_content['result']['definition']['executable'], '/bin/true')
             self.assertIsNone(detail.structured_content['result']['execution'])
@@ -1002,9 +1008,18 @@ class MCPSubprocessTests(unittest.TestCase):
                 self.assertEqual(actions[0]['machine'], 'local')
                 self.assertEqual(actions[0]['rundir'], directory)
 
+                # CLI defaults use the same curated schema as direct MCP calls.
+                completed = run_client(base + ['get_action_info', '--action-id', str(actions[0]['action_id'])],
+                                       capture_output=True, text=True, timeout=15)
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                summary = json.loads(completed.stdout)['results'][0]['result']
+                self.assertFalse(summary['detailed'])
+                self.assertEqual(summary['summary']['machine'], 'local')
+                self.assertNotIn('definition', summary)
+
                 # Detailed inspection is independently discoverable through
                 # the CLI and returns the complete executable request and state.
-                completed = run_client(base + ['get_action_info', '--action-id', str(actions[0]['action_id'])],
+                completed = run_client(base + ['get_action_info', '--action-id', str(actions[0]['action_id']), '--detailed'],
                                        capture_output=True, text=True, timeout=15)
                 self.assertEqual(completed.returncode, 0, completed.stderr)
                 detail = json.loads(completed.stdout)['results'][0]['result']
@@ -1017,6 +1032,7 @@ class MCPSubprocessTests(unittest.TestCase):
                                        capture_output=True, text=True, timeout=15)
                 self.assertEqual(completed.returncode, 0, completed.stderr)
                 self.assertIn('--action-id', completed.stdout)
+                self.assertIn('--detailed', completed.stdout)
                 self.assertIn('definition', completed.stdout)
 
                 # A failed job exposes its actual machine/run directory through

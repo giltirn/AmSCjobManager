@@ -221,7 +221,11 @@ class ComputeActions(AsyncActionManager):
             # and detail reads so workers cannot change statuses after filtering.
             # The common compute summary includes the run directory; select
             # only the listing schema's documented fields from each summary.
-            summaries = [ComputeActionSummary.model_validate(self.getActionSummary(row['action_id'])) for row in rows]
+            summaries = []
+            for row in rows:
+                record = self.getActionSummary(row['action_id'])
+                summaries.append(ComputeActionSummary.model_validate(
+                    dict(record.summary.model_dump(), **record.execution.model_dump())))
         return ComputeActionListing(result=summaries)
 
     def getAdminFunctions(self) -> tuple[FunctionDefinition, ...]:

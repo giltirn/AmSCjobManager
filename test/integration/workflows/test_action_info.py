@@ -12,9 +12,11 @@ from pydantic.dataclasses import dataclass
 from typing import Literal
 
 from amscjobmanager.action_info import (
-    ActionInfo, ManagedActionDetails, registerActionSchema, registerActionExecutionSchema,
+    ActionInfo, ActionSummaryInfo, ManagedActionDetails, ManagedActionSummary, registerActionSchema, registerActionExecutionSchema,
 )
-from amscjobmanager import action_info
+from amscjobmanager import action_info, action_summaries
+from amscjobmanager.action_summaries import registerActionSummarySchema
+from amscjobmanager.actions_base import ComputeSummary
 from amscjobmanager.action_manager import ActionStatus
 from amscjobmanager.async_action_manager import AsyncActionExecutionDetails
 from amscjobmanager.actions_base import ActionClass
@@ -53,6 +55,110 @@ class ActionInfoTests(unittest.TestCase):
             APIAction([MakeDirectory('local', '/tmp/example'), WriteFile('local', '/tmp/example/data', b'\x00\xff')]),
         ]
 
+    def test_default_summaries_cover_pending_stages_without_side_effects(self):
+        """Default MCP reads return typed curated fields for every pending action category.
+
+        Compare both response forms and reject provider calls while inspecting
+        future stages. Summaries omit executable/scripts and binary contents;
+        both forms retain identical identity, stage, status and execution fields.
+        """
+        self.workflows.enqueueWorkflow(self.stages)
+        registry = FunctionRegistry(self.workflows)
+        with self.workflows.conn as conn:
+            changes = conn.total_changes
+        for index, action in enumerate(self.stages):
+            action_id = index + 1
+            manager = self.workflows.getManager((ActionClass.COMPUTE, ActionClass.COMPUTE,
+                                                 ActionClass.TRANSFER, ActionClass.API)[index])
+            with patch.object(manager, 'startOrResumeAction', side_effect=AssertionError('submitted')), \
+                    patch.object(manager, 'queryRecordedStatus', side_effect=AssertionError('polled')):
+                info = self.workflows.getActionSummary(action_id)
+                wire, _ = registry.invoke(self.workflows, 'mcp', 'get_action_info', {'action_id': action_id})
+                full = self.workflows.getActionDetails(action_id)
+            self.assertIsInstance(info, ActionSummaryInfo)
+            self.assertEqual(info.summary, action.getActionSummary())
+            self.assertEqual(wire['result'], info.model_dump(mode='json'))
+            self.assertFalse(wire['result']['detailed'])
+            self.assertNotIn('definition', wire['result'])
+            self.assertEqual(info.model_dump(exclude={'summary', 'detailed'}),
+                             full.model_dump(exclude={'definition', 'detailed'}))
+            self.assertIsNone(info.execution)
+        self.assertEqual(info.summary.operation_count, 2)
+        self.assertEqual(info.summary.operation_types, ['MakeDirectory', 'WriteFile'])
+        self.assertNotIn('content', wire['result']['summary'])
+        with self.workflows.conn as conn:
+            self.assertEqual(conn.total_changes, changes)
+        schema = next(item for item in registry.describe('mcp') if item.name == 'get_action_info')
+        self.assertFalse(schema.input_schema['properties']['detailed']['default'])
+        mapping = schema.output_schema['$defs']['ActionSummaryInfo']['properties']['summary']['discriminator']['mapping']
+        self.assertEqual(set(mapping), {'compute', 'globus_transfer', 'api'})
+        for invalid in ('true', 1, None):
+            with self.assertRaises(ValidationError):
+                registry.invoke(self.workflows, 'mcp', 'get_action_info', {'action_id': 1, 'detailed': invalid})
+
+    def test_registered_custom_summary_schema_is_preserved(self):
+        """A registered extension remains typed and advertises all fields through MCP.
+
+        Discover the registry before adding a summary type, then override the
+        action's curated output without changing persisted definitions or state.
+        """
+        self.workflows.enqueueWorkflow(self.compute)
+        manager = self.workflows.getManager(ActionClass.COMPUTE)
+        manager._recordSchedulingIntentIfNew(self.compute, 1, 1)
+        registry = FunctionRegistry(self.workflows)
+        with patch.dict(action_summaries._summary_schema.schemas), \
+                patch.object(action_summaries._summary_schema, 'adapter', action_summaries._summary_schema.adapter):
+            @registerActionSummarySchema
+            class CustomSummary(ComputeSummary):
+                """Compute summary with an additional curated provider annotation (str)."""
+
+                summary_type: Literal['custom_summary'] = 'custom_summary'
+                annotation: str
+
+            summary = CustomSummary(**self.compute.getActionSummary().model_dump(exclude={'summary_type'}),
+                                    annotation='curated extension')
+            with patch.object(type(self.compute), 'getActionSummary', return_value=summary):
+                info = self.workflows.getActionSummary(1)
+                managed = manager.getActionSummary(1)
+                wire, _ = registry.invoke(self.workflows, 'mcp', 'get_action_info', {'action_id': 1})
+            self.assertIs(info.summary, summary)
+            self.assertIs(managed.summary, summary)
+            self.assertEqual(info.execution, managed.execution)
+            self.assertEqual(wire['result']['summary']['annotation'], 'curated extension')
+            restored = ActionInfoResult.model_validate_json(json.dumps(wire))
+            self.assertIsInstance(restored.result.summary, CustomSummary)
+            self.assertEqual(restored.result, info)
+            schema = ActionInfoResult.model_json_schema(mode='serialization')
+            self.assertIn('annotation', schema['$defs']['CustomSummary']['properties'])
+            with self.assertRaisesRegex(ValueError, 'Duplicate'):
+                registerActionSummarySchema(type('ConflictingSummary', (CustomSummary,), {}))
+
+    def test_unregistered_summary_rejected_before_submission_and_export(self):
+        """Reject an unregistered summary subclass at submission, model validation and export.
+
+        Inheriting a registered discriminator does not register the subclass.
+        Check that a rejected submission leaves no workflow records behind.
+        """
+        class UnregisteredSummary(ComputeSummary):
+            """Unregistered concrete summary used to test exact-class validation."""
+
+            annotation: str = 'extra field'
+
+        summary = UnregisteredSummary(**self.compute.getActionSummary().model_dump())
+        with patch.object(type(self.compute), 'getActionSummary', return_value=summary):
+            with self.assertRaisesRegex(ValidationError, 'Unregistered action summary'):
+                self.workflows.enqueueWorkflow(self.compute)
+        self.assertEqual(self.workflows.listWorkflows(), [])
+        self.workflows.enqueueWorkflow(self.compute)
+        manager = self.workflows.getManager(ActionClass.COMPUTE)
+        manager._recordSchedulingIntentIfNew(self.compute, 1, 1)
+        info = manager.getActionSummary(1)
+        with self.assertRaisesRegex(ValidationError, 'Unregistered action summary'):
+            ManagedActionSummary(summary=summary, execution=info.execution)
+        info.summary = summary
+        with self.assertRaises(PydanticSerializationError):
+            info.model_dump()
+
     def test_pending_definitions_and_binary_json(self):
         """Return every declared field before manager registration, encoding bytes as Base64 in tools.
 
@@ -69,7 +175,7 @@ class ActionInfoTests(unittest.TestCase):
             with patch.object(manager, 'startOrResumeAction', side_effect=AssertionError('submitted')), \
                     patch.object(manager, 'queryRecordedStatus', side_effect=AssertionError('polled')):
                 info = self.workflows.getActionDetails(action_id).model_dump()
-                wire, _ = registry.invoke(self.workflows, 'mcp', 'get_action_info', {'action_id': action_id})
+                wire, _ = registry.invoke(self.workflows, 'mcp', 'get_action_info', {'action_id': action_id, 'detailed': True})
             self.assertEqual(info['workflow_id'], workflow_id)
             self.assertEqual(info['workflow_stage'], index)
             self.assertEqual(info['action_status'], 'PENDING')
@@ -98,6 +204,9 @@ class ActionInfoTests(unittest.TestCase):
                              (status.name, 'provider-state', 'server detail'))
             with patch.object(manager, 'queryRecordedStatus', side_effect=AssertionError('unexpected status query')):
                 info = self.workflows.getActionDetails(1).model_dump()
+                summary = self.workflows.getActionSummary(1)
+            self.assertEqual(summary.action_status, status.name)
+            self.assertEqual(summary.execution.model_dump(), info['execution'])
             self.assertEqual(info['action_status'], status.name)
             self.assertEqual(info['execution']['api_status'], 'provider-state')
             self.assertEqual(info['execution']['last_submission_error'], 'server detail')
@@ -121,9 +230,9 @@ class ActionInfoTests(unittest.TestCase):
         self.assertIn('script_body', definitions['ExecuteBatchScriptComputeAction']['properties'])
         for invalid in (0, -1, True, '1'):
             with self.assertRaises(ValidationError):
-                registry.invoke(self.workflows, 'mcp', 'get_action_info', {'action_id': invalid})
+                registry.invoke(self.workflows, 'mcp', 'get_action_info', {'action_id': invalid, 'detailed': True})
         with self.assertRaises(FunctionError) as caught:
-            registry.invoke(self.workflows, 'mcp', 'get_action_info', {'action_id': 999})
+            registry.invoke(self.workflows, 'mcp', 'get_action_info', {'action_id': 999, 'detailed': True})
         self.assertEqual(caught.exception.code, 'action_not_found')
 
     def test_transfer_and_api_execution_details(self):
@@ -146,8 +255,8 @@ class ActionInfoTests(unittest.TestCase):
             conn.execute('UPDATE api_actions SET next_operation = 1, error = ? WHERE action_id = 4',
                          ('operation diagnostic',))
         registry = FunctionRegistry(self.workflows)
-        transfer, _ = registry.invoke(self.workflows, 'mcp', 'get_action_info', {'action_id': 3})
-        sequence, _ = registry.invoke(self.workflows, 'mcp', 'get_action_info', {'action_id': 4})
+        transfer, _ = registry.invoke(self.workflows, 'mcp', 'get_action_info', {'action_id': 3, 'detailed': True})
+        sequence, _ = registry.invoke(self.workflows, 'mcp', 'get_action_info', {'action_id': 4, 'detailed': True})
         self.assertEqual(transfer['result']['definition']['source_path_type'], 'filesystem')
         self.assertEqual(transfer['result']['execution']['submission_attempts'], 0)
         self.assertEqual(sequence['result']['execution']['next_operation'], 1)
@@ -193,7 +302,7 @@ class ActionInfoTests(unittest.TestCase):
                                       for entry in fields(self.compute) if entry.name != 'type'})
             self.workflows.enqueueWorkflow(custom)
             registry = FunctionRegistry(self.workflows)
-            wire, _ = registry.invoke(self.workflows, 'mcp', 'get_action_info', {'action_id': 1})
+            wire, _ = registry.invoke(self.workflows, 'mcp', 'get_action_info', {'action_id': 1, 'detailed': True})
             self.assertEqual(wire['result']['definition']['note'], 'custom field')
             schema = ActionInfoResult.model_json_schema(mode='serialization')
             self.assertIn('CustomCompute', schema['$defs'])
@@ -228,7 +337,7 @@ class ActionInfoTests(unittest.TestCase):
                 info = self.workflows.getActionDetails(1)
                 self.assertIs(info.execution, execution)
                 self.assertIs(ActionInfoResult(result=info).result, info)
-                wire, _ = registry.invoke(self.workflows, 'mcp', 'get_action_info', {'action_id': 1})
+                wire, _ = registry.invoke(self.workflows, 'mcp', 'get_action_info', {'action_id': 1, 'detailed': True})
             self.assertEqual(wire['result']['execution']['provider_stage'], 'stage-3')
             self.assertEqual(wire['result']['execution']['execution_type'], 'custom_execution')
             restored = ActionInfo.model_validate_json(info.model_dump_json())
@@ -286,7 +395,7 @@ class ActionInfoTests(unittest.TestCase):
         # rather than claiming that this existing action ID does not exist.
         with patch.object(manager, 'getActionDetails', side_effect=invalid.exception):
             with self.assertRaises(FunctionError) as caught:
-                FunctionRegistry(self.workflows).invoke(self.workflows, 'mcp', 'get_action_info', {'action_id': 1})
+                FunctionRegistry(self.workflows).invoke(self.workflows, 'mcp', 'get_action_info', {'action_id': 1, 'detailed': True})
         self.assertEqual(caught.exception.code, 'operation_failed')
         info = self.workflows.getActionDetails(1)
         with self.assertRaisesRegex(ValidationError, 'Unregistered execution'):

@@ -576,25 +576,33 @@ IRI compute submissions normally write `run.log` and `err.log` in that directory
 the client or server host's filesystem. Every compute action inherits its required
 run directory from `ComputeActionBase`. The listing obtains its fields through
 the compute manager's Python `getActionSummary(action_id)` method, selecting
-only its documented fields. Use `get_action_info` for complete definitions,
+only its documented fields. Use `get_action_info --detailed` for complete definitions,
 including scripts, arguments, launch hooks, and dependency metadata.
 
 For the full wallet-blocked inspection and recharge procedure, see
 [finding actions waiting for funds](compute_wallets.md#finding-actions-waiting-for-funds).
 
-## Complete action details
+## Action summaries and complete details
 
 Use `get_action_info` to inspect any global action ID, including a future stage
 that has no execution-manager record:
 
 ```bash
 python utilities/manager_client.py get_action_info --action-id 42
+python utilities/manager_client.py get_action_info --action-id 42 --detailed
 python utilities/manager_client.py -h get_action_info
 ```
 
 The result contains `action_id`, `workflow_id`, zero-based `workflow_stage`,
-`action_class`, `action_type`, `action_status`, `definition`, and `execution`.
-`definition` includes every declared field of the compute, transfer or API action:
+`action_class`, `action_type`, `action_status`, `detailed`, and `execution`.
+By default, `detailed` is false and `summary` contains curated fields selected by
+its registered `summary_type`: compute target, account, queue, requested walltime
+(in seconds), node count and run directory; transfer origin/destination; or API
+operation count and ordered operation class names. Scripts and operation contents
+are omitted from summaries.
+
+With `--detailed` (MCP `detailed=true`), `detailed` is true and `definition`
+replaces `summary`. `definition` includes every declared field of the compute, transfer or API action:
 scripts, arguments, launch hooks, paths, operation contents, and dependency metadata.
 Paths retain stored `<WORKFLOWID>` placeholders. Binary content is represented as
 `{"base64": "..."}` in JSON. These full contents are visible to connected clients.
@@ -613,10 +621,11 @@ Tool discovery advertises the registered definition variants as a discriminated
 union selected by `type`, with nested built-in and registered API-operation schemas.
 The execution variants are also registered and advertised directly by the same
 `ActionInfo` model used by Python; there is no intermediate response subclass.
-Python uses `WorkflowData.getActionDetails(action_id)`; curated
-`getActionSummary()` dictionaries are not exposed through MCP. Custom action
-classes must register before submission; custom manager execution models must
-also register before they can be used in details responses. Python and MCP
+Python uses `WorkflowData.getActionSummary(action_id)` for the default form,
+or `WorkflowData.getActionDetails(action_id)` for the detailed form. Summary
+schemas are registered in the same way using `summary_type`. Custom action
+classes and their summary types must register before submission; custom manager
+execution models must also register before they can be used in responses. Python and MCP
 share this contract, including for subclasses of registered classes.
 
 ## Compute wallets

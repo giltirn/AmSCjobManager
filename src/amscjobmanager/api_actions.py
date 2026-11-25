@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 
 from . import api_general as api
+from .action_summaries import ActionSummary, registerActionSummarySchema
 from .actions_base import ActionDefinition, replaceWorkflowIdSubstring
 from .action_info import registerActionSchema
 from .schema_registry import RegisteredSchema
@@ -260,6 +261,18 @@ class RunLocal(APIActionStageBase):
 APIOperation = Annotated[APIActionStageBase, _api_operation_schema]
 
 
+@registerActionSummarySchema
+class APIActionSummary(ActionSummary):
+    """Operation count (int) and ordered concrete operation class names (list[str]).
+
+    summary_type identifies the curated schema; operation definitions and contents are omitted.
+    """
+
+    summary_type: Literal['api'] = 'api'
+    operation_count: int
+    operation_types: list[str]
+
+
 @registerActionSchema
 @dataclass(config=ConfigDict(extra="forbid", validate_assignment=True, revalidate_instances='always'))
 class APIAction(ActionDefinition):
@@ -277,11 +290,11 @@ class APIAction(ActionDefinition):
     operations: list[APIOperation] = field(default_factory=list)
     type: Literal["api"] = field(default="api", kw_only=True)
 
-    def getActionSummary(self) -> dict:
-        """Return curated operation_count (int) and ordered operation_types (list[str]).
+    def getActionSummary(self) -> APIActionSummary:
+        """Return APIActionSummary with operation_count (int) and ordered operation_types (list[str]).
 
         Take no arguments; count operations and name their concrete classes
         without serializing contents or executing operations.
         """
-        return dict(operation_count=len(self.operations),
-                    operation_types=[type(operation).__name__ for operation in self.operations])
+        return APIActionSummary(operation_count=len(self.operations),
+                                operation_types=[type(operation).__name__ for operation in self.operations])

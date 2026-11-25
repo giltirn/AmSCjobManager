@@ -156,10 +156,11 @@ class APIExtensionTests(unittest.TestCase):
                 details = workflows.getActionDetails(1)
             self.assertIsInstance(details.definition, APIAction)
             self.assertIsInstance(details.definition.operations[0], ValidatedOperation)
-            self.assertEqual(details.definition.getActionSummary(), {
+            self.assertEqual(details.definition.getActionSummary().model_dump(), {
+                'summary_type': 'api',
                 'operation_count': 1, 'operation_types': ['ValidatedOperation']})
             registry = FunctionRegistry(workflows)
-            result, _ = registry.invoke(workflows, 'mcp', 'get_action_info', {'action_id': 1})
+            result, _ = registry.invoke(workflows, 'mcp', 'get_action_info', {'action_id': 1, 'detailed': True})
             self.assertEqual(result['result']['definition']['operations'][0], {
                 'message': 'full custom contents', 'type': 'validated_operation'})
             self.assertNotIn('operation_count', result['result']['definition'])

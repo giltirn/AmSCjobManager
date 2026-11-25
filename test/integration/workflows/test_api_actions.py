@@ -144,7 +144,7 @@ class APIActionTests(unittest.TestCase):
                     workflows.startWorkflows([workflow_id])
                 manager = workflows.action_man[ActionClass.API]
                 action_id = workflows.workflowState(workflow_id)['head_action_id']
-                cursor = manager.getActionSummary(action_id)['next_operation'] if manager.hasAction(action_id) else 0
+                cursor = manager.getActionSummary(action_id).execution.next_operation if manager.hasAction(action_id) else 0
                 first.write_text('sentinel')
                 second.write_text('sentinel')
                 workflows.conn.close()
@@ -155,8 +155,8 @@ class APIActionTests(unittest.TestCase):
                     self.assertEqual(second.read_text(), 'sentinel' if cursor >= 2 else 'second')
                     self.assertEqual(recovered.headActionStatus(workflow_id), ActionStatus.COMPLETED)
                     info = recovered.action_man[ActionClass.API].getActionSummary(action_id)
-                    self.assertEqual(info['next_operation'], 2)
-                    self.assertEqual(info['operation_count'], 2)
+                    self.assertEqual(info.execution.next_operation, 2)
+                    self.assertEqual(info.summary.operation_count, 2)
                 finally:
                     recovered.conn.close()
 
@@ -175,8 +175,8 @@ class APIActionTests(unittest.TestCase):
             self.assertFalse((self.root / 'next').exists())
             manager = workflows.action_man[ActionClass.API]
             info = manager.getActionSummary(workflows.workflowState(workflow_id)['head_action_id'])
-            self.assertEqual(info['next_operation'], 1)
-            self.assertIn('bad input', info['error'])
+            self.assertEqual(info.execution.next_operation, 1)
+            self.assertIn('bad input', info.execution.error)
             self.assertTrue(any('operation 1 failed' in line for line in self.logs))
         finally:
             workflows.conn.close()

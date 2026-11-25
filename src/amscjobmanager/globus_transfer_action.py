@@ -2,6 +2,7 @@ from dataclasses import field
 from pydantic import ConfigDict, StrictStr
 from pydantic.dataclasses import dataclass
 from typing import Literal
+from .action_summaries import ActionSummary, registerActionSummarySchema
 from .actions_base import replaceWorkflowIdSubstring, TransferActionBase
 from .action_info import registerActionSchema
 from .api_general import (
@@ -11,6 +12,18 @@ from .api_general import (
 from .action_manager import ActionStatus
 from .async_action_manager import AsyncActionManager
 import sqlite3
+
+@registerActionSummarySchema
+class GlobusTransferSummary(ActionSummary):
+    """Origin/destination endpoint:path strings, with unexpanded placeholders.
+
+    summary_type identifies the curated schema; no operations or contents are exposed.
+    """
+
+    summary_type: Literal['globus_transfer'] = 'globus_transfer'
+    origin: str
+    destination: str
+
 
 @registerActionSchema
 @dataclass(config=ConfigDict(extra="forbid"))
@@ -48,14 +61,14 @@ class GlobusTransfer(TransferActionBase):
                           allow_unsafe=False, block_until_complete=False, label=name,
                           source_path_type=self.source_path_type, dest_path_type=self.dest_path_type)
 
-    def getActionSummary(self)->dict:
+    def getActionSummary(self) -> GlobusTransferSummary:
         """Return curated origin/destination endpoint:path summaries.
 
-        Take no arguments; return dict with origin/destination (str), retaining
+        Take no arguments; return GlobusTransferSummary with origin/destination (str), retaining
         unexpanded workflow placeholders. No API calls occur.
         """
-        return dict(origin=f'{self.source_endpoint}:{self.source_path}',
-                    destination=f'{self.dest_endpoint}:{self.dest_path}')
+        return GlobusTransferSummary(origin=f'{self.source_endpoint}:{self.source_path}',
+                                     destination=f'{self.dest_endpoint}:{self.dest_path}')
 
 class GlobusDataTransfers(AsyncActionManager):
     """Action manager for Globus transfers"""

@@ -649,7 +649,7 @@ class MCPToolTests(unittest.IsolatedAsyncioTestCase):
         async with Client(server.mcp_server, cache=None) as client:
             tools = await call_mcp(client)
             self.assertEqual({tool.name for tool in tools.tools},
-                             {'get_action_info', 'list_workflows', 'list_workflow_dependency_groups', 'list_sandbox_directories', 'list_compute_wallets', 'list_active_and_past_compute_actions', 'list_user_queries', 'respond_to_user_query', 'submit_workflow', 'cancel_workflow'})
+                             {'get_action_info', 'list_workflow_actions', 'list_workflows', 'list_workflow_dependency_groups', 'list_sandbox_directories', 'list_compute_wallets', 'list_active_and_past_compute_actions', 'list_user_queries', 'respond_to_user_query', 'submit_workflow', 'cancel_workflow'})
             result = await call_mcp(client, 'list_workflows', {})
             self.assertEqual(result.structured_content, {'result': []})
             action = ExecuteJobComputeAction(
@@ -661,6 +661,15 @@ class MCPToolTests(unittest.IsolatedAsyncioTestCase):
             # Complete definitions are available before manager registration;
             # the real SDK must validate and return the advertised union schema.
             action_id = manager(lambda workflows: workflows.workflowState(first)['head_action_id'])
+            # Resolve every action through the new tool before inspecting its
+            # summary; an unknown workflow yields the standard structured error.
+            listed = await call_mcp(client, 'list_workflow_actions', {'workflow_id': first})
+            self.assertFalse(listed.is_error)
+            self.assertEqual(listed.structured_content, {'result': [
+                {'action_id': action_id, 'action_status': 'PENDING'}]})
+            missing = await call_mcp(client, 'list_workflow_actions', {'workflow_id': 999999})
+            self.assertTrue(missing.is_error)
+            self.assertEqual(missing.structured_content['error']['code'], 'workflow_not_found')
             # Default inspection advertises and returns curated metadata only.
             summary = await call_mcp(client, 'get_action_info', {'action_id': action_id})
             self.assertFalse(summary.is_error)
@@ -980,6 +989,21 @@ class MCPSubprocessTests(unittest.TestCase):
                 self.assertEqual(completed.returncode, 0, completed.stderr)
                 self.assertEqual(len(json.loads(completed.stdout)['results'][0]['result']), 2)
 
+                # The CLI discovers action listing and its help from the server,
+                # returning all stages in workflow order as parseable JSON.
+                completed = run_client(base + ['list_workflow_actions', '--workflow-id', str(workflow_id)],
+                                       capture_output=True, text=True, timeout=15)
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                listed_actions = json.loads(completed.stdout)['results'][0]['result']
+                self.assertEqual(len(listed_actions), 1)
+                self.assertEqual(listed_actions[0]['action_id'], row['head_action_id'])
+                self.assertIn(listed_actions[0]['action_status'], ['SCHEDULING', 'ACTIVE'])
+                completed = run_client(base + ['-h', 'list_workflow_actions'],
+                                       capture_output=True, text=True, timeout=15)
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                self.assertIn('--workflow-id', completed.stdout)
+                self.assertIn('action_status', completed.stdout)
+
                 # The graph query returns nested groups through the real HTTP
                 # CLI, including singleton components for independent workflows.
                 completed = run_client(base + ['list_workflow_dependency_groups',
@@ -1089,7 +1113,7 @@ class MCPSubprocessTests(unittest.TestCase):
                 self.assertEqual(completed.returncode, 0, completed.stderr)
                 tools = json.loads(completed.stdout)['results'][0]['result']
                 self.assertEqual({tool['name'] for tool in tools},
-                                 {'get_action_info', 'list_workflows', 'list_workflow_dependency_groups', 'list_sandbox_directories', 'list_compute_wallets', 'list_active_and_past_compute_actions', 'list_user_queries', 'respond_to_user_query', 'submit_workflow', 'cancel_workflow'})
+                                 {'get_action_info', 'list_workflow_actions', 'list_workflows', 'list_workflow_dependency_groups', 'list_sandbox_directories', 'list_compute_wallets', 'list_active_and_past_compute_actions', 'list_user_queries', 'respond_to_user_query', 'submit_workflow', 'cancel_workflow'})
 
                 # stdin accepts the same request format as an inline string
                 # or file. Broken JSON must instead return a JSON error envelope.

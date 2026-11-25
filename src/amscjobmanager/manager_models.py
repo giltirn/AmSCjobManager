@@ -160,3 +160,16 @@ class WorkflowListing(BaseModel):
     """result (list[WorkflowSummary]) lists workflows in ascending database-ID order."""
 
     result: list[WorkflowSummary]
+
+
+class WorkflowActionStatus(BaseModel):
+    """Action database ID (positive int) and its recorded ActionStatus name (str)."""
+
+    action_id: int = Field(gt=0, description='Global action database ID, not a workflow ID or stage index.')
+    action_status: str = Field(description='Latest recorded manager ActionStatus name, or queued status before a manager record exists. No provider polling.')
+
+
+class WorkflowActionListing(BaseModel):
+    """result (list[WorkflowActionStatus]) contains all workflow actions in stage order."""
+
+    result: list[WorkflowActionStatus] = Field(description='All actions in the selected workflow, ordered by their zero-based workflow stage; includes pending and historical stages.')

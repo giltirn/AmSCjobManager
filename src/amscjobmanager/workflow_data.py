@@ -14,6 +14,7 @@ from .action_info import ActionInfo, ActionSummaryInfo
 from .manager_models import (
     ListWorkflowArguments, MachineFilter, SandboxArguments, SandboxDirectoryListing,
     SubmitWorkflowArguments, WorkflowIdArguments, WorkflowListing, WorkflowReceipt, WorkflowSummary,
+    WorkflowActionListing,
     WorkflowDependencyFilter, WorkflowDependencyListing, WorkflowDependencySummary,
 )
 import time
@@ -169,6 +170,23 @@ class WorkflowData:
                 raise FunctionError('action_not_found', str(exc)) from exc
             return ActionInfoResult(result=info)
 
+        def _list_workflow_actions(workflows: WorkflowData, args: WorkflowIdArguments) -> WorkflowActionListing:
+            """List actions for args.workflow_id using workflows (WorkflowData).
+
+            args (WorkflowIdArguments) supplies a positive workflow database ID.
+            Return WorkflowActionListing with ordered action IDs and recorded status
+            names. Unknown workflows produce workflow_not_found. The caller owns
+            any required WorkflowManager lock; no remote polling occurs.
+            """
+            try:
+                actions = workflows.listWorkflowActions(args.workflow_id)
+            except ValueError as exc:
+                raise FunctionError('workflow_not_found', str(exc)) from exc
+            return WorkflowActionListing(result=[
+                dict(action_id=action['action_id'], action_status=action['action_status'].name)
+                for action in actions
+            ])
+
         def _submit_workflow(workflows: WorkflowData, args: SubmitWorkflowArguments) -> WorkflowReceipt:
             """Submit args (SubmitWorkflowArguments) through workflows (WorkflowData).
 
@@ -252,10 +270,41 @@ class WorkflowData:
             FunctionDefinition('get_action_info', 'Read a curated action summary and recorded execution details by global action_id, including pending stages. Set detailed=true for the complete definition, including scripts and arguments. Does not poll providers.', _get_action_info, read_only=True, idempotent=True),
             FunctionDefinition('submit_workflow', 'Persist an ordered workflow for background execution, or retrieve a keyed submission.', _submit_workflow),
             FunctionDefinition('cancel_workflow', 'Request workflow cancellation, including its current compute or transfer job.', _cancel_workflow, idempotent=True),
+            FunctionDefinition('list_workflow_actions', 'List all action IDs and recorded statuses in one workflow, ordered by stage, including pending and historical actions. Does not poll providers.', _list_workflow_actions, read_only=True, idempotent=True),
             FunctionDefinition('list_workflows', 'List all workflows, or select one by its positive workflow_id.', _list_workflows, read_only=True, idempotent=True),
             FunctionDefinition('list_workflow_dependency_groups', 'List connected workflow dependency groups, or the full group containing one workflow_id. Includes all declared AND/OR alternatives, future stages and historical workflows; reads recorded state without polling.', _list_dependency_groups, read_only=True, idempotent=True),
             FunctionDefinition('list_sandbox_directories', 'List registered sandbox directories for all machines or one selected machine.', _list_sandboxes, read_only=True, idempotent=True),
         )
+
+    def listWorkflowActions(self, workflow_id: int) -> list[dict]:
+        """List every action in a workflow with its latest recorded execution status.
+
+        workflow_id (positive int) is a workflow database ID. Return list[dict]
+        in workflow-stage order, each with action_id (positive global action ID,
+        int) and action_status (ActionStatus enum). List positions are zero-based
+        workflow stages, not IDs. Include pending and historical stages; prefer
+        manager status when a manager record exists, otherwise use queued status.
+        Unknown workflows raise ValueError. Does not change records, start workers
+        or poll providers; callers supply any running WorkflowManager lock.
+        """
+        with self.conn as conn:
+            # Validate the workflow even when it has no action records.
+            if conn.execute('SELECT 1 FROM workflows WHERE workflow_id = ?', (workflow_id,)).fetchone() is None:
+                raise ValueError(f'Workflow {workflow_id} does not exist')
+            rows = conn.execute(
+                'SELECT action_id, action_class, action_status FROM actions '
+                'WHERE workflow_id = ? ORDER BY workflow_stage', (workflow_id,)).fetchall()
+
+            # Workers update manager records between workflow progression passes.
+            # Read through each manager to avoid reporting a stale copied status.
+            actions = []
+            for row in rows:
+                manager = self.getManager(ActionClass[row['action_class']])
+                status = ActionStatus[row['action_status']]
+                if manager.hasAction(row['action_id']):
+                    status, _ = manager.queryRecordedStatus(row['action_id'])
+                actions.append(dict(action_id=row['action_id'], action_status=status))
+            return actions
 
     def getActionSummary(self, action_id: int) -> ActionSummaryInfo:
         """Read curated action fields alongside recorded workflow and execution metadata.

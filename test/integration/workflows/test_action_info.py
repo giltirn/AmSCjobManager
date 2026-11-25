@@ -4,7 +4,7 @@ from dataclasses import fields
 import json
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from pydantic import ConfigDict, ValidationError
 from pydantic_core import PydanticSerializationError
@@ -54,6 +54,75 @@ class ActionInfoTests(unittest.TestCase):
             GlobusTransfer('destination', '/out/<WORKFLOWID>', 'source', '/in', source_path_type='filesystem'),
             APIAction([MakeDirectory('local', '/tmp/example'), WriteFile('local', '/tmp/example/data', b'\x00\xff')]),
         ]
+
+    def test_workflow_action_listing_covers_all_stages_and_recorded_states(self):
+        """List mixed stages in order, preferring manager state without polling or mutation.
+
+        Enqueue an unrelated workflow first so action IDs differ from list
+        positions and workflow IDs. Create execution records without workers,
+        then leave WorkflowData's copied statuses stale deliberately. Keep the
+        final API stage pending to exercise the no-manager-record path too.
+        """
+        self.workflows.enqueueWorkflow(self.compute)
+        workflow_id = self.workflows.enqueueWorkflow(self.stages)
+        action_ids = [2, 3, 4, 5]
+        pending = [dict(action_id=action_id, action_status=ActionStatus.PENDING)
+                   for action_id in action_ids]
+        self.assertEqual(self.workflows.listWorkflowActions(workflow_id), pending)
+
+        # Each manager owns an independently updated execution status. These
+        # fixtures leave the workflow copy PENDING to reproduce the normal lag.
+        for action, action_id, category, table, status in zip(
+                self.stages, action_ids,
+                (ActionClass.COMPUTE, ActionClass.COMPUTE, ActionClass.TRANSFER, ActionClass.API),
+                ('computes', 'computes', 'transfers', 'api_actions'),
+                (ActionStatus.COMPLETED, ActionStatus.FAILED, ActionStatus.PROVIDER_HELD, ActionStatus.CANCELED)):
+            manager = self.workflows.getManager(category)
+            with patch.object(manager, '_startExecutionWorker'):
+                manager.startOrResumeAction(action, workflow_id, action_id)
+            with manager.conn as conn:
+                conn.execute(f'UPDATE {table} SET action_status = ? WHERE action_id = ?',
+                             (status.name, action_id))
+            pending[action_id - 2]['action_status'] = status
+            with patch.object(manager, 'queryRecordedStatus', wraps=manager.queryRecordedStatus) as query:
+                with self.workflows.conn as conn:
+                    changes = conn.total_changes
+                result = self.workflows.listWorkflowActions(workflow_id)
+                self.assertIn(call(action_id), query.call_args_list)
+                self.assertTrue(all(not entry.kwargs for entry in query.call_args_list))
+                self.assertEqual(result, pending)
+                with self.workflows.conn as conn:
+                    self.assertEqual(conn.total_changes, changes)
+
+        # Completing/canceling a workflow must not discard its action history.
+        with self.workflows.conn as conn:
+            conn.execute("UPDATE workflows SET workflow_status = 'CANCELED' WHERE workflow_id = ?", (workflow_id,))
+        self.assertEqual(self.workflows.listWorkflowActions(workflow_id), pending)
+        self.assertEqual(self.workflows.listWorkflowActions(1),
+                         [dict(action_id=1, action_status=ActionStatus.PENDING)])
+
+    def test_workflow_action_tool_validates_inputs_and_serializes_status_names(self):
+        """Discover the typed listing and reject malformed/unknown workflow IDs.
+
+        Compare JSON status names with native enum results for every pending
+        category. Both the Python and MCP paths must reject nonexistent workflows.
+        """
+        workflow_id = self.workflows.enqueueWorkflow(self.stages)
+        registry = FunctionRegistry(self.workflows)
+        result, _ = registry.invoke(self.workflows, 'mcp', 'list_workflow_actions', {'workflow_id': workflow_id})
+        self.assertEqual(result, {'result': [dict(action_id=index + 1, action_status='PENDING') for index in range(4)]})
+        definition = next(item for item in registry.describe('mcp') if item.name == 'list_workflow_actions')
+        self.assertEqual(definition.input_schema['required'], ['workflow_id'])
+        self.assertIn('WorkflowActionStatus', definition.output_schema['$defs'])
+        for args in ({}, {'workflow_id': 0}, {'workflow_id': -1}, {'workflow_id': True},
+                     {'workflow_id': '1'}, {'workflow_id': 1, 'unexpected': True}):
+            with self.assertRaises(ValidationError):
+                registry.invoke(self.workflows, 'mcp', 'list_workflow_actions', args)
+        with self.assertRaisesRegex(ValueError, 'does not exist'):
+            self.workflows.listWorkflowActions(999)
+        with self.assertRaises(FunctionError) as caught:
+            registry.invoke(self.workflows, 'mcp', 'list_workflow_actions', {'workflow_id': 999})
+        self.assertEqual(caught.exception.code, 'workflow_not_found')
 
     def test_default_summaries_cover_pending_stages_without_side_effects(self):
         """Default MCP reads return typed curated fields for every pending action category.

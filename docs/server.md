@@ -582,6 +582,33 @@ including scripts, arguments, launch hooks, and dependency metadata.
 For the full wallet-blocked inspection and recharge procedure, see
 [finding actions waiting for funds](compute_wallets.md#finding-actions-waiting-for-funds).
 
+## Finding a workflow's actions
+
+Use `list_workflow_actions` to obtain every action ID and recorded status for a
+workflow, including pending stages and historical compute, transfer and API actions:
+
+```bash
+python utilities/manager_client.py list_workflow_actions --workflow-id 4
+```
+
+MCP accepts `{"workflow_id": 4}`. Its result is ordered by workflow stage:
+
+```json
+{"result": [
+  {"action_id": 12, "action_status": "COMPLETED"},
+  {"action_id": 13, "action_status": "ACTIVE"},
+  {"action_id": 14, "action_status": "PENDING"}
+]}
+```
+
+Action IDs are database identifiers, not stage positions. Use these IDs with
+`get_action_info` to retrieve summaries or complete definitions. An unknown
+workflow returns `workflow_not_found`. Listing reads the manager's recorded
+status when available, otherwise the queued status; it does not poll providers,
+start workers or advance the workflow. Python callers can use
+`WorkflowData.listWorkflowActions(workflow_id)`, which returns the same fields
+with `ActionStatus` enum values instead of strings.
+
 ## Action summaries and complete details
 
 Use `get_action_info` to inspect any global action ID, including a future stage

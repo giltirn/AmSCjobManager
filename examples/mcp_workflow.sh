@@ -133,6 +133,22 @@ while :; do
     sleep 1
 done
 
+# 5. Find every stage using the submitted workflow ID, then inspect each action.
+#    Summaries show curated fields; --detailed includes the complete definition.
+"${client[@]}" list_workflow_actions --workflow-id "$workflow_id" >"$example_dir/actions.json"
+echo "Actions for workflow $workflow_id:"
+cat "$example_dir/actions.json"
+mapfile -t action_ids < <(sed -n 's/^[[:space:]]*"action_id":[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$example_dir/actions.json")
+for action_id in "${action_ids[@]}"; do
+    echo "Summary for action $action_id:"
+    "${client[@]}" get_action_info --action-id "$action_id" \
+        | tee "$example_dir/action-$action_id-summary.json"
+    echo "Detailed information for action $action_id:"
+    "${client[@]}" get_action_info --action-id "$action_id" --detailed \
+        | tee "$example_dir/action-$action_id-details.json"
+done
+
+# 6. Verify the compute action produced the expected value.
 result=$(<"$example_dir/work/output.txt")
 echo "Output file contents: $result"
 echo 'Expected value: 2'

@@ -336,6 +336,21 @@ class ComputeActions(AsyncActionManager):
                     'reserved_node_hours': row['reserved'],
                     'updated_at': row['updated_at']} for row in rows}
 
+    def _resetActionRecordForRestart(self, action_id, conn) -> None:
+        """Remove settled per-execution accounting before discarding a compute record.
+
+        action_id (positive int) is a global compute action ID; conn is the
+        caller's locked shared SQLite connection. Return None. Never refund an
+        old execution again or change wallet balances. Reject unsettled usage;
+        new execution will reserve funds under the wallet's current policy.
+        """
+        record = conn.execute('SELECT settled FROM compute_wallet_actions WHERE action_id = ?', (action_id,)).fetchone()
+        if record is not None:
+            if not record['settled']:
+                raise ValueError(f'Action {action_id} has unsettled wallet accounting; cancel it before restarting')
+            conn.execute('DELETE FROM compute_wallet_actions WHERE action_id = ?', (action_id,))
+        super()._resetActionRecordForRestart(action_id, conn)
+
     def _authorizeSubmission(self, action_id, action) -> bool:
         """Authorize submission by reserving its cost, or record a visible wallet wait.
 

@@ -562,10 +562,11 @@ class ActionWorkerTests(unittest.TestCase):
         with connection as conn:
             conn.execute('CREATE TABLE computes (action_id INTEGER PRIMARY KEY, machine TEXT, details BLOB, '
                          'api_key TEXT, api_status TEXT, action_status TEXT, last_update INTEGER, workflow_id INTEGER, '
-                         'submission_attempts INTEGER NOT NULL DEFAULT 0, last_submission_attempt INTEGER, last_submission_error TEXT)')
-            conn.execute('INSERT INTO computes(action_id, machine, details, api_key, action_status, last_update, workflow_id, submission_attempts) '
-                         'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-                         (17, 'local', _ser(action), 'remote-1', 'SCHEDULING', 0, 1, 1))
+                         'submission_attempts INTEGER NOT NULL DEFAULT 0, last_submission_attempt INTEGER, last_submission_error TEXT, '
+                         'submission_name TEXT NOT NULL)')
+            conn.execute('INSERT INTO computes(action_id, machine, details, api_key, action_status, last_update, workflow_id, submission_attempts, submission_name) '
+                         'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                         (17, 'local', _ser(action), 'remote-1', 'SCHEDULING', 0, 1, 1, 'amscjm_fixture'))
         manager = ComputeActions(connection)
         try:
             with connection as conn:

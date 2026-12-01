@@ -1,9 +1,18 @@
 """Background failures must release manager state and permit shutdown/recovery."""
 
+from contextlib import closing
+from pathlib import Path
+import sqlite3
+import tempfile
+import time
 import threading
 import unittest
 from unittest.mock import Mock, patch
 
+from amscjobmanager import logging as manager_logging
+from amscjobmanager.api_actions import APIAction, WriteFile
+from amscjobmanager.actions_base import ActionClass
+from amscjobmanager.database import DatabaseFailed
 from amscjobmanager.action_manager import ActionStatus
 from amscjobmanager.compute_actions import ExecuteJobComputeAction
 from amscjobmanager.manager import WorkflowManager
@@ -67,6 +76,82 @@ class ManagerFailureTests(unittest.TestCase):
                             manager.start()
                 finally:
                     manager.stop(wait_until_done=False, close_database=True)
+
+    def test_storage_failure_in_worker_stops_manager_and_recovers_durable_intent(self):
+        """Fail a real worker checkpoint using SQLite query_only.
+
+        Hold the manager lock while its worker hits read-only storage, proving
+        health fails before the progression thread can observe it. All managers
+        must reject storage, workers stop, and neither action status nor API
+        cursor becomes FAILED. Reopen and finish the uncheckpointed work.
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / 'checkpoint.sqlite'
+            output = Path(directory) / 'checkpoint-output'
+            entered, release = threading.Event(), threading.Event()
+            manager = WorkflowManager(database, poll_freq=.01, max_workflows_active=0)
+            self.addCleanup(manager.stop, wait_until_done=False, close_database=True)
+            self.addCleanup(release.set)
+            owner = manager.workflow_data.getManager(ActionClass.API)
+            write = WriteFile.execute
+            logs = []
+
+            def pause_operation(operation, workflow_id):
+                """Wait before executing operation (WriteFile) for workflow_id (int); return None."""
+                entered.set()
+                if not release.wait(3):
+                    raise RuntimeError('Test did not release the API operation')
+                write(operation, workflow_id)
+
+            with patch.object(WriteFile, 'execute', pause_operation), patch.object(owner, '_recordWorkerFailure', wraps=owner._recordWorkerFailure) as record, \
+                    patch.object(manager_logging, 'wfman_log_func', logs.append):
+                manager.start()
+                with manager as workflows:
+                    workflow_id = workflows.enqueueWorkflow(APIAction([WriteFile('local', str(output), 'completed')]))
+                    workflows.startWorkflows([workflow_id])
+                    self.assertTrue(entered.wait(2))
+                    with workflows.conn as conn:
+                        conn.execute('PRAGMA query_only = ON')
+                    release.set()
+                    deadline = time.monotonic() + 3
+                    while workflows.conn.failure is None and time.monotonic() < deadline:
+                        time.sleep(.005)
+                    failure = workflows.conn.failure
+                    self.assertIsNotNone(failure)
+                    self.assertEqual(failure.sqlite_errorcode, sqlite3.SQLITE_READONLY)
+                    self.assertTrue(manager._thread.is_alive())
+                    self.assertFalse(manager._failed.is_set())
+                    self.assertFalse(manager.isAlive())
+                    for child in workflows.action_man.values():
+                        with self.assertRaises(DatabaseFailed) as caught:
+                            child.getMaxActionId()
+                        self.assertIs(caught.exception.__cause__, failure)
+                manager._thread.join(timeout=4)
+                self.assertFalse(manager._thread.is_alive())
+                self.assertTrue(manager._failed.is_set())
+                self.assertTrue(all(child._stopping for child in workflows.action_man.values()))
+                record.assert_not_called()
+                self.assertTrue(any('DatabaseFailed' in line for line in logs))
+            manager.stop(close_database=True)
+            with closing(sqlite3.connect(database)) as conn:
+                self.assertEqual(conn.execute('SELECT workflow_status FROM workflows').fetchone()[0], 'ACTIVE')
+                self.assertEqual(conn.execute('SELECT action_status, next_operation '
+                                              'FROM api_actions').fetchone(), ('SCHEDULING', 0))
+            self.assertTrue(output.exists())
+
+            # query_only is connection-local: a fresh manager models
+            # repaired storage and recovers the same workflow/action ID.
+            recovered = WorkflowManager(database, poll_freq=.01, max_workflows_active=0)
+            self.addCleanup(recovered.stop, wait_until_done=False, close_database=True)
+            recovered.start()
+            deadline = time.monotonic() + 4
+            while recovered(lambda workflows: workflows.workflowStatus(workflow_id)) != ActionStatus.COMPLETED:
+                if time.monotonic() >= deadline:
+                    self.fail('Recovered workflow did not finish')
+                time.sleep(.01)
+            self.assertEqual(output.read_text(), 'completed')
+            self.assertIsNone(recovered.workflow_data.conn.failure)
+            recovered.stop(close_database=True)
 
     def test_shutdown_is_idempotent_and_permanently_prevents_start(self):
         """Retire a manager on stop, both before and after its first start.

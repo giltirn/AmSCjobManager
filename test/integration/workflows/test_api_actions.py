@@ -236,8 +236,13 @@ class APIActionTests(unittest.TestCase):
         finally:
             workflows.conn.close()
 
-    def test_cursor_above_sequence_length_fails_without_skipping_work(self):
-        """A corrupt cursor beyond the sequence length is reported as failure."""
+    def test_cursor_above_sequence_length_preserves_recoverable_state(self):
+        """A corrupt cursor is an orchestration error, preserving intent rather than failing the action.
+
+        This module uses synchronous dispatch: the error propagates to the
+        caller during recovery. Real workers record and bound these failures
+        in test_worker_recovery. Stored cursor/state and effects remain intact.
+        """
         workflows = WorkflowData(self.database, _test_crash_at='action_intent_persisted')
         workflow_id = workflows.enqueueWorkflow(APIAction([WriteFile('local', str(self.root / 'bad-cursor'), 'never')]))
         with self.assertRaises(SimulatedCrash):
@@ -245,13 +250,11 @@ class APIActionTests(unittest.TestCase):
         with workflows.conn as conn:
             conn.execute('UPDATE api_actions SET next_operation = 2')
         workflows.conn.close()
-        recovered = WorkflowData(self.database)
-        try:
-            recovered.submitSchedulingActions()
-            self.assertEqual(recovered.workflowStatus(workflow_id), ActionStatus.FAILED)
-            self.assertFalse((self.root / 'bad-cursor').exists())
-        finally:
-            recovered.conn.close()
+        with self.assertRaisesRegex(ValueError, 'Invalid next_operation'):
+            WorkflowData(self.database)
+        with sqlite3.connect(self.database) as conn:
+            self.assertEqual(conn.execute('SELECT action_status, next_operation FROM api_actions').fetchone(), ('SCHEDULING', 2))
+        self.assertFalse((self.root / 'bad-cursor').exists())
 
     def test_recovery_uses_stored_definition_and_status_reads_do_not_execute(self):
         """Keep the original sequence when a recovery caller supplies amended inputs.

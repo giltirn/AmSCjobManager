@@ -1,15 +1,17 @@
+import sqlite3
 import pickle
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 from enum import Enum
 from threading import RLock
-from typing import Callable
+from typing import Callable, Iterator
 import time
 from pydantic import TypeAdapter
 
 from .action_summaries import ActionSummaryType
 from .actions_base import ActionDefinition
-from .database import DatabaseClosed, LockedConnection
-from .action_info import ManagedActionDetails, ManagedActionSummary, hasActionSchema
+from .database import DatabaseClosed, DatabaseFailed, LockedConnection
+from .action_info import ManagedActionDetails, ManagedActionSummary, hasActionSchema, MAX_CONSECUTIVE_WORKER_FAILURES
 from .manager_functions import FunctionDefinition
 from .logging import wfmanLog
 from .workers import Workers, WorkerInterrupted, clearThreadCurrentWorkerInterruptUnlessStopping
@@ -98,8 +100,8 @@ class ActionManager(ABC):
 
     The base supplies worker lifecycle handling. Subclasses own storage and
     explicitly pass execution/cancellation callables to the worker starters.
-    _recordWorkerFailure remains an internal subclass hook for storing unexpected
-    errors; WorkflowData does not call the underscored methods.
+    Worker diagnostics and retry budgets belong to this manager instance; only
+    execution progress is durable. WorkflowData uses the public interface.
     """
 
     def __init__(self, *, workers: Workers | None = None):
@@ -112,6 +114,14 @@ class ActionManager(ABC):
         self.workers = workers if workers is not None else Workers()
         self._action_workers = {}
         self._worker_lock = RLock()
+        self._worker_failures = {}
+        # Metadata reads can happen under the database lock. This separate lock
+        # guards memory only and never acquires the lifecycle or database lock.
+        self._worker_failure_lock = RLock()
+        self._stopping = False
+
+    worker_retry_delay = 30
+    """Internal delay in seconds between unexpected worker failures and automatic retries."""
 
     def getMCPFunctions(self) -> tuple[FunctionDefinition, ...]:
         """Describe explicitly exposed MCP operations supplied by this implementation.
@@ -141,7 +151,8 @@ class ActionManager(ABC):
         (callable) takes the same ID and resolves persisted cancellation intent.
         Both return None and must allow WorkerInterrupted to propagate.
 
-        Return the execution Worker handle without waiting; reuse a live worker.
+        Return the execution Worker handle without waiting, or None if recovery
+        is delayed, suspended or stopped; reuse a live worker.
         After execution has finished running, a recorded CANCELING intent starts
         a separate worker with complete_cancellation, unless stopping. No execution
         or cancellation method names are required on the derived class.
@@ -166,7 +177,8 @@ class ActionManager(ABC):
         its outcome, returning None when resolved. It must allow WorkerInterrupted
         to propagate on shutdown. Return a Worker handle without waiting.
 
-        Reuse an existing execution worker until its handoff, rather than running
+        Return None while recovery is delayed, suspended or stopped. Reuse an
+        existing execution worker until its handoff, rather than running
         cancellation concurrently. With no live worker, start cancellation
         directly, including during constructor recovery.
         """
@@ -189,8 +201,9 @@ class ActionManager(ABC):
         that ID and performs execution or cancellation. on_completion (callable
         | None) optionally takes no arguments and runs after the operation has
         finished running, under the worker lock; it is skipped on shutdown or a simulated
-        crash. Return the new/existing Worker handle without waiting. Retain
-        simulated crashes for inspection until recovery with a new manager.
+        crash. Return the new/existing Worker handle without waiting, or None
+        while recovery is delayed, suspended or stopped. Retain simulated
+        crashes for inspection until recovery with a new manager.
         """
         with self._worker_lock:
             worker = self._action_workers.get(action_id)
@@ -198,26 +211,36 @@ class ActionManager(ABC):
                 return worker
             if worker is not None and isinstance(worker.future.exception(), SimulatedCrash):
                 return worker
+            if self._stopping:
+                return None
+
+            # Session-local diagnostics gate retries until this manager closes.
+            # A live worker was already reused above; launching a replacement
+            # does not constitute progress or reset consecutive failures.
+            failures = self._getWorkerFailureDetails(action_id)
+            if failures.get("consecutive_worker_failures", 0) >= MAX_CONSECUTIVE_WORKER_FAILURES:
+                return None
+            if (failures.get("consecutive_worker_failures", 0)
+                    and time.time() < failures["last_worker_failure"] + self.worker_retry_delay):
+                return None
 
             def run() -> None:
                 """Run the captured operation/action_id with shared error handling.
 
-                Return None on completion or cooperative interruption. Persist
-                ordinary errors through this manager; retain simulated crashes
-                in the Future. Closed storage leaves intent for restart recovery.
+                Return None on completion or cooperative interruption. Keep
+                ordinary errors in this manager instance; retain simulated crashes
+                in the Future. Closed/failed storage leaves intent for recovery
+                through a newly constructed manager.
                 """
                 try:
-                    try:
-                        operation(action_id)
-                    except WorkerInterrupted:
-                        pass
-                    except (SimulatedCrash, DatabaseClosed):
-                        raise
-                    except Exception as exc:
-                        wfmanLog(f'Action worker {action_id} failed: {type(exc).__name__}: {exc}')
-                        self._recordWorkerFailure(action_id, exc)
-                except DatabaseClosed:
+                    operation(action_id)
+                except (WorkerInterrupted, DatabaseClosed, DatabaseFailed):
                     pass
+                except SimulatedCrash:
+                    raise
+                except Exception as exc:
+                    wfmanLog(f'Action worker {action_id} failed: {type(exc).__name__}: {exc}')
+                    self._recordWorkerFailure(action_id, exc)
 
             def finished(future) -> None:
                 """Release this worker and run its optional completion handoff.
@@ -236,7 +259,7 @@ class ActionManager(ABC):
                     if on_completion is not None and not worker.stop.is_set():
                         try:
                             on_completion()
-                        except DatabaseClosed:
+                        except (DatabaseClosed, DatabaseFailed):
                             pass
                         except Exception as exc:
                             wfmanLog(f'Action worker handoff {action_id} failed: {type(exc).__name__}: {exc}')
@@ -251,28 +274,46 @@ class ActionManager(ABC):
             worker.future.add_done_callback(finished)
             return worker
 
-    @abstractmethod
     def _recordWorkerFailure(self, action_id: int, error: Exception) -> None:
-        """Record an unexpected worker failure in the action's persistent state.
+        """Remember an unexpected worker failure without changing execution state.
 
-        Called by the worker when execution or cancellation completion raises an
-        ordinary exception its implementation did not handle. action_id (int) is
-        the positive recorded action ID; error (Exception) is that failure. Return None after
-        recording the reason and marking the action FAILED, unless a concurrent
-        CANCELING intent must be preserved for cancellation to finish. This hook
-        must not change the owning workflow's record or retry the operation."""
-        raise NotImplementedError
+        action_id (positive int) identifies the action; error (Exception) supplies
+        the diagnostic. Return None. Store its message, Unix timestamp in seconds
+        and consecutive count in memory. Three failures suspend recovery for this
+        manager instance. No database access occurs; reopening grants a fresh budget.
+        """
+        with self._worker_failure_lock:
+            count = self._worker_failures.get(action_id, {}).get('consecutive_worker_failures', 0) + 1
+            self._worker_failures[action_id] = {
+                'worker_error': f'{type(error).__name__}: {error}',
+                'last_worker_failure': int(time.time()),
+                'consecutive_worker_failures': count,
+            }
+        if count == MAX_CONSECUTIVE_WORKER_FAILURES:
+            wfmanLog(f'Automatic worker recovery suspended for action {action_id} after {count} consecutive failures; use retry_action_worker or cancel the workflow')
+
+    def _getWorkerFailureDetails(self, action_id: int) -> dict:
+        """Read a snapshot of session-local worker diagnostics for an action.
+
+        action_id (positive int) identifies the action. Return a detached dict
+        with worker_error (str), last_worker_failure (Unix seconds, int), and
+        consecutive_worker_failures (int), or an empty dict if none occurred.
+        Read memory only, including when called while holding the database lock.
+        """
+        with self._worker_failure_lock:
+            return self._worker_failures.get(action_id, {}).copy()
 
     @abstractmethod
     def startOrResumeAction(self, action, workflow_id: int, action_id: int) -> None:
         """Start or recover an action's execution in the background.
 
         Called by WorkflowData when selecting a workflow stage or recovering its head.
-        "Resume" means restoring supervision from persisted state after the
-        previous worker stopped, using a newly constructed manager after shutdown
-        or process failure. A stopped WorkflowManager instance cannot be restarted.
-        Normal execution progresses independently; repeated calls while its worker
-        is live simply reuse it. This is not a workflow pause/resume operation.
+        "Resume" restores supervision from persisted state after an unexpected
+        worker failure in this instance, or manager reconstruction after shutdown
+        or process failure. Apply the recorded retry delay and consecutive-failure
+        limit; suspended recovery requires retryActionWorker or cancellation.
+        A stopped WorkflowManager instance cannot be restarted. Normal execution
+        progresses independently; repeated calls reuse a live worker. This is not a workflow pause/resume operation.
         action (object) is the serializable action definition, used only if its
         record is missing. workflow_id (int) is the positive owning workflow ID;
         action_id (int) is the positive global action ID allocated by WorkflowData,
@@ -401,6 +442,104 @@ class ActionManager(ABC):
         TypeAdapter(ActionSummaryType).validate_python(action.getActionSummary())
         return action
 
+    def retryActionWorker(self, action_id: int) -> None:
+        """Resume recovery of an unfinished action without restarting its execution.
+
+        action_id (positive int) is a global action database ID managed here.
+        Return None after clearing consecutive worker failures and starting its
+        recovery worker. Require a prior worker failure and no running worker;
+        reject terminal actions and stopped managers. Preserve status, provider
+        name/ID, retry counters, API cursor and wallet accounting. Retain session-local
+        diagnostics. Use the running WorkflowManager lock.
+        """
+        with self._worker_lock:
+            if self._stopping:
+                raise RuntimeError('This action manager is stopping; reopen the workflow database')
+            worker = self._action_workers.get(action_id)
+            if worker is not None and not worker.future.done():
+                raise ValueError(f'Action {action_id} already has a running worker')
+            details = self.getActionDetails(action_id)
+            execution = details.execution
+            if execution.action_status not in ('SCHEDULING', 'ACTIVE', 'PROVIDER_HELD', 'CANCELING'):
+                raise ValueError(f'Action {action_id} is terminal; use workflow restart if appropriate')
+            if not execution.consecutive_worker_failures:
+                raise ValueError(f'Action {action_id} has no worker failures awaiting recovery')
+            self._resetWorkerFailureCount(action_id)
+            self.startOrResumeAction(details.definition, execution.workflow_id, action_id)
+
+    @contextmanager
+    def _workerRecordProgress(self, action_id: int) -> Iterator[sqlite3.Connection]:
+        """Commit action progress and then reset its session-local worker failure count.
+
+        action_id (positive int) is the global action database ID. Yield the
+        manager's locked sqlite3.Connection for checkpoint and accounting writes.
+        On successful exit, reset the count only if SQL changed rows; retain the
+        latest error and timestamp. Exceptions, including commit failures, leave
+        the count unchanged. Use this as the complete transaction: do not commit,
+        roll back, or open nested transaction contexts inside the block.
+        """
+        # Keep all checkpoint/accounting changes in one transaction. Read-only
+        # or conditional updates matching no rows do not establish progress.
+        with self.conn as conn:
+            previous_changes = conn.total_changes
+            yield conn
+            progressed = conn.total_changes > previous_changes
+
+        # Only a successful commit replenishes the worker's retry budget.
+        if progressed:
+            self._resetWorkerFailureCount(action_id)
+
+    def _resetWorkerFailureCount(self, action_id: int) -> None:
+        """Reset an action's session-local retry budget after progress or explicit retry.
+
+        action_id (positive int) identifies the action. Return None. Retain the
+        latest diagnostic and timestamp; perform no database access. Call after
+        a successful checkpoint commit, or when requesting a new cancellation.
+        """
+        with self._worker_failure_lock:
+            if action_id in self._worker_failures:
+                self._worker_failures[action_id]['consecutive_worker_failures'] = 0
+
+    def resetActionForRestart(self, action_id: int, conn: sqlite3.Connection) -> None:
+        """Forget a finished execution so the same action ID can execute afresh.
+
+        action_id (positive int) is a global action ID; a missing record is a
+        no-op. conn is this manager's shared SQLite connection inside its
+        caller's transaction. Return None. Subclasses validate terminal state
+        and remove owned execution/accounting records without committing.
+        Retain aggregate charges for prior executions. Reject live workers or
+        nonterminal execution; never poll providers or cancel tasks here.
+        """
+        # Never wait for the worker lock while holding the database lock: a
+        # finishing callback may hold that lock while waiting for the database.
+        if not self._worker_lock.acquire(blocking=False):
+            raise RuntimeError(f'Action {action_id} worker is still finishing; retry restart shortly')
+        try:
+            worker = self._action_workers.get(action_id)
+            if worker is not None and not worker.future.done():
+                raise RuntimeError(f'Action {action_id} worker is still running; retry restart shortly')
+            self._resetActionRecordForRestart(action_id, conn)
+            with self._worker_failure_lock:
+                self._worker_failures.pop(action_id, None)
+            # A completed callback must not inspect a discarded execution or
+            # interfere with a new worker using the same action ID.
+            self._action_workers.pop(action_id, None)
+            self.workers.discard(action_id)
+        finally:
+            self._worker_lock.release()
+
+    @abstractmethod
+    def _resetActionRecordForRestart(self, action_id: int, conn: sqlite3.Connection) -> None:
+        """Validate and remove this manager's terminal execution in one transaction.
+
+        action_id (positive int) identifies a finished execution, or an absent
+        record. conn is the caller's locked shared SQLite connection. Return
+        None without committing or entering another connection context. Reject
+        nonterminal execution; remove only owned records and retain prior charges.
+        The base has excluded running workers before invoking this storage hook.
+        """
+        raise NotImplementedError
+
     def getActionSummary(self, action_id: int) -> ManagedActionSummary:
         """Read a curated action summary alongside recorded execution fields.
 
@@ -434,4 +573,5 @@ class ActionManager(ABC):
         allow a subsequent start/recovery to resume unfinished actions. Accepted
         remote jobs remain running unless cancelOrResumeCancelingAction is requested separately."""
         with self._worker_lock:
+            self._stopping = True
             self.workers.stop()

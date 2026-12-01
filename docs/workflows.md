@@ -83,8 +83,11 @@ producers leave consumers pending. Canceling a workflow also cancels consumers
 that require its unfinished producers, transitively, including chains already
 executing earlier stages. Successful producer history remains valid; OR branches
 and repeated keys survive while another producer is not ruled out by cancellation. New
-submissions requiring canceled producers are rejected. Later replacement
-producers do not restart workflows already canceled by a cascade. Workflow
+submissions requiring canceled producers are rejected. When a producer restarts
+or another producer makes the condition viable, workflows canceled solely by
+dependencies return to PENDING transitively, still waiting for successful
+completion. Explicit User cancellations remain canceled. See
+[repair and retry](operations.md#repair-and-retry). Workflow
 records distinguish `CancellationReason.User` from
 `CancellationReason.UnsatisfiableDependency`; an explicit cancellation always
 retains or upgrades to `User`. See [cancellation](operations.md#cancellation).

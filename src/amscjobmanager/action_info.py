@@ -2,11 +2,15 @@
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, computed_field
 
 from .actions_base import ActionDefinition
 from .action_summaries import ActionSummaryType
 from .schema_registry import RegisteredSchema
+
+
+MAX_CONSECUTIVE_WORKER_FAILURES = 3
+"""Suspend automatic recovery after this many worker failures without a successful checkpoint."""
 
 
 class ActionExecutionDetails(BaseModel):
@@ -17,7 +21,9 @@ class ActionExecutionDetails(BaseModel):
     seconds. api_key is a provider task/job ID, never an authentication token;
     api_status is its raw state or manager reason. None means unrecorded or
     inapplicable. Managers define and register subclasses with their own fields
-    and a unique literal string execution_type discriminator.
+    and a unique literal string execution_type discriminator. Worker diagnostics
+    describe the current manager instance only and reset when a new one opens.
+    Execution state and provider identity remain durable.
     """
 
     action_id: int
@@ -27,6 +33,15 @@ class ActionExecutionDetails(BaseModel):
     last_update: int
     api_key: str | None
     api_status: str | None
+    worker_error: str | None = Field(default=None, description='Most recent unexpected worker exception type and message; null before any worker failure in this manager instance. Independent of provider/operation errors.')
+    last_worker_failure: int | None = Field(default=None, description='Unix timestamp in whole seconds of the most recent unexpected worker failure in this manager instance, or null.')
+    consecutive_worker_failures: int = Field(default=0, ge=0, description='Worker failures in this manager instance since the last successful checkpoint or explicit recovery retry. Starting a thread does not reset this count.')
+
+    @computed_field(description='True after three consecutive worker failures in this manager instance without a successful checkpoint. Execution status and remote task remain unchanged; cancel or explicitly retry recovery.')
+    @property
+    def worker_recovery_suspended(self) -> bool:
+        """Return bool indicating suspended automatic worker recovery; take no inputs."""
+        return self.consecutive_worker_failures >= MAX_CONSECUTIVE_WORKER_FAILURES
 
 
 _action_schema = RegisteredSchema(ActionDefinition, 'type', 'action')

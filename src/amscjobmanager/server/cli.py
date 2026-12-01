@@ -22,6 +22,7 @@ def _format_schema(schema: dict, *, root: dict | None = None, label='', indent=0
     Returns:
         str: Multiline type/description tree. Object fields are named; array
             entries use [0..] to indicate zero-based positions, not database IDs.
+            Dictionary values use [key] for their caller-supplied mapping keys.
     """
     root = schema if root is None else root
     if '$ref' in schema:
@@ -65,11 +66,16 @@ def _format_schema(schema: dict, *, root: dict | None = None, label='', indent=0
     for name, field in schema.get('properties', {}).items():
         field_label = name + (' (required key)' if name in schema.get('required', []) else '')
         lines.append(_format_schema(field, root=root, label=field_label, indent=indent + 2, seen=seen))
+    # Dictionary-valued inputs advertise their value schema separately from
+    # named properties, for example action-ID replacement maps on restart.
+    if isinstance(schema.get('additionalProperties'), dict):
+        lines.append(_format_schema(schema['additionalProperties'], root=root, label='[key]', indent=indent + 2, seen=seen))
     if schema.get('type') == 'array':
         lines.append(_format_schema(schema.get('items', {}), root=root, label='[0..]', indent=indent + 2, seen=seen))
     # Expand structured union variants so stage/operation type tags and their
     # individual fields appear in generated help, including nested API stages.
-    if branches and any('$ref' in branch or 'properties' in branch for branch in branches):
+    if branches and any(any(key in branch for key in ('$ref', 'properties', 'anyOf', 'oneOf', 'additionalProperties'))
+                        for branch in branches):
         for index, branch in enumerate(branches, start=1):
             lines.append(_format_schema(branch, root=root, label=f'option {index}',
                                         indent=indent + 2, seen=seen))

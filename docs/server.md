@@ -594,7 +594,75 @@ For the full wallet-blocked inspection and recharge procedure, see
 root cancellations, `"UnsatisfiableDependency"` for dependency cascades, or `null`
 when no cancellation has been recorded. Explicit cancellation overrides a prior
 dependency reason, including for an already canceled workflow. These reasons
-persist through recovery and do not automatically restart canceled workflows.
+persist through recovery. Only dependency-canceled workflows can be restored
+automatically when their prerequisites become viable again.
+
+## Restarting failed or canceled workflows
+
+Use the existing workflow ID to retry unfinished stages:
+
+```bash
+python utilities/manager_client.py restart_workflow --workflow-id 4
+python utilities/manager_client.py -h restart_workflow
+```
+
+To repair a stage, supply a JSON object mapping global action IDs to complete
+replacement definitions. For example, replace unfinished API action 12:
+
+```bash
+python utilities/manager_client.py restart_workflow --workflow-id 4 \
+  --replacements '{"12":{"type":"api","operations":[]}}'
+```
+
+MCP takes the same fields, for example `{"workflow_id": 4, "replacements":
+{"12": {"type": "api", "operations": []}}}`. Omitting replacements or passing
+null/{} retries the original definitions. Include the original `depends_on` and
+`producer_key` whenever set; changing either is rejected. Completed stages are
+immutable. The response is a workflow receipt with the unchanged ID and PENDING
+status. Invalid or unsafe restarts return `workflow_restart_rejected`.
+
+Restart preserves completed history and resets the unfinished suffix. API
+sequences replay from operation zero; previous filesystem effects remain.
+A new execution needs fresh wallet funds under the current policy, while prior
+usage remains charged. Viable dependency-canceled workflows return to PENDING
+transitively; explicitly User-canceled consumers do not. No provider submission
+occurs inside this call. See [repair and retry](operations.md#repair-and-retry)
+for worker recovery, wallet settlement and crash recovery.
+
+## Inspecting and retrying worker recovery
+
+Unexpected action-worker errors retain execution status rather than marking the
+remote task failed. `get_action_info` includes `worker_error`,
+`last_worker_failure` (Unix seconds), `consecutive_worker_failures`, and
+`worker_recovery_suspended` in its execution metadata. These fields are available
+in both summaries and detailed responses. Three consecutive worker failures
+without a successful checkpoint suspend automatic recovery; ordinary retries
+wait at least 30 seconds. These diagnostics and the retry budget live in memory
+for the current manager instance. Restarting the server clears them and resumes
+unfinished work with a fresh budget; provider identity and execution checkpoints
+remain durable. Previous diagnostics remain available in the logs.
+Fatal workflow-database errors stop the whole manager instead of suspending one
+action. The listener stays available but manager operations return
+`manager_unavailable`. Repair storage and restart the server with the same database
+so normal workflow recovery can proceed. There is no per-action diagnostic-write
+fallback. See [database failures](operations.md#fatal-workflow-database-failures).
+
+```bash
+python utilities/manager_client.py list_workflow_actions --workflow-id 4
+python utilities/manager_client.py get_action_info --action-id 12
+python utilities/manager_client.py retry_action_worker --action-id 12
+```
+
+MCP takes `{"action_id": 12}` for `retry_action_worker`. The response uses the
+same summary envelope as default `get_action_info`. The operation clears the
+failure count and resumes recovery immediately, preserving provider identity,
+operation cursor and wallet accounting. It returns
+`worker_recovery_retry_rejected` for unknown, terminal, already-running or
+otherwise ineligible actions. It does not restart the workflow or rerun checkpointed
+API operations. Cancellation remains available while execution recovery is
+suspended; a suspended cancellation worker uses this retry operation too.
+A remote job can remain running while its supervision is suspended. See
+[worker recovery](operations.md#unexpected-worker-errors-and-suspended-recovery).
 
 ## Finding a workflow's actions
 

@@ -65,6 +65,70 @@ class ComputeWalletTests(unittest.TestCase):
             executable='/bin/true', arguments=[], rundir='/tmp', ranks_per_node=1,
             gpus_per_rank=0))
 
+    def test_restart_keeps_settled_usage_and_reserves_again(self):
+        """Retain the old execution's charge and reserve the restarted compute job anew.
+
+        Use a virtual ten-second execution to settle a failed job. Restart must
+        preserve the available balance until the new submission reserves its
+        full request, without reusing settled accounting or provider identity.
+        """
+        self.computes.setWalletEnabled('local', True)
+        self.computes.rechargeWallet('local', 1)
+        workflow_id = self.enqueue(nodes=2, seconds=60)
+        self.status = 'active'
+        self.workflows.startWorkflows([workflow_id])
+        old_name = next(iter(self.remote))
+        self.now += 10
+        self.status = 'failed'
+        self.workflows.progressActiveState(force_poll=True)
+        balance = self.computes.getWallets('local')['local']['available_node_hours']
+        self.assertAlmostEqual(balance, 1 - 20 / 3600)
+        # Crash after deleting settled execution/accounting records but before
+        # updating workflow state: the entire deletion must roll back.
+        self.workflows._test_crash_at = 'restart_action_record_reset'
+        with self.assertRaises(SimulatedCrash):
+            self.workflows.restartWorkflow(workflow_id)
+        self.workflows.conn.close()
+        self.workflows = self.openDatabase()
+        self.assertAlmostEqual(self.computes.getWallets('local')['local']['available_node_hours'], balance)
+        with self.workflows.conn as conn:
+            self.assertEqual(conn.execute('SELECT settled FROM compute_wallet_actions WHERE action_id = 1').fetchone()[0], 1)
+        self.workflows.restartWorkflow(workflow_id)
+        self.assertAlmostEqual(self.computes.getWallets('local')['local']['available_node_hours'], balance)
+        with self.workflows.conn as conn:
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM compute_wallet_actions').fetchone()[0], 0)
+        self.status = 'queued'
+        self.workflows.startWorkflows([workflow_id])
+        self.assertEqual(self.submit.call_count, 2)
+        self.assertEqual(len(self.remote), 2)
+        self.assertNotEqual(next(reversed(self.remote)), old_name)
+        self.assertAlmostEqual(self.computes.getWallets('local')['local']['available_node_hours'], balance - 120 / 3600)
+
+    def test_worker_failure_preserves_active_execution_until_canceled(self):
+        """A crashed supervisor cannot discard live compute work or an unsettled reservation.
+
+        Inject the unexpected-worker failure path after acceptance. Restart must
+        leave all accounting unchanged. Workflow cancellation then resolves the
+        existing remote job and settles its wallet before restart becomes valid.
+        """
+        self.computes.setWalletEnabled('local', True)
+        self.computes.rechargeWallet('local', 1)
+        workflow_id = self.enqueue()
+        self.workflows.startWorkflows([workflow_id])
+        self.computes._recordWorkerFailure(1, RuntimeError('unexpected supervisor failure'))
+        self.workflows.progressActiveState()
+        before = self.computes.getWallets('local')
+        with self.assertRaisesRegex(ValueError, 'Only FAILED or CANCELED'):
+            self.workflows.restartWorkflow(workflow_id)
+        self.assertEqual(self.computes.getWallets('local'), before)
+        self.assertEqual(self.workflows.workflowStatus(workflow_id), ActionStatus.ACTIVE)
+        self.workflows.cancelWorkflow(workflow_id)
+        self.cancel.assert_called_once()
+        self.assertEqual(self.workflows.workflowStatus(workflow_id), ActionStatus.CANCELED)
+        self.assertEqual(self.computes.getWallets('local')['local']['reserved_node_hours'], 0)
+        self.workflows.restartWorkflow(workflow_id)
+        self.assertEqual(self.workflows.workflowStatus(workflow_id), ActionStatus.PENDING)
+
     def test_shortage_is_visible_and_recharge_resumes_without_attempts(self):
         """Keep unfunded work SCHEDULING, expose its reason, then submit after recharge."""
         self.computes.setWalletEnabled('LOCAL', True)
@@ -351,7 +415,7 @@ class ComputeWalletTests(unittest.TestCase):
         self.workflows.startWorkflows([second])
         manager._recordWorkerFailure(2, RuntimeError('local supervision failed'))
         self.assertAlmostEqual(self.computes.getWallets('local')['local']['available_node_hours'], 3200 / 3600)
-        self.assertEqual(manager.queryRecordedStatus(2)[0], ActionStatus.FAILED)
+        self.assertEqual(manager.queryRecordedStatus(2)[0], ActionStatus.ACTIVE)
         self.assertAlmostEqual(self.computes.getWallets()['local']['reserved_node_hours'], 200 / 3600)
 
     def test_fractional_grants_and_large_balances_persist_in_node_hours(self):

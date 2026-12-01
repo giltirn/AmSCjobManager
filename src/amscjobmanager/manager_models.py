@@ -5,7 +5,7 @@ from pydantic import BaseModel, Field, StrictBool, StrictStr
 
 from .manager_functions import ConfiguredMachineArguments, FunctionArguments
 from .actions_base import DependencyCondition
-from .workflow import CancellationReason, Workflow
+from .workflow import CancellationReason, Workflow, WorkflowStage
 
 
 class SubmitWorkflowArguments(FunctionArguments):
@@ -20,6 +20,18 @@ class WorkflowIdArguments(FunctionArguments):
     """workflow_id (positive strict int) is a workflow database ID, not an action/stage/provider ID."""
 
     workflow_id: int = Field(gt=0, strict=True, description='Positive workflow database ID, not a stage index or provider ID.')
+
+
+class RestartWorkflowArguments(WorkflowIdArguments):
+    """Restart workflow_id (positive int) with optional action-ID replacements.
+
+    replacements maps positive global action IDs to supported stage definitions;
+    JSON uses decimal object keys. None/{} retains the existing definitions.
+    Completed stages and dependency/producer metadata cannot change.
+    """
+
+    replacements: dict[Annotated[int, Field(strict=False, gt=0)], WorkflowStage] | None = Field(
+        default=None, description='Optional object mapping global action IDs (decimal JSON keys) to replacement action definitions. Preserve depends_on/producer_key exactly. Only unfinished actions can be replaced; omit to retry original definitions.')
 
 
 class ListWorkflowArguments(FunctionArguments):

@@ -1,3 +1,4 @@
+import uuid
 """Database-backed management of asynchronous compute and transfer actions."""
 
 import math
@@ -6,7 +7,7 @@ from typing import Literal
 from .action_manager import ActionManager, ActionStatus, ActionStatusGroup, SimulatedCrash, initializeActionStatusViews, _ser, _unser
 from .action_info import ActionExecutionDetails, ManagedActionDetails, registerActionExecutionSchema
 from .logging import wfmanLog
-from .database import DatabaseClosed, LockedConnection
+from .database import DatabaseClosed, DatabaseFailed, LockedConnection
 from .workers import Workers, WorkerInterrupted, checkForThreadCurrentWorkerInterruption, sleepCurrentThreadWorker
 
 
@@ -17,10 +18,14 @@ class AsyncActionExecutionDetails(ActionExecutionDetails):
     execution_type ('async') identifies this schema. submission_attempts counts
     attempted submissions; last_submission_attempt is Unix seconds or None before
     an attempt; last_submission_error is the latest diagnostic or None. Other
-    fields inherit the common execution identity/status contract.
+    fields inherit the common execution identity/status contract. submission_name
+    is the persisted provider name/label, unique to this execution; it survives
+    recovery. Worker diagnostics and bounded automatic recovery are inherited
+    from ActionExecutionDetails.
     """
 
     execution_type: Literal['async'] = 'async'
+    submission_name: str
     submission_attempts: int
     last_submission_attempt: int | None
     last_submission_error: str | None
@@ -41,11 +46,6 @@ class AsyncActionManager(ActionManager):
         """Request cancellation of a submitted remote action."""
         raise NotImplementedError("Derived class must implement _cancelActionInternal")
 
-    @staticmethod
-    def _remoteActionName(action_id):
-        """Return the deterministic name used to find an action after a crash."""
-        return f"amscjm_{action_id}"
-    
     def __init__(self, connection: LockedConnection, table_name, api_action_status_map : dict,
                  *, _test_crash_at: str | None = None,
                  scheduling_retry_delay=30, max_submission_attempts=3, workers: Workers | None = None, poll_freq=30):
@@ -81,6 +81,7 @@ class AsyncActionManager(ActionManager):
             action_status TEXT,
             last_update INTEGER,
             workflow_id INTEGER,
+            submission_name TEXT NOT NULL,
             submission_attempts INTEGER NOT NULL DEFAULT 0,
             last_submission_attempt INTEGER,
             last_submission_error TEXT
@@ -139,7 +140,7 @@ class AsyncActionManager(ActionManager):
         # Keep provider calls outside this helper's database transaction.
         try:
             return True, operation(*args, **kwargs)
-        except (WorkerInterrupted, SimulatedCrash, DatabaseClosed):
+        except (WorkerInterrupted, SimulatedCrash, DatabaseClosed, DatabaseFailed):
             # These control worker lifetime/recovery rather than API retries.
             raise
         except Exception as exc:
@@ -180,8 +181,11 @@ class AsyncActionManager(ActionManager):
                 return existing["action_id"]
 
             action = self.validateAction(action)
+            # Bind a fresh remote identity to this execution before submission.
+            # Crash recovery reuses it; explicit workflow restart removes the
+            # record so an old provider task cannot be mistaken for new work.
             conn.execute(
-                f"INSERT INTO {self.table_name}(action_id, machine, details, api_key, api_status, action_status, last_update, workflow_id) VALUES (?,?,?,?,?,?,?,?)",
+                f"INSERT INTO {self.table_name}(action_id, machine, details, api_key, api_status, action_status, last_update, workflow_id, submission_name) VALUES (?,?,?,?,?,?,?,?,?)",
                 (
                     action_id,
                     getattr(action, "machine", None),
@@ -191,6 +195,7 @@ class AsyncActionManager(ActionManager):
                     ActionStatus.SCHEDULING.name,
                     int(time.time()),
                     workflow_id,
+                    f"amscjm_{action_id}_{uuid.uuid4().hex}",
                 ),
             )
         self._maybeSimulateCrash("action_intent_persisted")
@@ -202,8 +207,9 @@ class AsyncActionManager(ActionManager):
         action (object) is the serialized definition used only for a missing
         record; workflow_id (int) is its positive workflow ID; action_id (int) is
         always allocated by WorkflowData and reused for recovery. Resumption restores
-        supervision after the previous worker stopped; a live worker is reused,
-        and progresses without repeated calls. This call never waits for API work.
+        supervision after worker failure or manager reconstruction, respecting the
+        current manager's retry delay and failure limit. A live worker is reused and
+        progresses without repeated calls. This call never waits for API work.
         Return None; queryRecordedStatus observes progress independently.
         """
         self._recordSchedulingIntentIfNew(action, workflow_id, action_id)
@@ -242,7 +248,7 @@ class AsyncActionManager(ActionManager):
         CANCELED. Repeated calls must not interrupt the cancellation worker's
         own authentication queries. Raise ValueError for an unknown action.
         """
-        with self.conn as conn:
+        with self._workerRecordProgress(action_id) as conn:
             action = conn.execute(
                 f"SELECT action_status FROM {self.table_name} WHERE action_id = ?",
                 (action_id,),
@@ -270,7 +276,7 @@ class AsyncActionManager(ActionManager):
         with self.conn as conn:
             action = conn.execute(
                 f"SELECT machine, api_key, action_status, submission_attempts, "
-                f"last_submission_attempt FROM {self.table_name} "
+                f"last_submission_attempt, submission_name FROM {self.table_name} "
                 "WHERE action_id = ?", (action_id,),
             ).fetchone()
         if action is None:
@@ -289,7 +295,7 @@ class AsyncActionManager(ActionManager):
         if api_key is None:
             #If the key was none, it may be just that the task was submitted but the key was not recorded. We can attempt to look it up using our idempotency info
             api_key = self._findRemoteActionByName(
-                action["machine"], self._remoteActionName(action_id)
+                action["machine"], action["submission_name"]
             )
             if api_key is None and action["submission_attempts"] > 0:
                 # A missing lookup result does not yet establish non-submission:
@@ -322,7 +328,7 @@ class AsyncActionManager(ActionManager):
                 self._maybeSimulateCrash("remote_cancellation_completed")
 
         self._maybeSimulateCrash("before_cancellation_settlement")
-        with self.conn as conn:
+        with self._workerRecordProgress(action_id) as conn:
             self._recordStatusObservation(conn, action_id, api_status, finished=True,
                                           remote_work_submitted=api_key is not None)
             conn.execute(
@@ -380,7 +386,7 @@ class AsyncActionManager(ActionManager):
         with self.conn as conn:
             action = conn.execute(
                 f"SELECT machine, details, workflow_id, api_key, action_status, submission_attempts, "
-                f"last_submission_attempt FROM {self.table_name} WHERE action_id = ?",
+                f"last_submission_attempt, submission_name FROM {self.table_name} WHERE action_id = ?",
                 (action_id,),
             ).fetchone()
         if action is None:
@@ -390,12 +396,12 @@ class AsyncActionManager(ActionManager):
 
         api_key = action["api_key"]
 
-        # Recover uncertain acceptance using the deterministic provider name
+        # Recover uncertain acceptance using the persisted provider name
         # before submitting again. The worker keeps this call stack while waiting.
         if api_key is None and action["submission_attempts"] > 0:
             succeeded, api_key = self._callApiOperation(
                 action_id, self._findRemoteActionByName,
-                action["machine"], self._remoteActionName(action_id),
+                action["machine"], action["submission_name"],
                 failure_message=(
                     f"Remote lookup failed for {self.table_name} action {action_id} "
                     f"(workflow {action['workflow_id']}, machine {action['machine']!r}); deferring reconciliation"
@@ -444,7 +450,7 @@ class AsyncActionManager(ActionManager):
                     f"(workflow {action['workflow_id']}, machine {action['machine']!r}, "
                     f"{action['submission_attempts']} attempts); marking FAILED: {error}"
                 )
-                with self.conn as conn:
+                with self._workerRecordProgress(action_id) as conn:
                     self._recordStatusObservation(conn, action_id, None, finished=True)
                     conn.execute(
                         f"UPDATE {self.table_name} SET api_status = ?, action_status = ?, "
@@ -471,7 +477,7 @@ class AsyncActionManager(ActionManager):
             checkForThreadCurrentWorkerInterruption()
             succeeded, api_key = self._callApiOperation(
                 action_id, submitted_action.initiateAction, action["workflow_id"],
-                name=self._remoteActionName(action_id),
+                name=action["submission_name"],
                 failure_message=(
                     f"Submission failed for {self.table_name} action {action_id} "
                     f"(workflow {action['workflow_id']}, machine {action['machine']!r}, "
@@ -515,7 +521,7 @@ class AsyncActionManager(ActionManager):
             return action_id
         self._maybeSimulateCrash("remote_status_obtained")
         action_status = self.api_action_status_map[api_status]
-        with self.conn as conn:
+        with self._workerRecordProgress(action_id) as conn:
             self._recordStatusObservation(conn, action_id, api_status,
                                           finished=api_status in self.terminal_api_statuses,
                                           remote_work_submitted=True)
@@ -595,7 +601,7 @@ class AsyncActionManager(ActionManager):
         api_status = self._queryStatusInternal(action['machine'], action['api_key'])
         status = self.api_action_status_map[api_status]
         self._maybeSimulateCrash("before_status_settlement")
-        with self.conn as conn:
+        with self._workerRecordProgress(action_id) as conn:
             self._recordStatusObservation(conn, action_id, api_status,
                                           finished=api_status in self.terminal_api_statuses,
                                           remote_work_submitted=True)
@@ -604,17 +610,20 @@ class AsyncActionManager(ActionManager):
                          (api_status, status.name, int(time.time()), action_id, action['action_status']))
         self._maybeSimulateCrash("status_settled")
 
-    def _recordWorkerFailure(self, action_id: int, error: Exception) -> None:
-        """Record error (Exception) for positive action_id; return None.
+    def _resetActionRecordForRestart(self, action_id, conn) -> None:
+        """Remove a terminal async execution using the caller's transaction.
 
-        Preserve concurrent CANCELING intent; otherwise an unexpected supervisor
-        failure becomes FAILED instead of leaving an apparently live action.
+        action_id (positive int) is a global action ID; conn is the locked shared
+        SQLite connection. Return None, also for absent records. Unexpected
+        worker failures preserve nonterminal state and cannot reach this reset.
+        New scheduling generates a fresh provider name.
         """
-        with self.conn as conn:
-            conn.execute(f'UPDATE {self.table_name} SET action_status = ?, last_submission_error = ?, last_update = ? '
-                         'WHERE action_id = ? AND action_status != ?',
-                         (ActionStatus.FAILED.name, f'{type(error).__name__}: {error}', int(time.time()),
-                          action_id, ActionStatus.CANCELING.name))
+        row = conn.execute(f'SELECT action_status FROM {self.table_name} WHERE action_id = ?', (action_id,)).fetchone()
+        if row is None:
+            return
+        if row['action_status'] not in ('COMPLETED', 'FAILED', 'CANCELED'):
+            raise ValueError(f'Action {action_id} has not finished running')
+        conn.execute(f'DELETE FROM {self.table_name} WHERE action_id = ?', (action_id,))
 
     def updateStatuses(self):
         """Take no arguments; wake ACTIVE and PROVIDER_HELD supervisors to poll, returning None."""
@@ -692,4 +701,4 @@ class AsyncActionManager(ActionManager):
                 raise ValueError(f'Unknown action_id: {action_id}')
             action = _unser(entry['details'])
             return ManagedActionDetails(definition=action.getActionDetails(),
-                execution=AsyncActionExecutionDetails.model_validate(dict(entry, action_type=type(action).__name__)))
+                execution=AsyncActionExecutionDetails.model_validate(dict(entry, action_type=type(action).__name__, **self._getWorkerFailureDetails(action_id))))

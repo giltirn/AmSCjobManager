@@ -154,7 +154,11 @@ request; actual usage can differ because exact scheduler timestamps are not
 available.
 
 An unexpected local worker failure does not prove that remote work stopped, so
-it does not release its reservation. Stopping the manager also leaves remote jobs
+it preserves execution status and does not release its reservation. Automatic
+worker recovery resumes polling/accounting, with suspension after three
+consecutive orchestration failures. Inspect `worker_recovery_suspended` through
+`get_action_info` and use `retry_action_worker` after fixing the cause. A successful
+terminal poll then settles usage normally. Stopping the manager also leaves remote jobs
 and reservations intact for recovery. The wallet controls submissions made by
 this manager, not direct scheduler submissions or arbitrary commands launched
 outside its compute-action interface.

@@ -50,6 +50,7 @@ from unittest.mock import AsyncMock, patch
 from amscjobmanager.logging import wfmanLog
 from amscjobmanager import logging as manager_logging
 from amscjobmanager.actions_base import ActionClass
+from amscjobmanager.api_actions import APIAction
 from amscjobmanager import globals as manager_globals
 
 from support.mcp_helpers import Client, call_mcp, run_client
@@ -355,6 +356,63 @@ class MCPToolTests(unittest.IsolatedAsyncioTestCase):
             response = await asyncio.wait_for(call_mcp(client, 'list_workflows', {}), timeout=3)
             self.assertEqual(response.structured_content['error']['code'], 'manager_unavailable')
 
+    async def test_database_failure_is_visible_before_progression_thread_observes_it(self):
+        """Reject MCP operations immediately after fatal SQLite failure while the listener survives.
+
+        Pause progression outside the manager lock, fail a real read-only write,
+        and verify server health reads the shared failure flag before _run exits.
+        Tool discovery remains available; releasing the gate lets normal fatal
+        exception handling stop every action manager.
+        """
+        from amscjobmanager.database import DatabaseFailed
+        from amscjobmanager.manager import WorkflowManager
+        from amscjobmanager.server.runner import ManagerHTTPServer
+
+        manager = WorkflowManager(max_workflows_active=0)
+        gate, waiting = threading.Event(), threading.Event()
+        server = ManagerHTTPServer(lambda: manager, port=0, log_path=Path(tempfile.gettempdir()) / 'amsc-mcp-test.log')
+        runtime = server.runtime
+        self.enterContext(patch.object(manager_logging, 'api_query_user_func', runtime.queries.ask))
+        self.addCleanup(runtime.stop)
+        self.addCleanup(gate.set)
+
+        def pause_progression(timeout):
+            """Wait outside the manager lock for a test gate, then return shutdown state (bool).
+
+            timeout (float) is the manager's normal wait duration in seconds,
+            replaced by a bounded ten-second test wait.
+            """
+            waiting.set()
+            gate.wait(10)
+            return manager._stop.is_set()
+
+        with patch.object(manager._stop, 'wait', side_effect=pause_progression):
+            runtime.start()
+            await asyncio.to_thread(runtime._startup_worker.future.result, 3)
+            self.assertTrue(await asyncio.to_thread(waiting.wait, 2))
+            try:
+                async with Client(server.mcp_server, cache=None) as client:
+                    healthy = await call_mcp(client, 'list_workflows', {})
+                    self.assertFalse(healthy.is_error)
+                    with manager.workflow_data.conn as conn:
+                        conn.execute('PRAGMA query_only = ON')
+                    with self.assertRaises(DatabaseFailed):
+                        with manager.workflow_data.conn as conn:
+                            conn.execute("UPDATE workflows SET last_status_change = 0")
+                    self.assertTrue(manager._thread.is_alive())
+                    self.assertFalse(manager._failed.is_set())
+                    self.assertFalse(manager.isAlive())
+                    response = await call_mcp(client, 'list_workflows', {})
+                    self.assertTrue(response.is_error)
+                    self.assertEqual(response.structured_content['error']['code'], 'manager_unavailable')
+                    self.assertEqual({tool.name for tool in (await call_mcp(client)).tools},
+                                     {'list_user_queries', 'respond_to_user_query'})
+            finally:
+                gate.set()
+            await asyncio.to_thread(manager._thread.join, 3)
+            self.assertFalse(manager._thread.is_alive())
+            self.assertTrue(all(owner._stopping for owner in manager.workflow_data.action_man.values()))
+
     async def test_manager_health_is_rechecked_after_acquiring_lock(self):
         """If health changes while waiting for the lock, do not query cached records.
 
@@ -652,7 +710,7 @@ class MCPToolTests(unittest.IsolatedAsyncioTestCase):
         async with Client(server.mcp_server, cache=None) as client:
             tools = await call_mcp(client)
             self.assertEqual({tool.name for tool in tools.tools},
-                             {'get_action_info', 'list_workflow_actions', 'list_workflows', 'list_workflow_dependency_groups', 'list_sandbox_directories', 'list_compute_wallets', 'list_active_and_past_compute_actions', 'list_user_queries', 'respond_to_user_query', 'submit_workflow', 'cancel_workflow'})
+                             {'get_action_info', 'retry_action_worker', 'list_workflow_actions', 'list_workflows', 'list_workflow_dependency_groups', 'list_sandbox_directories', 'list_compute_wallets', 'list_active_and_past_compute_actions', 'list_user_queries', 'respond_to_user_query', 'submit_workflow', 'restart_workflow', 'cancel_workflow'})
             result = await call_mcp(client, 'list_workflows', {})
             self.assertEqual(result.structured_content, {'result': []})
             action = ExecuteJobComputeAction(
@@ -714,6 +772,47 @@ class MCPToolTests(unittest.IsolatedAsyncioTestCase):
             for arguments in ({'workflow_id': 999}, {'workflow_id': -1}, {'workflow_id': True}, {'refresh': 'yes'}, {'statuses': ['INVALID']}):
                 result = await call_mcp(client, 'list_workflows', arguments)
                 self.assertTrue(result.is_error, arguments)
+
+            # Restart the explicitly canceled workflow through the real SDK,
+            # replacing its unfinished compute stage with a typed API definition.
+            second_action_id = manager(lambda workflows: workflows.listWorkflowActions(second)[0]['action_id'])
+            restarted = await call_mcp(client, 'restart_workflow', {'workflow_id': second,
+                'replacements': {str(second_action_id): {'type': 'api', 'operations': []}}})
+            self.assertFalse(restarted.is_error)
+            self.assertEqual(restarted.structured_content, {'workflow_id': second, 'workflow_status': 'PENDING'})
+            duplicate = await call_mcp(client, 'restart_workflow', {'workflow_id': second})
+            self.assertTrue(duplicate.is_error)
+            self.assertEqual(duplicate.structured_content['error']['code'], 'workflow_restart_rejected')
+
+            # A persistent worker defect suspends recovery without failing the
+            # action. Inspect it and explicitly resume through the real SDK.
+            api_manager = manager(lambda workflows: workflows.getManager(ActionClass.API))
+            api_manager.worker_retry_delay = 0
+            with patch.object(api_manager, '_executeAction', side_effect=RuntimeError('persistent API worker defect')):
+                broken_workflow = manager(lambda workflows: workflows.enqueueWorkflow(APIAction()))
+                broken_action = manager(lambda workflows: workflows.listWorkflowActions(broken_workflow)[0]['action_id'])
+                manager(lambda workflows: workflows.startWorkflows([broken_workflow]))
+                for _ in range(100):
+                    manager(lambda workflows: workflows.progressActiveState())
+                    if api_manager.getActionDetails(broken_action).execution.worker_recovery_suspended:
+                        break
+                    await asyncio.sleep(.01)
+                else:
+                    self.fail('Worker recovery did not suspend')
+                # Let its completion callback release the worker before the
+                # explicit retry, without changing the persisted failure count.
+                for _ in range(100):
+                    if broken_action not in api_manager._action_workers:
+                        break
+                    await asyncio.sleep(.01)
+            inspected = await call_mcp(client, 'get_action_info', {'action_id': broken_action})
+            self.assertEqual(inspected.structured_content['result']['action_status'], 'SCHEDULING')
+            self.assertTrue(inspected.structured_content['result']['execution']['worker_recovery_suspended'])
+            self.assertEqual(inspected.structured_content['result']['execution']['consecutive_worker_failures'], 3)
+            recovered = await call_mcp(client, 'retry_action_worker', {'action_id': broken_action})
+            self.assertFalse(recovered.is_error)
+            self.assertFalse(recovered.structured_content['result']['execution']['worker_recovery_suspended'])
+
 
     async def test_whole_document_is_validated_before_connecting(self):
         """Reject malformed request documents before opening any MCP connection.
@@ -1139,7 +1238,7 @@ class MCPSubprocessTests(unittest.TestCase):
                 self.assertEqual(completed.returncode, 0, completed.stderr)
                 tools = json.loads(completed.stdout)['results'][0]['result']
                 self.assertEqual({tool['name'] for tool in tools},
-                                 {'get_action_info', 'list_workflow_actions', 'list_workflows', 'list_workflow_dependency_groups', 'list_sandbox_directories', 'list_compute_wallets', 'list_active_and_past_compute_actions', 'list_user_queries', 'respond_to_user_query', 'submit_workflow', 'cancel_workflow'})
+                                 {'get_action_info', 'retry_action_worker', 'list_workflow_actions', 'list_workflows', 'list_workflow_dependency_groups', 'list_sandbox_directories', 'list_compute_wallets', 'list_active_and_past_compute_actions', 'list_user_queries', 'respond_to_user_query', 'submit_workflow', 'restart_workflow', 'cancel_workflow'})
 
                 # stdin accepts the same request format as an inline string
                 # or file. Broken JSON must instead return a JSON error envelope.
@@ -1150,6 +1249,33 @@ class MCPSubprocessTests(unittest.TestCase):
                 completed = run_client(base + ['--request', '{broken'], capture_output=True, text=True, timeout=15)
                 self.assertEqual(completed.returncode, 1)
                 self.assertEqual(json.loads(completed.stdout)['error']['code'], 'invalid_input')
+
+                # Recovery retry is discovered from the same schemas. Unknown
+                # actions produce a structured tool error, not a server failure.
+                completed = run_client(base + ['retry_action_worker', '--action-id', '999999'],
+                                       capture_output=True, text=True, timeout=15)
+                self.assertEqual(completed.returncode, 1, completed.stdout)
+                self.assertEqual(json.loads(completed.stdout)['results'][0]['error']['code'],
+                                 'worker_recovery_retry_rejected')
+                completed = run_client(base + ['-h', 'retry_action_worker'], capture_output=True, text=True, timeout=15)
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                self.assertIn('--action-id', completed.stdout)
+                self.assertIn('worker_recovery_suspended', completed.stdout)
+
+                # Repair the failed fixture through the actual CLI. The JSON
+                # object uses global action IDs as keys, not stage positions.
+                failed = failures[0]
+                replacements = {str(failed['action_id']): {'type': 'api', 'operations': []}}
+                completed = run_client(base + ['restart_workflow', '--workflow-id', str(failed['workflow_id']),
+                                              '--replacements', json.dumps(replacements)],
+                                       capture_output=True, text=True, timeout=15)
+                self.assertEqual(completed.returncode, 0, completed.stderr + completed.stdout)
+                receipt = json.loads(completed.stdout)['results'][0]['result']
+                self.assertEqual(receipt, {'workflow_id': failed['workflow_id'], 'workflow_status': 'PENDING'})
+                completed = run_client(base + ['-h', 'restart_workflow'], capture_output=True, text=True, timeout=15)
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                self.assertIn('--replacements', completed.stdout)
+                self.assertIn('producer_key', completed.stdout)
             finally:
                 stop.set()
                 process.join(timeout=20)

@@ -2,7 +2,7 @@ from pathlib import Path
 import sqlite3
 from pydantic import BaseModel, Field, StrictBool, ValidationError
 from .workflow import CancellationReason
-from .actions_base import ActionClass, actionClass, evaluateDependencies
+from .actions_base import ActionDefinition, ActionClass, actionClass, evaluateDependencies
 from .globus_transfer_action import GlobusDataTransfers
 from .compute_action_manager import ComputeActions
 from .api_action_manager import APIActions
@@ -15,7 +15,7 @@ from .action_info import ActionInfo, ActionSummaryInfo
 from .manager_models import (
     ListWorkflowArguments, MachineFilter, SandboxArguments, SandboxDirectoryListing,
     SubmitWorkflowArguments, WorkflowIdArguments, WorkflowListing, WorkflowReceipt, WorkflowSummary,
-    WorkflowActionListing,
+    RestartWorkflowArguments, WorkflowActionListing,
     WorkflowDependencyFilter, WorkflowDependencyListing, WorkflowDependencySummary,
 )
 import time
@@ -23,14 +23,19 @@ import json
 from typing import Annotated, Tuple
 
 
-class ActionInfoArguments(FunctionArguments):
+class ActionIdArguments(FunctionArguments):
+    """Select action_id (positive strict int), a global database ID rather than a stage index."""
+
+    action_id: int = Field(gt=0, strict=True, description='Global action database ID, not a workflow ID or stage index.')
+
+
+class ActionInfoArguments(ActionIdArguments):
     """Select action_id (positive strict int); detailed (strict bool) defaults False.
 
     False returns curated summary fields; True returns the complete definition.
     Both forms include recorded identity and execution metadata without polling.
     """
 
-    action_id: int = Field(gt=0, strict=True, description='Global action database ID, not a workflow ID or stage index.')
     detailed: StrictBool = Field(default=False, description='Return the complete definition, including scripts and arguments, instead of the curated summary.')
 
 
@@ -172,6 +177,24 @@ class WorkflowData:
                 raise FunctionError('action_not_found', str(exc)) from exc
             return ActionInfoResult(result=info)
 
+        def _retry_action_worker(workflows: WorkflowData, args: ActionIdArguments) -> ActionInfoResult:
+            """Resume worker recovery for args.action_id through the owning action manager.
+
+            workflows is the locked WorkflowData instance; args supplies a
+            positive global action database ID. Return ActionInfoResult with
+            its recorded summary/execution metadata. Do not reset action
+            definitions, provider identity, operation cursor or wallet accounting.
+            Invalid retries produce worker_recovery_retry_rejected.
+            """
+            try:
+                info = workflows.getActionDetails(args.action_id)
+                workflows.getManager(ActionClass[info.action_class]).retryActionWorker(args.action_id)
+            except ValidationError:
+                raise
+            except (ValueError, RuntimeError) as exc:
+                raise FunctionError('worker_recovery_retry_rejected', str(exc)) from exc
+            return ActionInfoResult(result=workflows.getActionSummary(args.action_id))
+
         def _list_workflow_actions(workflows: WorkflowData, args: WorkflowIdArguments) -> WorkflowActionListing:
             """List actions for args.workflow_id using workflows (WorkflowData).
 
@@ -197,6 +220,22 @@ class WorkflowData:
             """
             workflow_id = workflows.enqueueWorkflow(args.stages, args.workflow_group, submission_key=args.submission_key)
             return WorkflowReceipt(workflow_id=workflow_id, workflow_status=workflows.workflowStatus(workflow_id).name)
+
+        def _restart_workflow(workflows: WorkflowData, args: RestartWorkflowArguments) -> WorkflowReceipt:
+            """Restart args.workflow_id with args.replacements through workflows.
+
+            workflows is the locked WorkflowData instance; args is validated
+            RestartWorkflowArguments. Return WorkflowReceipt with its durable
+            PENDING state. Invalid restarts produce workflow_restart_rejected;
+            no provider calls or synchronous submissions occur.
+            """
+            try:
+                workflows.restartWorkflow(args.workflow_id, args.replacements)
+            except SimulatedCrash:
+                raise
+            except (ValueError, TypeError, RuntimeError) as exc:
+                raise FunctionError('workflow_restart_rejected', str(exc)) from exc
+            return WorkflowReceipt(workflow_id=args.workflow_id, workflow_status=workflows.workflowStatus(args.workflow_id).name)
 
         def _cancel_workflow(workflows: WorkflowData, args: WorkflowIdArguments) -> WorkflowReceipt:
             """Request cancellation using workflows (WorkflowData) and args (WorkflowIdArguments).
@@ -270,8 +309,10 @@ class WorkflowData:
             ] for group in groups])
 
         return (
+            FunctionDefinition('retry_action_worker', 'Resume automatic recovery of an unfinished action after worker errors or recovery suspension. Retain provider identity and operation progress; this does not restart the workflow.', _retry_action_worker),
             FunctionDefinition('get_action_info', 'Read a curated action summary and recorded execution details by global action_id, including pending stages. Set detailed=true for the complete definition, including scripts and arguments. Does not poll providers.', _get_action_info, read_only=True, idempotent=True),
             FunctionDefinition('submit_workflow', 'Persist an ordered workflow for background execution, or retrieve a keyed submission.', _submit_workflow),
+            FunctionDefinition('restart_workflow', 'Restart a FAILED or CANCELED workflow with optional unfinished-action replacements. Preserve completed history and dependency metadata; revive viable dependency-canceled consumers. API actions replay from the beginning. Does not undo previous effects.', _restart_workflow),
             FunctionDefinition('cancel_workflow', 'Request workflow cancellation, including its current compute or transfer job.', _cancel_workflow, idempotent=True),
             FunctionDefinition('list_workflow_actions', 'List all action IDs and recorded statuses in one workflow, ordered by stage, including pending and historical actions. Does not poll providers.', _list_workflow_actions, read_only=True, idempotent=True),
             FunctionDefinition('list_workflows', 'List all workflows, or select one by its positive workflow_id.', _list_workflows, read_only=True, idempotent=True),
@@ -512,6 +553,172 @@ class WorkflowData:
         return {field: bool(row[field]) for field in
                 ('producer_is_known', 'producer_has_completed', 'depends_on_canceled_action')}
 
+    def _reachableDependencyState(self, conn: sqlite3.Connection, restoring: set[int] | None = None) -> tuple[set[str], set[tuple[int, int]]]:
+        """Find producer keys and stages reachable without relying on canceled work.
+
+        conn is the caller's locked shared SQLite connection. restoring (set of
+        workflow IDs | None) hypothetically permits these canceled workflows and
+        their unfinished stages. Return (set of viable producer keys, set of
+        (workflow ID, zero-based stage) pairs). Failed actions remain retryable;
+        completed history always counts. No writes or provider calls occur.
+        """
+        restoring = set() if restoring is None else restoring
+        rows = conn.execute('SELECT a.workflow_id, a.workflow_stage, a.action_status, a.depends_on, a.producer_key, '
+                            'w.workflow_status FROM actions a JOIN workflows w ON w.workflow_id = a.workflow_id '
+                            'ORDER BY a.action_id').fetchall()
+        actions = [row for row in rows if row['action_status'] == 'COMPLETED' or row['workflow_id'] in restoring or (
+            row['action_status'] not in ('CANCELING', 'CANCELED') and row['workflow_status'] not in ('CANCELING', 'CANCELED'))]
+        keys = {row['producer_key'] for row in actions if row['action_status'] == 'COMPLETED' and row['producer_key'] is not None}
+        reachable = {(row['workflow_id'], row['workflow_stage']) for row in actions if row['action_status'] == 'COMPLETED'}
+        unresolved = [row for row in actions if row['action_status'] != 'COMPLETED']
+
+        # Grow from successful history, never treating circular fallback
+        # producers or a later stage as a source for their own prerequisites.
+        while unresolved:
+            remaining = []
+            for row in unresolved:
+                predecessor = (row['workflow_id'], row['workflow_stage'] - 1)
+                condition = None if row['depends_on'] is None else json.loads(row['depends_on'])
+                if (row['workflow_stage'] == 0 or predecessor in reachable) and evaluateDependencies(condition, keys.__contains__):
+                    reachable.add((row['workflow_id'], row['workflow_stage']))
+                    if row['producer_key'] is not None:
+                        keys.add(row['producer_key'])
+                else:
+                    remaining.append(row)
+            if len(remaining) == len(unresolved):
+                break
+            unresolved = remaining
+        return keys, reachable
+
+    def _resetUnfinishedWorkflowActions(self, conn: sqlite3.Connection, workflow_id: int,
+                                       replacements: dict[int, ActionDefinition]) -> None:
+        """Reset an unfinished workflow suffix and discard its old execution records.
+
+        conn is the caller's shared SQLite transaction; workflow_id is a positive
+        workflow ID. replacements maps its unfinished action IDs to previously
+        validated definitions. Return None. Preserve completed history and IDs;
+        clear the cancellation reason and mark the workflow/stages PENDING.
+        Manager reset operations must use conn without committing or polling.
+        """
+        rows = conn.execute('SELECT * FROM actions WHERE workflow_id = ? ORDER BY workflow_stage', (workflow_id,)).fetchall()
+        unfinished = [row for row in rows if row['action_status'] != 'COMPLETED']
+        if not unfinished:
+            raise ValueError(f'Workflow {workflow_id} has no unfinished actions')
+        first_stage = unfinished[0]['workflow_stage']
+        if any(row['action_status'] == 'COMPLETED' for row in rows[first_stage:]):
+            raise ValueError(f'Workflow {workflow_id} has completed actions after unfinished stages')
+        now = int(time.time())
+        for row in unfinished:
+            self.getManager(ActionClass[row['action_class']]).resetActionForRestart(row['action_id'], conn)
+            self._maybeSimulateCrash('restart_action_record_reset')
+            action = replacements.get(row['action_id'])
+            if action is None:
+                conn.execute('UPDATE actions SET action_status = ?, last_status_change = ? WHERE action_id = ?',
+                             (ActionStatus.PENDING.name, now, row['action_id']))
+            else:
+                conn.execute('UPDATE actions SET action_class = ?, action_type = ?, details = ?, action_status = ?, '
+                             'last_status_change = ? WHERE action_id = ?',
+                             (actionClass(action).name, type(action).__name__, _ser(action), ActionStatus.PENDING.name,
+                              now, row['action_id']))
+        conn.execute('UPDATE workflows SET workflow_stage = ?, workflow_status = ?, cancellation_reason = NULL, '
+                     'last_status_change = ? WHERE workflow_id = ?', (first_stage, ActionStatus.PENDING.name, now, workflow_id))
+
+    def _restoreDependencyCanceledWorkflows(self, conn: sqlite3.Connection) -> None:
+        """Return viable dependency-canceled workflows to PENDING, transitively.
+
+        conn is the caller's shared SQLite transaction. Return None. Consider
+        only CANCELED/UnsatisfiableDependency workflows; User cancellations and
+        still-CANCELING work remain untouched. Consumers still wait for actual
+        successful completion through normal scheduling. If workers are still
+        finishing or execution is unresolved, roll back this restoration batch
+        and defer to the next progression pass; never start workers here.
+        """
+        candidates = {row[0] for row in conn.execute('SELECT workflow_id FROM workflows WHERE workflow_status = ? '
+                      'AND cancellation_reason = ?', (ActionStatus.CANCELED.name, CancellationReason.UnsatisfiableDependency.name))}
+        if not candidates:
+            return
+        actions = conn.execute('SELECT workflow_id, workflow_stage FROM actions WHERE action_status != ?',
+                               (ActionStatus.COMPLETED.name,)).fetchall()
+        candidates.intersection_update(row['workflow_id'] for row in actions)
+
+        # Remove whole workflows with an impossible later stage before allowing
+        # their earlier producers to revive other consumers.
+        while candidates:
+            _, reachable = self._reachableDependencyState(conn, candidates)
+            blocked = {row['workflow_id'] for row in actions if row['workflow_id'] in candidates
+                       and (row['workflow_id'], row['workflow_stage']) not in reachable}
+            if not blocked:
+                break
+            candidates.difference_update(blocked)
+        if not candidates:
+            return
+
+        # A local savepoint keeps the caller's explicit restart intact when an
+        # automatically restored consumer still has a finishing worker.
+        conn.execute('SAVEPOINT restore_dependency_workflows')
+        try:
+            for workflow_id in sorted(candidates):
+                self._resetUnfinishedWorkflowActions(conn, workflow_id, {})
+            conn.execute('RELEASE restore_dependency_workflows')
+        except BaseException as exc:
+            conn.execute('ROLLBACK TO restore_dependency_workflows')
+            conn.execute('RELEASE restore_dependency_workflows')
+            if isinstance(exc, (ValueError, RuntimeError)) and not isinstance(exc, SimulatedCrash):
+                wfmanLog(f'Dependency workflow restoration deferred: {exc}')
+            else:
+                raise
+
+    def restartWorkflow(self, workflow_id: int, replacements: dict[int, ActionDefinition] | None = None) -> None:
+        """Restart a FAILED or CANCELED workflow, optionally replacing unfinished actions.
+
+        workflow_id (positive int) selects an existing workflow. replacements
+        (dict[int, ActionDefinition] | None) maps its global action IDs, not stage
+        positions, to replacement definitions. None/{} retries original work.
+        Replacements must preserve exact depends_on and producer_key values;
+        completed actions are immutable. Return None. Reset the unfinished
+        suffix to PENDING, retaining IDs, group, submission key and completed
+        history; API sequences replay from operation zero. Revive viable
+        dependency-canceled consumers, transitively, while retaining User
+        cancellations. All database changes commit atomically before scheduling.
+        Files and prior effects remain. Unresolved remote work or unfinished
+        workers block restart. Use the running WorkflowManager's lock.
+        """
+        if type(workflow_id) is not int or workflow_id < 1:
+            raise ValueError('workflow_id must be a positive integer')
+        if replacements is None:
+            replacements = {}
+        if not isinstance(replacements, dict):
+            raise TypeError('replacements must be an action-ID dictionary or None')
+        with self.conn as conn:
+            workflow = conn.execute('SELECT workflow_status FROM workflows WHERE workflow_id = ?', (workflow_id,)).fetchone()
+            if workflow is None:
+                raise ValueError(f'Workflow {workflow_id} does not exist')
+            if workflow['workflow_status'] not in ('FAILED', 'CANCELED'):
+                raise ValueError('Only FAILED or CANCELED workflows can be restarted')
+            rows = {row['action_id']: row for row in conn.execute('SELECT * FROM actions WHERE workflow_id = ?', (workflow_id,))}
+
+            # Validate every replacement before mutating manager/workflow state.
+            validated = {}
+            for action_id, action in replacements.items():
+                if type(action_id) is not int or action_id not in rows:
+                    raise ValueError(f'Action {action_id!r} does not belong to workflow {workflow_id}')
+                row = rows[action_id]
+                if row['action_status'] == 'COMPLETED':
+                    raise ValueError(f'Completed action {action_id} cannot be replaced')
+                action = self.getManager(actionClass(action)).validateAction(action)
+                condition = None if row['depends_on'] is None else json.loads(row['depends_on'])
+                if action.depends_on != condition or action.producer_key != row['producer_key']:
+                    raise ValueError(f'Replacement action {action_id} must preserve depends_on and producer_key')
+                validated[action_id] = action
+
+            self._resetUnfinishedWorkflowActions(conn, workflow_id, validated)
+            _, reachable = self._reachableDependencyState(conn)
+            if any((workflow_id, row['workflow_stage']) not in reachable for row in rows.values()):
+                raise ValueError('Workflow still requires canceled dependency producers; restart its producers first')
+            self._restoreDependencyCanceledWorkflows(conn)
+            self._maybeSimulateCrash('workflow_restart_records_reset')
+        self._maybeSimulateCrash('workflow_restart_persisted')
+
     def _recordCancellationIntents(self, conn: sqlite3.Connection, workflow_ids: list[int],
                                    *, reason: CancellationReason | None = None) -> list[int]:
         """Persist requested cancellations and their dependency closure without provider calls.
@@ -579,34 +786,7 @@ class WorkflowData:
             # from successful history and grow forward. Mere noncanceled key
             # matches are insufficient: repeated keys can otherwise make a
             # consumer count itself, or a circular pair, as its own alternative.
-            actions = conn.execute("""
-                SELECT a.workflow_id, a.workflow_stage, a.action_status, a.depends_on, a.producer_key
-                FROM actions a JOIN workflows j ON j.workflow_id = a.workflow_id
-                WHERE a.action_status = 'COMPLETED' OR (
-                    a.action_status NOT IN ('CANCELING', 'CANCELED') AND
-                    j.workflow_status NOT IN ('CANCELING', 'CANCELED'))
-                ORDER BY a.action_id
-            """).fetchall()
-            noncanceled_keys = {action['producer_key'] for action in actions
-                         if action['action_status'] == ActionStatus.COMPLETED.name and action['producer_key'] is not None}
-            reachable = {(action['workflow_id'], action['workflow_stage']) for action in actions
-                         if action['action_status'] == ActionStatus.COMPLETED.name}
-            unresolved = [action for action in actions if action['action_status'] != ActionStatus.COMPLETED.name]
-            while unresolved:
-                remaining = []
-                for action in unresolved:
-                    predecessor = (action['workflow_id'], action['workflow_stage'] - 1)
-                    condition = None if action['depends_on'] is None else json.loads(action['depends_on'])
-                    if (action['workflow_stage'] == 0 or predecessor in reachable) and evaluateDependencies(
-                            condition, noncanceled_keys.__contains__):
-                        reachable.add((action['workflow_id'], action['workflow_stage']))
-                        if action['producer_key'] is not None:
-                            noncanceled_keys.add(action['producer_key'])
-                    else:
-                        remaining.append(action)
-                if len(remaining) == len(unresolved):
-                    break
-                unresolved = remaining
+            noncanceled_keys, _ = self._reachableDependencyState(conn)
 
             # A lost dependency in any future stage cancels the whole consumer
             # workflow, even when an earlier stage is currently executing.
@@ -661,8 +841,8 @@ class WorkflowData:
         for workflow in workflows:
             try:
                 # Only executing heads need an action-manager request. PENDING
-                # means no scheduling intent was issued, while completed/failed
-                # history must retain its actual outcome.
+                # means no scheduling intent was issued. Confirmed completed/failed
+                # history retains its actual outcome.
                 action_id = workflow['head_action_id']
                 head_status = ActionStatus[workflow['head_action_status']]
                 executing = head_status in ActionStatusGroup.EXECUTING.value or head_status == ActionStatus.CANCELING
@@ -1117,8 +1297,8 @@ class WorkflowData:
         for workflow in workflows:
             manager = self.action_man[ActionClass[workflow['head_action_class']]]
             action_id = workflow['head_action_id']
-            manager.startOrResumeAction(_unser(workflow['action_details']), workflow['workflow_id'], action_id)
             try:
+                manager.startOrResumeAction(_unser(workflow['action_details']), workflow['workflow_id'], action_id)
                 status, _ = manager.queryRecordedStatus(action_id)
             except SimulatedCrash:
                 raise
@@ -1129,7 +1309,7 @@ class WorkflowData:
         self._recordActionStatuses(updates, ActionStatus.SCHEDULING)
 
     def progressActiveActions(self, force_poll=False):
-        """Copy recorded execution states into ACTIVE or PROVIDER_HELD workflow heads.
+        """Recover live-action workers and copy their recorded execution states.
 
         force_poll (bool, default False) requests earlier supervisor API polls
         without waiting. Return dict[int, ActionStatus] mapping changed workflow
@@ -1144,6 +1324,9 @@ class WorkflowData:
         for workflow in workflows:
             manager = self.action_man[ActionClass[workflow['head_action_class']]]
             try:
+                # Reuse a live supervisor or recover a failed/missing worker.
+                # The manager enforces its durable retry delay and failure cap.
+                manager.startOrResumeAction(_unser(workflow['action_details']), workflow['workflow_id'], workflow['head_action_id'])
                 status, _ = manager.queryRecordedStatus(workflow['head_action_id'], force_update=force_poll)
             except SimulatedCrash:
                 raise
@@ -1166,6 +1349,8 @@ class WorkflowData:
         self.submitSchedulingActions()
         self.progressActiveActions(force_poll=force_poll)
         self.performPendingCancellations()
+        with self.conn as conn:
+            self._restoreDependencyCanceledWorkflows(conn)
         self.progressActiveWorkflows()
 
     def countWorkflowsWithStatus(self, statuses: ActionStatus | list[ActionStatus]):
@@ -1202,6 +1387,7 @@ class WorkflowData:
         """
         self.performPendingCancellations()
         with self.conn as conn:
+            self._restoreDependencyCanceledWorkflows(conn)
             workflows = conn.execute('SELECT * FROM workflow_heads WHERE workflow_status = ? AND '
                                 '(head_action_status IN '
                                 "(SELECT action_status FROM action_status_groups WHERE group_name = 'EXECUTING') "

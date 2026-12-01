@@ -147,7 +147,9 @@ description of requested work, rather than open clients, threads, or connections
 
 Implement `initiateAction(workflow_id, name=None)` to submit via the API and return
 the remote identifier. Pass `name` through to the provider: recovery depends on
-the deterministic name/label supplied by AsyncActionManager. Submission should return
+the persisted name/label supplied by AsyncActionManager. Each new execution
+gets a fresh `amscjm_<action_id>_<uuid>` name, retained unchanged through retries
+and recovery. Explicit restart retains the action ID but replaces execution state. Submission should return
 after acceptance so the manager can monitor asynchronously. API errors currently
 raise exceptions; a richer result protocol has not been introduced.
 
@@ -316,7 +318,8 @@ same ID during recovery. "Resume" in `startOrResumeAction` specifically means
 recovering supervision from persisted state after a worker stopped, for example
 when constructing a new manager after shutdown or process failure. Normal execution needs no
 repeated calls: calls for a live worker reuse it. This is not a user-facing
-workflow pause/resume operation, and terminal actions are not restarted.
+workflow pause/resume operation. Explicit `WorkflowData.restartWorkflow()`
+resets terminal execution records through the manager interface.
 `startOrResumeAction` and `cancelOrResumeCancelingAction` return `None`: they
 persist intent and start or signal supervision without waiting for provider work.
 `queryRecordedStatus` observes recorded state without accepting or changing a
@@ -496,3 +499,67 @@ The admin wire format uses `AdminDiscoveryRequest`/`AdminCallRequest` and
 than transport objects. MCP clients normalize SDK tool schemas to the same
 format. Required admin arguments are positional, while MCP arguments remain
 flags. New manager functions need no changes to frontend parsers or dispatchers.
+
+
+Workflow restart uses `ActionManager.resetActionForRestart(action_id, conn)`.
+The supplied connection belongs to WorkflowData's current transaction; manager
+implementations must not enter another connection context, commit, or call a
+provider. The base excludes running workers and detaches finished callbacks;
+`_resetActionRecordForRestart` owns storage-specific validation/removal.
+Unexpected worker failure preserves execution status rather than writing FAILED;
+only genuinely terminal executions are eligible for reset. There is no separate
+remote-work-finished flag. Ordinary terminal failures still need no cancellation.
+Compute reset removes only settled per-execution accounting and retains wallet
+balances. API reset removes the cursor, replaying the whole action next time.
+Automatic dependency restoration uses a savepoint to defer finishing consumers
+without undoing the explicitly requested restart.
+
+
+Worker orchestration failures use `_recordWorkerFailure(action_id, error)` to
+store `worker_error`, `last_worker_failure` and an incremented
+`consecutive_worker_failures` in the base manager's memory, without changing
+execution status, provider progress or accounting. ActionExecutionDetails derives
+`worker_recovery_suspended` from the shared limit of three. `_startWorker`
+reuses a live worker and otherwise gates creation on this session-local count/time,
+with a fixed 30-second retry delay. No additional worker registry is needed.
+WorkflowData's existing scheduling/cancellation passes and `progressActiveActions`
+recreate workers for all recoverable states. Simulated crashes retain their
+special test behavior, and stop prevents further worker creation. Reconstructing
+a manager forgets diagnostics and suspension, giving unfinished executions a fresh
+retry budget. Execution intent, provider identity, API cursors and wallets remain
+durable. A separate short-lived metadata lock protects snapshots and updates;
+never acquire database or worker-lifecycle locks while holding that lock.
+
+Each concrete manager records progress inside
+`with self._workerRecordProgress(action_id) as conn:`. The base context manager
+commits the complete checkpoint/accounting transaction, then resets the in-memory
+failure count if SQL changed rows. A body or commit failure preserves the count;
+read-only blocks and updates matching no rows do not reset it. Keep all writes in
+that block without nested transaction contexts or manual commit/rollback. Do not
+reset on thread launch, resource availability alone, a failed poll, or a no-op
+status read. The current checkpoints are successful scheduling
+reconciliation, remote-status observation, cancellation completion, and each API
+operation's cursor commit. Retain last-error diagnostics after progress.
+`retryActionWorker()` resets the in-memory count with `_resetWorkerFailureCount` before
+reentering the existing start-or-resume operation. WorkflowData registers the
+universal `retry_action_worker` tool, resolving the owning manager by global
+action ID; native callers use `getManager(...).retryActionWorker(...)`.
+
+
+Fatal storage failures belong to `LockedConnection`, not individual action
+managers. It retains the first SQLite storage exception in its read-only `failure`
+property and raises DatabaseFailed on subsequent access. Body and commit/rollback
+errors are classified while holding the connection lock; constraint, programming,
+unsupported-feature and SQLITE_ERROR statement-validation failures are nonfatal.
+The wrapper never proxies individual SQL methods. Keep all SQL/fetching inside
+its context blocks and let storage errors escape the block for classification.
+If a nested context already failed storage, outer contexts cannot commit after
+catching that exception.
+
+Workers treat DatabaseFailed like shutdown and do not try to record another
+worker failure. WorkflowManager.isAlive checks this shared in-memory state;
+the next progression access follows its ordinary fatal path and a finally block
+stops all action managers. No callback, queue, event or per-action database-failure
+fallback is needed. Server availability uses the same manager health check. Fix storage and
+construct a new manager to recover the last committed state; never clear failure
+on an existing wrapper. Close remains available after failure.

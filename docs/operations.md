@@ -169,7 +169,8 @@ action managers. Those heads enter `CANCELING` before remote cancellation. Once
 resolved, the workflow becomes `CANCELED`. Subsequent passes retry unfinished
 requests. A direct cancellation error is
 raised to the caller while leaving its persisted intent available for retry.
-Cancellation has no fixed attempt limit.
+Provider cancellation errors have no fixed attempt limit. Unexpected worker
+failures use the separate bounded recovery policy described below.
 
 Workflow cancellation intent also persists `cancellation_reason`, using the
 `CancellationReason` enum from `amscjobmanager.workflow`:
@@ -186,8 +187,9 @@ reason to `User`; later cascades or status observations cannot overwrite that
 choice. Repeated requests with the same reason leave recorded state unchanged.
 `workflowState()` and `listWorkflows()` return the enum or `None` when no
 cancellation has been recorded. MCP/CLI `list_workflows` returns its string value
-or JSON `null`. This records provenance only; canceled workflows are not
-restarted automatically.
+or JSON `null`. Workflows canceled with `User` require explicit restart.
+Dependency-canceled workflows can return to PENDING when their prerequisites
+become viable again; see [repair and retry](#repair-and-retry).
 
 An ambiguously submitted action is looked up by name without submitting more
 work. If indexing may lag, reconciliation waits for the submission backoff
@@ -200,6 +202,146 @@ On reopening the database, workflow cancellation is
 processed by `performPendingCancellations()` before ordinary execution workers are
 restored. An externally canceled head follows the same path to cancel its remaining
 queued stages.
+
+## Repair and retry
+
+Restart a failed or canceled workflow after fixing a transient allocation,
+authentication, quota or other external problem:
+
+```python
+with manager as workflows:
+    workflows.restartWorkflow(workflow_id)
+```
+
+Optionally pass `replacements={action_id: replacement_action, ...}` to repair
+unfinished stages. Keys are global action database IDs from `listWorkflowActions`,
+not zero-based stage positions. Replacement definitions may change manager/action
+type but must preserve the original `producer_key` and exact `depends_on`
+expression. Completed stages cannot be replaced or rerun.
+
+Only FAILED or CANCELED workflows can restart. Completed stages and their manager
+records remain intact; the first unfinished stage and remaining suffix return to
+PENDING. IDs, stage order, workflow group and submission key remain unchanged.
+The workflow's cancellation reason is cleared. Normal scheduling checks dependency
+completion, resource availability and the current wallet policy. Restart makes no
+provider submissions itself. A second restart while PENDING/ACTIVE is rejected;
+query recorded state if a client loses the first response.
+
+Each reset execution discards its old retry diagnostics/provider identifiers.
+API sequences replay **all operations**, including ones checkpointed before the
+failure; programs must tolerate replay. Files and prior external effects are not
+undone. Previously charged compute usage remains deducted, and the new execution
+must reserve its full request again. Settled per-execution accounting is discarded
+with the old record; wallet balances persist. A fresh submission name/label is
+persisted for each new async execution so recovery cannot rediscover its old job.
+
+Unexpected worker errors preserve the action's execution status and use the
+worker-recovery mechanism below. They do not make the workflow eligible for
+restart. A workflow restart still rejects a worker that has not finished running,
+and compute restart requires its old wallet accounting to be settled.
+
+Workflows canceled with UnsatisfiableDependency are restored transitively when
+all their unfinished stages become viable again. This evaluates complete AND/OR
+conditions and sequential ordering, excluding circular fallbacks and workflows
+with impossible later stages. Restored consumers remain PENDING until their
+producers actually complete successfully. User cancellations stay canceled.
+Consumers still canceling when the producer restarts are reconsidered after
+cancellation finishes. Explicit restart requires any canceled prerequisites to
+be restarted first. Definition changes and workflow/manager resets commit
+atomically; crash recovery sees either the original terminal workflow or the
+complete reset.
+
+## Unexpected worker errors and suspended recovery
+
+A worker error is separate from a failed compute job, failed submission, or
+failed API operation. Unexpected exceptions in worker orchestration preserve the
+action's recorded SCHEDULING, ACTIVE, PROVIDER_HELD or CANCELING state, together
+with its provider identifiers, submission name, operation cursor and wallet
+reservation. WorkflowData's normal reconciliation calls recreate missing workers
+for all these states; no separate supervision process is required.
+
+Automatic recovery waits at least 30 seconds after an unexpected worker failure.
+After three consecutive failures without a successful checkpoint, automatic
+recovery is suspended. A successful scheduling reconciliation, provider-status
+poll, cancellation completion, or API-operation checkpoint resets the failure
+count in memory after its progress commits. Starting a replacement thread
+does not reset the count. Ordinary API polling outages continue using their
+existing delayed retries and do not consume this worker-failure budget.
+
+Execution details expose:
+
+- `worker_error`: latest unexpected exception type/message, or null.
+- `last_worker_failure`: latest failure's Unix timestamp in seconds, or null.
+- `consecutive_worker_failures`: integer failure count since successful progress
+  or an explicit recovery retry.
+- `worker_recovery_suspended`: Boolean derived from the count, true at three
+  consecutive failures without a successful checkpoint.
+
+Counts, timestamps and errors live only in the current action-manager instance;
+recording them requires no database writes. Successful progress retains the latest
+diagnostic for inspection while resetting the count. Opening a new manager clears
+the diagnostics and grants a fresh retry budget, automatically recovering unfinished
+executions from their durable state. Logs retain the previous failure messages.
+These retries assume healthy workflow storage. Fatal database errors instead stop
+the entire manager, as described below; worker diagnostics do not bypass that policy.
+
+Inspect the head action using `get_action_info`, investigate/fix the cause, then
+explicitly resume its recovery without replacing definitions or restarting work:
+
+```python
+from amscjobmanager.actions_base import ActionClass
+
+with manager as workflows:
+    workflows.getManager(ActionClass.COMPUTE).retryActionWorker(action_id)
+```
+
+Use the owning manager category (COMPUTE, TRANSFER or API). The operation clears
+the consecutive-failure count and starts the existing recovery path immediately.
+It preserves provider identity, submission retries, API cursor and accounting.
+It rejects running workers, terminal actions, stopped managers, and actions with
+no worker failures awaiting recovery. A new user cancellation also bypasses an
+execution-worker suspension. If cancellation workers themselves repeatedly fail,
+CANCELING is retained and the same explicit retry operation resumes cancellation.
+
+A suspended action's remote job may still run: suspension stops automatic
+supervision, not provider execution. The workflow remains ACTIVE or CANCELING,
+so waiting shutdown also waits until the user retries recovery or completes
+cancellation. Use a non-waiting shutdown when deliberately leaving it for later.
+After a successful recovery poll detects terminal compute state, normal wallet
+settlement and workflow progression resume. API orchestration errors retain the
+last operation cursor; ordinary exceptions from the operation itself still mark
+the action FAILED.
+
+## Fatal workflow database failures
+
+All workflow/action managers share one `LockedConnection`. If a SQLite storage
+error escapes a connection block or occurs during commit/rollback, it records
+the first failure and raises `DatabaseFailed`, chained from the original SQLite
+exception. Its read-only `failure` property remains available without querying
+SQLite. Subsequent access, including reads, is rejected for that connection.
+Fixing the filesystem does not reset the failed wrapper; construct a new manager.
+
+The policy treats operational/internal database failures, such as read-only
+storage, full disks, I/O errors and lock failures, as fatal. Constraint,
+binding/programming, unsupported-feature and SQLite statement-validation errors
+remain ordinary exceptions rather than failing the shared connection.
+The wrapper observes errors escaping context blocks; SQLite operations and result
+fetching must remain inside those blocks.
+
+Workers exit without treating `DatabaseFailed` as an individual worker error.
+`WorkflowManager.isAlive()` checks the shared failure immediately; its progression
+thread then exits through normal failure handling and stops all action workers.
+The MCP listener stays running but returns `manager_unavailable` for manager
+operations. Logs retain the storage error; action status is not rewritten to
+FAILED. A waiting shutdown does not wait for failed storage to drain workflows.
+
+After repairing storage, recreate WorkflowManager against the same database.
+Normal recovery uses the last committed submission/cancellation intents, remote
+names/IDs and API cursors. Remote jobs are not canceled merely because storage
+failed. Accepted submissions can be recovered by name, cancellation settlement
+can resume without double refunds, and uncheckpointed API effects may replay
+under their existing idempotency contract. A standalone WorkflowData caller
+receives DatabaseFailed directly and should stop its workers before reopening.
 
 ## Shutdown and restart
 
@@ -222,8 +364,8 @@ To resume remote work, initialize the same API configuration and create a new
 WorkflowManager with the same database filename. Its WorkflowData constructor restores
 supervision of unfinished actions; call `start()` for workflow progression without
 enqueuing the old workflow again. Scheduling/cancellation intents are reconciled and active heads
-are polled. Previously `FAILED` or `CANCELED` workflows stay stopped; there is no
-public automatic retry/resume operation for those states.
+are polled. Failed workflows and User-canceled workflows stay stopped until
+explicitly restarted with `restartWorkflow()`.
 
 Keep database files private and action definitions compatible: reopening
 unpickles stored Python objects. Use one live WorkflowData instance per workflow

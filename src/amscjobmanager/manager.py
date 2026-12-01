@@ -1,3 +1,4 @@
+from .database import DatabaseClosed, DatabaseFailed
 from .workflow_data import WorkflowData
 import threading
 from .action_manager import ActionStatus
@@ -35,19 +36,24 @@ class WorkflowManager:
         self.poll_freq = poll_freq
 
     def isAlive(self):
-        """Return whether the background thread is alive without a recorded failure."""
-        return self._thread is not None and self._thread.is_alive() and not self._failed.is_set()
+        """Return bool indicating a live progression thread and healthy shared storage.
+
+        Take no arguments. Check the connection's in-memory failure state without
+        querying SQLite, so server requests reject failed storage immediately.
+        """
+        return (self._thread is not None and self._thread.is_alive() and not self._failed.is_set()
+                and self.workflow_data.conn.failure is None)
         
     def start(self):
         """Start workflow progression once for this manager instance.
 
         Take no arguments; return None. An already running manager is unchanged.
-        After shutdown or background failure, raise RuntimeError directing the
-        caller to construct a new manager against its persistent database.
+        After shutdown, background failure or shared storage failure, raise
+        RuntimeError directing the caller to construct a new manager against its persistent database.
         Action recovery already occurred during WorkflowData construction.
         """
         with self._lock:
-            if self._stop.is_set() or self._failed.is_set():
+            if self._stop.is_set() or self._failed.is_set() or self.workflow_data.conn.failure is not None:
                 raise RuntimeError('WorkflowManager cannot be restarted; create a new WorkflowManager for recovery')
             if self._thread is not None:
                 if self._thread.is_alive():
@@ -74,10 +80,14 @@ class WorkflowManager:
         # A failed/stopped thread cannot drain workflows; do not query closed
         # storage or wait for unfinished records during repeated shutdown.
         while wait_until_done and self.isAlive():
-            with self._lock:
-                remaining = self.workflow_data.countWorkflowsWithStatus([
-                    ActionStatus.PENDING, ActionStatus.ACTIVE, ActionStatus.CANCELING,
-                ])
+            try:
+                with self._lock:
+                    remaining = self.workflow_data.countWorkflowsWithStatus([
+                        ActionStatus.PENDING, ActionStatus.ACTIVE, ActionStatus.CANCELING,
+                    ])
+            except (DatabaseClosed, DatabaseFailed):
+                # Storage may fail after isAlive() but before the count query.
+                break
             if remaining == 0:
                 break
             time.sleep(2)
@@ -90,7 +100,13 @@ class WorkflowManager:
             self.workflow_data.conn.close()
 
     def _run(self):
-        """Progress workflows until stopped; log failures and always release the lock."""
+        """Progress workflows until shutdown/failure, then stop all action workers.
+
+        Take no arguments and return None. Mark unexpected progression failures,
+        including shared DatabaseFailed, before releasing the manager lock;
+        log the cause. Always stop child supervisors without canceling remote
+        jobs or writing to storage, even if logging the failure also raises.
+        """
         try:
             while not self._stop.wait(0.5):
                 # Only hold the lock while accessing manager state. The context
@@ -110,6 +126,10 @@ class WorkflowManager:
                     break
         except Exception as exc:
             wfmanLog(f"WorkflowManager background thread failed; workflow progression stopped: {type(exc).__name__}: {exc}")
+        finally:
+            # Stop all child supervisors even when storage failed in another
+            # thread. Shutdown needs no database writes or provider cancellation.
+            self.workflow_data.stopWorkers()
 
     def __call__(self, op_lambda):
         """

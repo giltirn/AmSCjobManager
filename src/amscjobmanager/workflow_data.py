@@ -1,3 +1,4 @@
+from functools import partial
 from pathlib import Path
 import sqlite3
 from pydantic import BaseModel, Field, StrictBool, ValidationError
@@ -88,6 +89,7 @@ class WorkflowData:
             manager_factories.update(_test_action_manager_factories)
         self.action_man: dict[ActionClass, ActionManager] = {
             action_class: factory(self.conn, _test_crash_at=self._test_crash_at,
+                                  lookup_action=partial(self._lookupActionForManager, action_class),
                                   **({} if action_class == ActionClass.API else {"poll_freq": poll_freq}))
             for action_class, factory in manager_factories.items()
         }
@@ -142,10 +144,15 @@ class WorkflowData:
                     AND a.workflow_stage = CASE WHEN j.workflow_stage = -1 THEN 0 ELSE j.workflow_stage END
             """)
 
-        # Only current unfinished heads recover execution workers. Queued action
-        # records already have permanent IDs, but must not start during recovery.
+        # Deliver persisted cancellations before managers recover workers.
+        # Queued workflows wait for the normal progression pass.
         try:
-            self._resumeActions()
+            self._submitSchedulingActions()
+            self._performPendingCancellations(raise_errors=True)
+            for manager in self.action_man.values():
+                manager.progress()
+            with self.conn as conn:
+                self._restoreDependencyCanceledWorkflows(conn)
         except BaseException:
             self.stopWorkers()
             self.conn.close()
@@ -825,7 +832,7 @@ class WorkflowData:
 
         workflow_ids (list[int] | None) restricts positive workflow IDs; None selects
         every CANCELING workflow. raise_errors (bool, default False) propagates
-        API errors instead of logging and retrying later. Return None. Completed
+        errors instead of logging and retrying later. Return None. Completed
         historical actions remain unchanged; pending stages are canceled locally.
         Executing heads are canceled through their action managers. Dependency
         cascades are already persisted when cancellation intent is recorded.
@@ -849,13 +856,10 @@ class WorkflowData:
                 resolved_status = head_status
                 if executing:
                     manager = self.action_man[ActionClass[workflow['head_action_class']]]
-                    # Issue cancellation once per accepted manager transition;
-                    # its own worker retries maintain that intent afterward.
-                    if (not manager.hasAction(action_id)
-                            or manager.queryRecordedStatus(action_id)[0] not in (ActionStatus.CANCELING, ActionStatus.CANCELED)):
-                        manager.cancelOrResumeCancelingAction(
-                            action_id, recovery=(_unser(workflow['action_details']), workflow['workflow_id']))
-                    resolved_status, _ = manager.queryRecordedStatus(action_id)
+                    if head_status == ActionStatus.CANCELING:
+                        resolved_status, _ = manager.queryRecordedStatus(action_id)
+                    else:
+                        resolved_status = manager.requestCancellation(action_id)
                     if resolved_status in ActionStatusGroup.EXECUTING.value or resolved_status == ActionStatus.CANCELING:
                         # Copy observed progress only after the action manager
                         # has recorded it. Workflow intent already makes a crash
@@ -1248,7 +1252,7 @@ class WorkflowData:
         for action_class, action, workflow_id, action_id in pending_actions:
             wfmanLog(f'Initiating action of type {action_class.name} for {workflow_id}')
             manager = self.action_man[action_class]
-            manager.startOrResumeAction(action, workflow_id, action_id)
+            manager.scheduleAction(action, workflow_id, action_id)
             try:
                 status, _ = manager.queryRecordedStatus(action_id)
             except SimulatedCrash:
@@ -1290,7 +1294,7 @@ class WorkflowData:
             # A failed initial handoff is a command failure, not a benign
             # status-read failure. Let it stop progression for explicit recovery.
             if not manager.hasAction(action_id):
-                manager.startOrResumeAction(_unser(workflow['action_details']), workflow['workflow_id'], action_id)
+                manager.scheduleAction(_unser(workflow['action_details']), workflow['workflow_id'], action_id)
             try:
                 status, _ = manager.queryRecordedStatus(action_id)
             except SimulatedCrash:
@@ -1335,9 +1339,10 @@ class WorkflowData:
         observed statuses, and starting dependency-ready work within
         max_workflows_active. Existing workers progress independently.
         """
+        # Copy recorded statuses and deliver cancellations before launching workers.
         self._submitSchedulingActions()
         self._progressActiveActions(force_poll=force_poll)
-        self._performPendingCancellations()
+        self._performPendingCancellations(raise_errors=True)
         with self.conn as conn:
             self._restoreDependencyCanceledWorkflows(conn)
 
@@ -1348,6 +1353,10 @@ class WorkflowData:
         # workflows that finished in this pass free their slots immediately.
         active_count = self.countWorkflowsWithStatus([ActionStatus.ACTIVE, ActionStatus.CANCELING])
         self._progressWorkflows(('PENDING', None), max_starts=max(0, self.max_workflows_active - active_count))
+
+        # Dispatch both recovered and newly admitted work in this pass.
+        for manager in self.action_man.values():
+            manager.progress()
 
     def countWorkflowsWithStatus(self, statuses: ActionStatus | list[ActionStatus]):
         """Count workflows matching any supplied persisted overall status.
@@ -1373,39 +1382,16 @@ class WorkflowData:
         for manager in self.action_man.values():
             manager.stopWorkers()
 
-    def _resumeActions(self) -> None:
-        """Recover workflow cancellations before restoring ordinary execution supervision.
+    def _lookupActionForManager(self, action_class: ActionClass, action_id: int) -> tuple[ActionDefinition, int]:
+        """Return (definition, workflow ID) for a manager's missing action record.
 
-        Take no arguments; return None. CANCELING workflows use the same WorkflowData
-        cancellation processing as initial cancellation, including heads that
-        never started or have completed. Restore workers only for unfinished ACTIVE
-        workflows. Do not submit pending stages or restart terminal workflows.
+        action_class identifies the owning manager and action_id is the positive
+        global action ID. Reject unknown IDs and actions owned by other managers.
+        Read only the workflow-side record.
         """
-        # Previous-session recovery is an explicit resume request. Normal
-        # cancellation polls only observe intents already accepted by a manager.
         with self.conn as conn:
-            canceling = conn.execute('SELECT * FROM workflow_heads WHERE workflow_status = ?',
-                                     (ActionStatus.CANCELING.name,)).fetchall()
-        for workflow in canceling:
-            if workflow['head_action_id'] is None:
-                continue
-            manager = self.action_man[ActionClass[workflow['head_action_class']]]
-            action_id = workflow['head_action_id']
-            if manager.hasAction(action_id) and manager.queryRecordedStatus(action_id)[0] == ActionStatus.CANCELING:
-                manager.cancelOrResumeCancelingAction(action_id,
-                    recovery=(_unser(workflow['action_details']), workflow['workflow_id']))
-        self._performPendingCancellations()
-        with self.conn as conn:
-            self._restoreDependencyCanceledWorkflows(conn)
-            workflows = conn.execute('SELECT * FROM workflow_heads WHERE workflow_status = ? AND '
-                                '(head_action_status IN '
-                                "(SELECT action_status FROM action_status_groups WHERE group_name = 'EXECUTING') "
-                                'OR head_action_status = ?)',
-                                (ActionStatus.ACTIVE.name, ActionStatus.CANCELING.name)).fetchall()
-        for workflow in workflows:
-            action = _unser(workflow['action_details'])
-            manager = self.action_man[ActionClass[workflow['head_action_class']]]
-            if workflow['head_action_status'] == ActionStatus.CANCELING.name:
-                manager.cancelOrResumeCancelingAction(workflow['head_action_id'], recovery=(action, workflow['workflow_id']))
-            else:
-                manager.startOrResumeAction(action, workflow['workflow_id'], workflow['head_action_id'])
+            row = conn.execute('SELECT details, workflow_id FROM actions WHERE action_id = ? AND action_class = ?',
+                               (action_id, action_class.name)).fetchone()
+        if row is None:
+            raise ValueError(f'Unknown action_id: {action_id} for {action_class.name}')
+        return _unser(row['details']), row['workflow_id']

@@ -57,8 +57,8 @@ session-local. Running servers expose listing through MCP's
 | `workflows.getManager(action_class).getActionDetails(action_id)` | Returns `ManagedActionDetails`, a Pydantic model containing the complete action dataclass in `definition` and its manager-owned `execution` record, without polling. Unknown IDs raise `ValueError`. |
 | `WorkflowData.getActionSummary(action_id)` / `workflows.getManager(action_class).getActionSummary(action_id)` | Returns a Pydantic `ActionSummaryInfo` or `ManagedActionSummary` with a registered `summary` model and recorded `execution` model. WorkflowData also includes workflow/stage/status metadata. MCP `get_action_info` returns the workflow summary by default. |
 | `WorkflowData.countWorkflowsWithStatus(statuses)` | Accepts one `ActionStatus` or a list; counts matching persisted overall workflow statuses, including terminal workflows. Submission and intermediate action completion belong to ACTIVE workflows. |
-| `WorkflowData.startWorkflows(workflow_ids)` | Starts or advances selected eligible workflows, bypassing the automatic concurrency cap while respecting dependencies. |
-| `WorkflowData.progress(force_poll=False)` | Completes missing initial handoffs, observes recorded action states, advances completed stages, and fills available slots with eligible pending workflows. Accepted action managers maintain their own workers. Forced polling requests an early worker poll without waiting or changing its interval. Failed polls are logged and deferred per action while other workflows progress. Used by WorkflowManager or an application driving WorkflowData manually. |
+| `WorkflowData.startWorkflows(workflow_ids)` | Records start intents for selected eligible workflows, bypassing the automatic concurrency cap while respecting dependencies. |
+| `WorkflowData.progress(force_poll=False)` | Completes missing initial handoffs, observes recorded action states, advances completed stages, and fills available slots with eligible pending workflows. Calls each action manager to dispatch unfinished and newly admitted work. Forced polling requests an early worker poll without waiting or changing its interval. Failed polls are logged and deferred per action while other workflows progress. Used by WorkflowManager or an application driving WorkflowData manually. |
 
 When a manager thread runs, call these WorkflowData operations through its lock.
 See [operations](operations.md) for status semantics and recovery limits.
@@ -84,16 +84,15 @@ WorkflowData returns `ActionSummaryInfo` or `ActionInfo`; action managers return
 `summary`, the detailed forms `definition`, and both contain `execution`.
 WorkflowData results also include `detailed` (false or true).
 Execution metadata includes `worker_failures`: immutable failure records exposed
-as a list snapshot. Each record contains `phase` (`execution`, `cancellation`, or
-`handoff`), `timestamp` (Unix seconds), and `error` (exception type/message).
+as a list snapshot. Each record contains `phase` (`execution` or `cancellation`),
+`timestamp` (Unix seconds), and `error` (exception type and message).
 `worker_error`/`last_worker_failure` are derived from the final record (or None),
 `consecutive_worker_failures` is the list length, and
 `worker_recovery_suspended` is true when the list is nonempty. Only exhausted
-retry loops are retained; transient failures appear in logs. Execution and
-handoff failures are both preserved if both loops exhaust their budgets.
-Explicit retry or acceptance of a new cancellation phase clears the list. Lists
-are session-local and require no database writes; a new manager starts with no
-suspension while recovering durable execution state.
+retry loops are retained. Transient failures appear in logs. Explicit retry or
+a successful cancellation worker launch clears the previous list. The lists
+live in memory and a new manager recovers durable execution state with a fresh
+retry budget.
 Unexpected worker errors preserve execution status; they do not make a workflow
 eligible for `restartWorkflow`. Fatal shared-storage errors raise `DatabaseFailed`
 and make the manager unavailable; inspect `workflows.conn.failure` for the first

@@ -638,15 +638,12 @@ Its `worker_error`, `last_worker_failure`, `consecutive_worker_failures`, and
 `worker_recovery_suspended` fields are derived from that list in both summaries
 and detailed responses. A nonempty list means recovery is suspended.
 
-Each execution/cancellation or completion-handoff loop allows three failed
-invocations regardless of committed checkpoints. Transient failures are logged
-but do not appear in inspection unless the loop exhausts its budget. If both
-execution and handoff exhaust their budgets, both sets of failures are retained.
-Explicit retry or an accepted new cancellation phase clears suspension. A failed
-replacement launch preserves the old failure list. Retry delays are 30 seconds;
-cancellation and shutdown interrupt execution backoff, while shutdown interrupts
-handoff backoff. Lists live only in the current manager instance. Restarting the
-server clears them and recovers durable execution state with a fresh budget.
+Each execution or cancellation worker allows three failed invocations regardless
+of committed checkpoints. Transient failures appear in logs. Explicit retry or
+a successfully launched cancellation worker clears an earlier suspension.
+Cancellation and shutdown interrupt retry delays. Lists live in memory for
+the current manager instance and are cleared on restart.
+
 Fatal workflow-database errors stop the whole manager instead of suspending one
 action. The listener stays available but manager operations return
 `manager_unavailable`. Repair storage and restart the server with the same database

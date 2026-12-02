@@ -135,7 +135,7 @@ class APIExtensionTests(unittest.TestCase):
                     conn.set_trace_callback(None)
             self.assertEqual(workflows.listWorkflows(), [])
             with self.assertRaises(ValidationError):
-                manager.startOrResumeAction(action, workflow_id=1, action_id=1)
+                manager.scheduleAction(action, workflow_id=1, action_id=1)
             self.assertFalse(manager.hasAction(1))
         finally:
             workflows.conn.close()

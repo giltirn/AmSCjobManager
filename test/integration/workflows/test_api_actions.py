@@ -207,7 +207,7 @@ class APIActionTests(unittest.TestCase):
                 action_id = workflows.workflowState(workflow_id)['head_action_id']
                 self.assertEqual(manager.queryRecordedStatus(action_id)[0], ActionStatus.CANCELED)
                 self.assertEqual(workflows.workflowStatus(workflow_id), ActionStatus.CANCELING)
-                self.assertIsNone(manager.cancelOrResumeCancelingAction(action_id))
+                self.assertEqual(manager.requestCancellation(action_id), ActionStatus.CANCELED)
                 workflows.conn.close()
                 recovered = WorkflowData(database)
                 try:
@@ -238,7 +238,7 @@ class APIActionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 manager.queryRecordedStatus(999)
             with self.assertRaises(ValueError):
-                manager.cancelOrResumeCancelingAction(999)
+                manager.requestCancellation(999)
             advanceWorkers(workflows)
             workflows.progress()
             self.assertEqual(workflows.workflowStatus(workflow_id), ActionStatus.COMPLETED)
@@ -270,7 +270,7 @@ class APIActionTests(unittest.TestCase):
         """Keep the original sequence when a recovery caller supplies amended inputs.
 
         Stop after intent persistence, force status reads, then supply a different
-        definition to startOrResumeAction. Only the original persisted write may execute.
+        definition to scheduleAction. Only the original persisted write may execute.
         """
         workflows = WorkflowData(self.database, _test_crash_at='action_intent_persisted')
         original, amended = self.root / 'original', self.root / 'amended'
@@ -284,7 +284,7 @@ class APIActionTests(unittest.TestCase):
             self.assertEqual(manager.queryRecordedStatus(action_id, force_update=True), (ActionStatus.SCHEDULING, None))
             self.assertFalse(original.exists())
             manager._test_crash_at = None
-            self.assertIsNone(manager.startOrResumeAction(APIAction([WriteFile('local', str(amended), 'amended')]), workflow_id, action_id))
+            self.assertIsNone(manager.scheduleAction(APIAction([WriteFile('local', str(amended), 'amended')]), workflow_id, action_id))
             self.assertTrue(original.exists())
             self.assertFalse(amended.exists())
         finally:

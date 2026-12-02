@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 
 from amscjobmanager import logging as manager_logging
 from amscjobmanager import async_action_manager
-from amscjobmanager.action_manager import ActionStatus, SimulatedCrash
+from amscjobmanager.action_manager import ActionStatus
 from amscjobmanager.actions_base import ActionClass
 from amscjobmanager.api_actions import APIAction, WriteFile
 from amscjobmanager.database import DatabaseFailed
@@ -82,8 +82,10 @@ class WorkerRecoveryTests(unittest.TestCase):
         workflow_id = self.workflows.enqueueWorkflow(self.action)
         with patch.object(manager, '_executeAction', side_effect=RuntimeError('persistent worker defect')) as execute:
             self.workflows.startWorkflows([workflow_id])
+            for dispatcher in self.workflows.action_man.values():
+                dispatcher.progress()
             self.waitFor(lambda: manager.getActionDetails(1).execution.worker_recovery_suspended)
-            self.waitFor(lambda: not manager._action_workers)
+            self.waitFor(lambda: all(worker.future.done() for worker in manager._action_workers.values()))
             for _ in range(5):
                 self.workflows.progress()
             self.assertEqual(execute.call_count, 3)
@@ -91,6 +93,8 @@ class WorkerRecoveryTests(unittest.TestCase):
             self.assertEqual(self.workflows.headActionStatus(workflow_id), ActionStatus.SCHEDULING)
             other = self.workflows.enqueueWorkflow(APIAction([WriteFile('local', str(self.root / 'other'), 'done')]))
             self.workflows.startWorkflows([other])
+            for dispatcher in self.workflows.action_man.values():
+                dispatcher.progress()
             self.waitFor(lambda: self.workflows.workflowStatus(other) == ActionStatus.COMPLETED, self.workflows)
         self.submit.assert_not_called()
         registry = FunctionRegistry(self.workflows)
@@ -122,6 +126,8 @@ class WorkerRecoveryTests(unittest.TestCase):
         workflow_id = self.workflows.enqueueWorkflow(self.action)
         with patch.object(manager, '_executeAction', side_effect=RuntimeError('defect')) as execute:
             self.workflows.startWorkflows([workflow_id])
+            for dispatcher in self.workflows.action_man.values():
+                dispatcher.progress()
             self.waitFor(lambda: any('failed (attempt 1/3)' in line for line in self.logs))
             worker = manager._action_workers[1]
             execution = manager.getActionDetails(1).execution
@@ -134,7 +140,7 @@ class WorkerRecoveryTests(unittest.TestCase):
                 manager.queryRecordedStatus(1, force_update=True)
             self.assertEqual(execute.call_count, 1)
             self.waitFor(lambda: manager.getActionDetails(1).execution.worker_recovery_suspended)
-            self.waitFor(lambda: not manager._action_workers)
+            self.waitFor(lambda: all(worker.future.done() for worker in manager._action_workers.values()))
             self.assertEqual(execute.call_count, 3)
         self.submit.assert_not_called()
         self.workflows.stopWorkers()
@@ -171,13 +177,15 @@ class WorkerRecoveryTests(unittest.TestCase):
 
         with patch.object(manager, '_executeAction', side_effect=fail_worker):
             self.workflows.startWorkflows([workflow_id])
+            for dispatcher in self.workflows.action_man.values():
+                dispatcher.progress()
             self.assertTrue(entered.wait(2))
             with self.workflows.conn as conn:
                 conn.execute('PRAGMA query_only = ON')
                 changes = conn.total_changes
             release.set()
             self.waitFor(lambda: manager.getActionDetails(1).execution.worker_recovery_suspended)
-            self.waitFor(lambda: not manager._action_workers)
+            self.waitFor(lambda: all(worker.future.done() for worker in manager._action_workers.values()))
         execution = manager.getActionDetails(1).execution
         self.assertTrue(execution.worker_recovery_suspended)
         self.assertEqual(execution.action_status, 'SCHEDULING')
@@ -189,7 +197,7 @@ class WorkerRecoveryTests(unittest.TestCase):
         # suspension removal and derived inspection fields remain memory-only.
         with patch.object(manager, '_executeAction', return_value=None):
             manager.retryActionWorker(1)
-            self.waitFor(lambda: not manager._action_workers)
+            self.waitFor(lambda: all(worker.future.done() for worker in manager._action_workers.values()))
         execution = manager.getActionDetails(1).execution
         self.assertEqual(execution.worker_failures, [])
         self.assertEqual(execution.consecutive_worker_failures, 0)
@@ -220,8 +228,10 @@ class WorkerRecoveryTests(unittest.TestCase):
 
         with patch.object(manager, '_maybeSimulateCrash', side_effect=fail_after_checkpoint):
             self.workflows.startWorkflows([workflow_id])
+            for dispatcher in self.workflows.action_man.values():
+                dispatcher.progress()
             self.waitFor(lambda: manager.getActionDetails(1).execution.worker_recovery_suspended)
-            self.waitFor(lambda: not manager._action_workers)
+            self.waitFor(lambda: all(worker.future.done() for worker in manager._action_workers.values()))
         execution = manager.getActionDetails(1).execution
         self.assertEqual(execution.next_operation, 3)
         self.assertEqual(execution.action_status, 'SCHEDULING')
@@ -252,9 +262,11 @@ class WorkerRecoveryTests(unittest.TestCase):
 
         with patch.object(manager, '_maybeSimulateCrash', side_effect=fail_after_acceptance):
             self.workflows.startWorkflows([workflow_id])
+            for dispatcher in self.workflows.action_man.values():
+                dispatcher.progress()
             self.waitFor(lambda: any('failed (attempt 1/3)' in line for line in self.logs))
             self.workflows.stopWorkers()
-            self.waitFor(lambda: not manager._action_workers)
+            self.waitFor(lambda: all(worker.future.done() for worker in manager._action_workers.values()))
         self.assertEqual(self.submit.call_count, 1)
         self.assertIsNone(manager.getActionDetails(1).execution.api_key)
         self.assertEqual(self.workflows.headActionStatus(workflow_id), ActionStatus.SCHEDULING)
@@ -288,6 +300,8 @@ class WorkerRecoveryTests(unittest.TestCase):
                 action_id = self.workflows.listWorkflowActions(workflow_id)[0]['action_id']
                 manager = self.workflows.getManager(ActionClass.COMPUTE)
                 self.workflows.startWorkflows([workflow_id])
+                for dispatcher in self.workflows.action_man.values():
+                    dispatcher.progress()
                 self.waitFor(lambda: manager.getActionDetails(action_id).execution.api_key is not None)
                 worker = manager._action_workers[action_id]
                 original_sleep = async_action_manager.sleepCurrentThreadWorker
@@ -312,7 +326,7 @@ class WorkerRecoveryTests(unittest.TestCase):
                 self.remote_status = 'completed'
                 manager.queryRecordedStatus(action_id, force_update=True)
                 self.waitFor(lambda: manager.queryRecordedStatus(action_id)[0] == ActionStatus.COMPLETED)
-                self.waitFor(lambda: action_id not in manager._action_workers)
+                self.waitFor(lambda: manager._action_workers[action_id].future.done())
                 self.assertEqual(manager.getActionDetails(action_id).execution.consecutive_worker_failures, 0)
                 self.workflows.progress()
                 self.assertEqual(self.workflows.workflowStatus(workflow_id), ActionStatus.COMPLETED)
@@ -322,13 +336,13 @@ class WorkerRecoveryTests(unittest.TestCase):
         workflow_id = self.workflows.enqueueWorkflow(self.action)
         manager = self.workflows.getManager(ActionClass.COMPUTE)
         with patch.object(manager, '_completeCancellation', side_effect=RuntimeError('cancellation worker defect')) as cancel:
-            # The execution worker captures the cancellation handoff callable
-            # when it starts, so inject the defect before submission too.
             self.workflows.startWorkflows([workflow_id])
+            for dispatcher in self.workflows.action_man.values():
+                dispatcher.progress()
             self.waitFor(lambda: manager.queryRecordedStatus(1)[0] == ActionStatus.ACTIVE, self.workflows)
             self.workflows.cancelWorkflow(workflow_id)
-            self.waitFor(lambda: manager.getActionDetails(1).execution.worker_recovery_suspended)
-            self.waitFor(lambda: not manager._action_workers)
+            self.waitFor(lambda: manager.getActionDetails(1).execution.worker_recovery_suspended, self.workflows)
+            self.waitFor(lambda: all(worker.future.done() for worker in manager._action_workers.values()))
             self.assertEqual(cancel.call_count, 3)
             self.assertEqual(self.workflows.workflowStatus(workflow_id), ActionStatus.CANCELING)
             self.assertEqual(manager.queryRecordedStatus(1)[0], ActionStatus.CANCELING)
@@ -344,8 +358,10 @@ class WorkerRecoveryTests(unittest.TestCase):
         manager = self.workflows.getManager(ActionClass.COMPUTE)
         with patch.object(manager, '_executeAction', side_effect=RuntimeError('worker defect')):
             self.workflows.startWorkflows([workflow_id])
+            for dispatcher in self.workflows.action_man.values():
+                dispatcher.progress()
             self.waitFor(lambda: manager.getActionDetails(1).execution.worker_recovery_suspended)
-            self.waitFor(lambda: not manager._action_workers)
+            self.waitFor(lambda: all(worker.future.done() for worker in manager._action_workers.values()))
             self.workflows.cancelWorkflow(workflow_id)
             self.waitFor(lambda: self.workflows.workflowStatus(workflow_id) == ActionStatus.CANCELED, self.workflows)
         self.submit.assert_not_called()
@@ -368,10 +384,12 @@ class WorkerRecoveryTests(unittest.TestCase):
 
         with patch.object(manager, '_maybeSimulateCrash', side_effect=fail_checkpoint):
             self.workflows.startWorkflows([workflow_id])
+            for dispatcher in self.workflows.action_man.values():
+                dispatcher.progress()
             self.waitFor(lambda: any('failed (attempt 1/3)' in line for line in self.logs))
             first.write_text('preserve checkpointed output')
             self.waitFor(lambda: manager.getActionDetails(1).execution.worker_recovery_suspended)
-            self.waitFor(lambda: not manager._action_workers)
+            self.waitFor(lambda: all(worker.future.done() for worker in manager._action_workers.values()))
         details = manager.getActionDetails(1).execution
         self.assertEqual(details.next_operation, 1)
         self.assertEqual(details.action_status, 'SCHEDULING')
@@ -411,11 +429,13 @@ class WorkerRecoveryTests(unittest.TestCase):
                 patch.object(owner, '_recordWorkerFailures', wraps=owner._recordWorkerFailures) as record:
             try:
                 self.workflows.startWorkflows([workflow_id])
+                for dispatcher in self.workflows.action_man.values():
+                    dispatcher.progress()
             except DatabaseFailed:
                 # The worker may fail storage before the caller copies status.
                 pass
             self.waitFor(lambda: self.workflows.conn.failure is not None)
-            self.waitFor(lambda: not owner._action_workers)
+            self.waitFor(lambda: all(worker.future.done() for worker in owner._action_workers.values()))
             record.assert_not_called()
         self.submit.assert_called_once()
         with self.assertRaises(DatabaseFailed):
@@ -441,6 +461,8 @@ class WorkerRecoveryTests(unittest.TestCase):
             owner.setWalletEnabled('local', True)
             owner.rechargeWallet('local', 1)
             self.workflows.startWorkflows([workflow_id])
+            for dispatcher in self.workflows.action_man.values():
+                dispatcher.progress()
             self.waitFor(lambda: owner.queryRecordedStatus(1)[0] == ActionStatus.ACTIVE, self.workflows)
 
             def cancel_remote(*args):
@@ -455,12 +477,12 @@ class WorkerRecoveryTests(unittest.TestCase):
 
             with patch.object(owner, '_maybeSimulateCrash', side_effect=fail_settlement), \
                     patch('amscjobmanager.compute_action_manager.cancelJob', side_effect=cancel_remote) as cancel:
-                try:
-                    self.workflows.cancelWorkflow(workflow_id)
-                except DatabaseFailed:
-                    pass
+                execution = owner._action_workers[1]
+                self.workflows.cancelWorkflow(workflow_id)
+                execution.future.result(timeout=2)
+                owner.progress()
                 self.waitFor(lambda: self.workflows.conn.failure is not None)
-                self.waitFor(lambda: not owner._action_workers)
+                self.waitFor(lambda: all(worker.future.done() for worker in owner._action_workers.values()))
                 self.workflows.stopWorkers()
                 self.workflows.conn.close()
                 with closing(sqlite3.connect(self.path)) as conn:
@@ -475,157 +497,6 @@ class WorkerRecoveryTests(unittest.TestCase):
             self.assertEqual(owner.getWallets('local')['local']['reserved_node_hours'], 0)
             self.assertAlmostEqual(owner.getWallets('local')['local']['available_node_hours'], 1)
 
-    def test_execution_and_handoff_have_independent_retry_loops(self):
-        """Recover two execution faults and two handoff faults without WorkflowData polling.
-
-        The third execution attempt submits normally. Cancel it and make only
-        the completing worker's cancellation handoff fail twice; its third
-        attempt must start cancellation despite the earlier execution failures.
-        """
-        manager = self.workflows.getManager(ActionClass.COMPUTE)
-        manager.worker_retry_delay = .01
-        execute, start_cancel = manager._executeAction, manager._startCancellationWorker
-        caller = threading.get_ident()
-        execution_calls, handoff_threads = [], []
-
-        def fail_execution_twice(action_id):
-            """Fail the first two calls for action_id (int), then run real execution."""
-            execution_calls.append(action_id)
-            if len(execution_calls) <= 2:
-                raise RuntimeError('transient execution defect')
-            execute(action_id)
-
-        def fail_handoff_twice(action_id, *, complete_cancellation, clear_suspension_at_start=False):
-            """Defer caller dispatch and fail two handoffs for action_id (int).
-
-            complete_cancellation is the cancellation callable; clear_suspension_at_start (bool)
-            permits clearing prior suspension on successful replacement. Return
-            the existing worker on the caller or the real cancellation Worker.
-            """
-            if threading.get_ident() == caller:
-                return manager._action_workers.get(action_id)
-            handoff_threads.append(threading.get_ident())
-            if len(handoff_threads) <= 2:
-                raise RuntimeError('transient handoff defect')
-            return start_cancel(action_id, complete_cancellation=complete_cancellation, clear_suspension_at_start=clear_suspension_at_start)
-
-        workflow_id = self.workflows.enqueueWorkflow(self.action)
-        with patch.object(manager, '_executeAction', side_effect=fail_execution_twice), \
-                patch.object(manager, '_startCancellationWorker', side_effect=fail_handoff_twice):
-            self.workflows.startWorkflows([workflow_id])
-            self.waitFor(lambda: manager.queryRecordedStatus(1)[0] == ActionStatus.ACTIVE)
-            self.assertEqual(manager.getActionDetails(1).execution.worker_failures, [])
-            self.workflows.cancelWorkflow(workflow_id)
-            self.waitFor(lambda: manager.queryRecordedStatus(1)[0] == ActionStatus.CANCELED)
-            self.waitFor(lambda: not manager._action_workers)
-        self.assertEqual(len(execution_calls), 3)
-        self.assertEqual(len(handoff_threads), 3)
-        self.assertNotIn(caller, handoff_threads)
-        self.assertEqual(manager.getActionDetails(1).execution.consecutive_worker_failures, 0)
-        self.submit.assert_called_once()
-        self.cancel.assert_called_once()
-
-    def test_handoff_exhaustion_remains_suspended_until_explicit_retry(self):
-        """Bound handoff failures separately and preserve cancellation intent for explicit retry."""
-        manager = self.workflows.getManager(ActionClass.COMPUTE)
-        manager.worker_retry_delay = .01
-        workflow_id = self.workflows.enqueueWorkflow(self.action)
-        self.workflows.startWorkflows([workflow_id])
-        self.waitFor(lambda: manager.queryRecordedStatus(1)[0] == ActionStatus.ACTIVE)
-        caller, failures = threading.get_ident(), []
-
-        def fail_handoff(action_id, *, complete_cancellation, clear_suspension_at_start=False):
-            """Retain the caller's worker, then fail background handoff for action_id (int).
-
-            complete_cancellation (callable) and clear_suspension_at_start (bool) are dispatch
-            arguments, unused by this fault. Return the caller's current Worker.
-            """
-            if threading.get_ident() == caller:
-                return manager._action_workers.get(action_id)
-            failures.append(action_id)
-            raise RuntimeError('persistent handoff defect')
-
-        with patch.object(manager, '_startCancellationWorker', side_effect=fail_handoff):
-            self.workflows.cancelWorkflow(workflow_id)
-            self.waitFor(lambda: manager.getActionDetails(1).execution.worker_recovery_suspended)
-            self.waitFor(lambda: not manager._action_workers)
-            for _ in range(3):
-                self.workflows.progress()
-            self.assertEqual(failures, [1, 1, 1])
-        self.assertEqual(manager.queryRecordedStatus(1)[0], ActionStatus.CANCELING)
-        self.cancel.assert_not_called()
-        manager.retryActionWorker(1)
-        self.waitFor(lambda: manager.queryRecordedStatus(1)[0] == ActionStatus.CANCELED)
-        self.cancel.assert_called_once()
-        self.submit.assert_called_once()
-
-    def test_handoff_backoff_releases_lock_and_shutdown_interrupts_wait(self):
-        """Keep a failed handoff waiting for 30 seconds, then stop it promptly under the lock."""
-        manager = self.workflows.getManager(ActionClass.COMPUTE)
-        manager.worker_retry_delay = 30
-        workflow_id = self.workflows.enqueueWorkflow(self.action)
-        self.workflows.startWorkflows([workflow_id])
-        self.waitFor(lambda: manager.queryRecordedStatus(1)[0] == ActionStatus.ACTIVE)
-        caller, failures = threading.get_ident(), []
-
-        def fail_handoff(action_id, *, complete_cancellation, clear_suspension_at_start=False):
-            """Retain caller dispatch and fail background handoff for action_id (int).
-
-            complete_cancellation (callable) and clear_suspension_at_start (bool) are unused
-            dispatch arguments. Return the caller's current Worker.
-            """
-            if threading.get_ident() == caller:
-                return manager._action_workers.get(action_id)
-            failures.append(action_id)
-            raise RuntimeError('handoff waiting for retry')
-
-        with patch.object(manager, '_startCancellationWorker', side_effect=fail_handoff):
-            self.workflows.cancelWorkflow(workflow_id)
-            self.waitFor(lambda: any('handoff 1 failed (attempt 1/3)' in line for line in self.logs))
-            # The callback's wait must release the lifecycle lock. The calling
-            # thread can inspect and stop the manager before the delay expires.
-            self.assertTrue(manager._worker_lock.acquire(timeout=.5))
-            try:
-                self.assertTrue(manager._action_workers[1].future.done())
-                manager.stopWorkers()
-            finally:
-                manager._worker_lock.release()
-            self.waitFor(lambda: not manager._action_workers)
-        self.assertEqual(failures, [1])
-        self.assertEqual(manager.queryRecordedStatus(1)[0], ActionStatus.CANCELING)
-        self.cancel.assert_not_called()
-
-    def test_new_cancellation_worker_supersedes_a_waiting_handoff(self):
-        """Replace a waiting handoff through a cancellation command without late cleanup damage."""
-        manager = self.workflows.getManager(ActionClass.COMPUTE)
-        manager.worker_retry_delay = 30
-        workflow_id = self.workflows.enqueueWorkflow(self.action)
-        self.workflows.startWorkflows([workflow_id])
-        self.waitFor(lambda: manager.queryRecordedStatus(1)[0] == ActionStatus.ACTIVE)
-        caller = threading.get_ident()
-
-        def fail_handoff(action_id, *, complete_cancellation, clear_suspension_at_start=False):
-            """Retain caller dispatch and fail background handoff for action_id (int).
-
-            complete_cancellation (callable) and clear_suspension_at_start (bool) are unused
-            dispatch arguments. Return the caller's current Worker.
-            """
-            if threading.get_ident() == caller:
-                return manager._action_workers.get(action_id)
-            raise RuntimeError('replace this handoff')
-
-        with patch.object(manager, '_startCancellationWorker', side_effect=fail_handoff):
-            self.workflows.cancelWorkflow(workflow_id)
-            self.waitFor(lambda: any('handoff 1 failed (attempt 1/3)' in line for line in self.logs))
-            previous = manager._action_workers[1]
-        with self.assertRaisesRegex(ValueError, 'no suspended worker failures'):
-            manager.retryActionWorker(1)
-        manager.cancelOrResumeCancelingAction(1)
-        self.assertTrue(previous.stop.is_set())
-        self.waitFor(lambda: manager.queryRecordedStatus(1)[0] == ActionStatus.CANCELED)
-        self.waitFor(lambda: not manager._action_workers)
-        self.cancel.assert_called_once()
-
     def test_cancellation_and_shutdown_interrupt_execution_retry_waits(self):
         """Interrupt execution backoff for cancellation or shutdown without a second attempt."""
         for cancel in (True, False):
@@ -639,158 +510,27 @@ class WorkerRecoveryTests(unittest.TestCase):
                 manager.worker_retry_delay = 30
                 with patch.object(manager, '_executeAction', side_effect=RuntimeError('execution retry wait')) as execute:
                     workflows.startWorkflows([workflow_id])
+                    for owner in workflows.action_man.values():
+                        owner.progress()
                     self.waitFor(lambda: any(f'Action worker {action_id} failed (attempt 1/3)' in line for line in self.logs))
                     if cancel:
                         workflows.cancelWorkflow(workflow_id)
-                        self.waitFor(lambda: manager.queryRecordedStatus(action_id)[0] == ActionStatus.CANCELED)
+                        self.waitFor(lambda: manager.queryRecordedStatus(action_id)[0] == ActionStatus.CANCELED, workflows)
                     else:
                         manager.stopWorkers()
-                    self.waitFor(lambda: not manager._action_workers)
+                    self.waitFor(lambda: all(worker.future.done() for worker in manager._action_workers.values()))
                     execute.assert_called_once()
                 self.assertEqual(manager.queryRecordedStatus(action_id)[0],
                                  ActionStatus.CANCELED if cancel else ActionStatus.SCHEDULING)
         self.submit.assert_not_called()
         self.cancel.assert_not_called()
 
-    def test_workflowdata_polling_does_not_maintain_accepted_workers(self):
-        """Observe SCHEDULING, LIVE and CANCELING records without issuing manager commands."""
-        manager = self.workflows.getManager(ActionClass.COMPUTE)
-        workflow_id = self.workflows.enqueueWorkflow(self.action)
-        release, entered = threading.Event(), threading.Event()
-        self.addCleanup(release.set)
-
-        def pause_cancel(*args):
-            """Pause provider cancellation for arbitrary API args until released; return None."""
-            entered.set()
-            if not release.wait(2):
-                raise RuntimeError('Test did not release cancellation')
-
-        with patch.object(type(self.action), 'queryResourceStatus', return_value=False):
-            self.workflows.startWorkflows([workflow_id])
-            with patch.object(manager, 'startOrResumeAction', side_effect=AssertionError('unexpected maintenance')) as start:
-                self.workflows._submitSchedulingActions()
-                start.assert_not_called()
-        self.waitFor(lambda: manager.queryRecordedStatus(1)[0] == ActionStatus.ACTIVE)
-        with patch.object(manager, 'startOrResumeAction', side_effect=AssertionError('unexpected maintenance')) as start:
-            self.workflows._progressActiveActions()
-            start.assert_not_called()
-        with patch('amscjobmanager.compute_action_manager.cancelJob', side_effect=pause_cancel):
-            self.workflows.cancelWorkflow(workflow_id)
-            self.assertTrue(entered.wait(2))
-            with patch.object(manager, 'cancelOrResumeCancelingAction', side_effect=AssertionError('unexpected maintenance')) as cancel:
-                self.workflows._performPendingCancellations()
-                cancel.assert_not_called()
-            release.set()
-            self.waitFor(lambda: manager.queryRecordedStatus(1)[0] == ActionStatus.CANCELED)
-
-    def test_exhausted_execution_and_handoff_lists_are_preserved_independently(self):
-        """Retain execution errors through successful callbacks and append only exhausted handoffs.
-
-        Exercise the manager wrapper directly with recorded compute definitions.
-        Each execution exhausts three attempts. Its callback either succeeds,
-        recovers after two failures, or exhausts three failures. Only that final
-        case should append handoff records to the execution suspension.
-        """
-        manager = self.workflows.getManager(ActionClass.COMPUTE)
-        for handoff_failures in (0, 2, 3):
-            with self.subTest(handoff_failures=handoff_failures):
-                workflow_id = self.workflows.enqueueWorkflow(self.action)
-                action_id = self.workflows.listWorkflowActions(workflow_id)[0]['action_id']
-                manager._recordSchedulingIntentIfNew(self.action, workflow_id, action_id)
-                handoff_calls = []
-
-                def fail_execution(record_id):
-                    """Raise for record_id (positive int) to exhaust this execution loop."""
-                    raise RuntimeError(f'execution failure {record_id}')
-
-                def finish_execution():
-                    """Fail the captured number of handoff attempts, otherwise return None."""
-                    handoff_calls.append(None)
-                    if len(handoff_calls) <= handoff_failures:
-                        raise ValueError('completion handoff failure')
-
-                manager._startWorker(action_id, fail_execution, on_completion=finish_execution)
-                self.waitFor(lambda: action_id not in manager._action_workers)
-                execution = manager.getActionDetails(action_id).execution
-                expected = ['execution'] * 3 + (['handoff'] * 3 if handoff_failures == 3 else [])
-                self.assertEqual([failure.phase for failure in execution.worker_failures], expected)
-                self.assertEqual(execution.consecutive_worker_failures, len(expected))
-                self.assertEqual(len(handoff_calls), min(handoff_failures + 1, 3))
-                self.assertTrue(execution.worker_recovery_suspended)
-                self.assertEqual(execution.worker_error, execution.worker_failures[-1].error)
-                self.assertEqual(execution.last_worker_failure, execution.worker_failures[-1].timestamp)
-                self.assertEqual(execution.model_dump()['worker_failures'][-1]['phase'], expected[-1])
-        self.submit.assert_not_called()
-
-    def test_unsuccessful_retry_or_new_cancellation_launch_preserves_suspension(self):
-        """Clear an exhausted list only when a replacement worker is accepted successfully.
-
-        Force real thread-start exceptions for explicit retry and new cancellation.
-        Both must retain the old execution failures, and an explicit retry after
-        removing the launch fault must accept a fresh worker and clear the list.
-        """
-        manager = self.workflows.getManager(ActionClass.COMPUTE)
-        for cancel in (False, True):
-            with self.subTest(cancel=cancel):
-                workflow_id = self.workflows.enqueueWorkflow(self.action)
-                action_id = self.workflows.listWorkflowActions(workflow_id)[0]['action_id']
-                manager._recordSchedulingIntentIfNew(self.action, workflow_id, action_id)
-                with patch.object(manager, '_executeAction', side_effect=RuntimeError('suspended execution')):
-                    manager.startOrResumeAction(self.action, workflow_id, action_id)
-                    self.waitFor(lambda: action_id not in manager._action_workers)
-                failures = manager._getWorkerFailures(action_id)
-                self.assertEqual(len(failures), 3)
-                with patch('amscjobmanager.workers.Thread.start', side_effect=RuntimeError('cannot create replacement')):
-                    with self.assertRaisesRegex(RuntimeError, 'cannot create replacement'):
-                        if cancel:
-                            manager.cancelOrResumeCancelingAction(action_id)
-                        else:
-                            manager.retryActionWorker(action_id)
-                self.assertEqual(manager._getWorkerFailures(action_id), failures)
-                self.assertTrue(manager.getActionDetails(action_id).execution.worker_recovery_suspended)
-                manager.retryActionWorker(action_id)
-                expected = ActionStatus.CANCELED if cancel else ActionStatus.ACTIVE
-                self.waitFor(lambda: manager.queryRecordedStatus(action_id)[0] == expected)
-                execution = manager.getActionDetails(action_id).execution
-                self.assertEqual(execution.worker_failures, [])
-                self.assertFalse(execution.worker_recovery_suspended)
-                self.assertIsNone(execution.worker_error)
-                self.assertIsNone(execution.last_worker_failure)
-        self.submit.assert_called_once()
-        self.cancel.assert_not_called()
-
-    def test_initial_handoff_launch_failure_propagates_then_recovers_after_reopening(self):
-        """Recover an interrupted initial handoff and surface inability to create its worker.
-
-        Stop between WorkflowData intent and manager acceptance. A real launch
-        exception must propagate rather than silently leave an accepted record
-        without a thread. Reopening then resumes that record and submits once.
-        """
-        workflow_id = self.workflows.enqueueWorkflow(self.action)
-        manager = self.workflows.getManager(ActionClass.COMPUTE)
-        self.workflows._test_crash_at = 'workflow_head_scheduling_persisted'
-        with self.assertRaises(SimulatedCrash):
-            self.workflows.startWorkflows([workflow_id])
-        self.workflows._test_crash_at = None
-        self.assertFalse(manager.hasAction(1))
-        with patch('amscjobmanager.workers.Thread.start', side_effect=RuntimeError('cannot create thread')):
-            with self.assertRaisesRegex(RuntimeError, 'cannot create thread'):
-                self.workflows._submitSchedulingActions()
-        self.assertTrue(manager.hasAction(1))
-        self.assertFalse(manager._action_workers)
-        self.submit.assert_not_called()
-        self.workflows.stopWorkers()
-        self.workflows.conn.close()
-        self.workflows = self.openDatabase()
-        manager = self.workflows.getManager(ActionClass.COMPUTE)
-        self.waitFor(lambda: manager.queryRecordedStatus(1)[0] == ActionStatus.ACTIVE)
-        self.assertEqual(manager.getActionDetails(1).execution.api_key, 'job-1')
-        self.submit.assert_called_once()
-
     def test_retry_rejects_healthy_unknown_and_terminal_actions(self):
         """Explicit recovery retry cannot reset healthy work or act as a workflow restart."""
         workflow_id = self.workflows.enqueueWorkflow(APIAction())
         self.workflows.startWorkflows([workflow_id])
+        for owner in self.workflows.action_man.values():
+            owner.progress()
         manager = self.workflows.getManager(ActionClass.API)
         self.waitFor(lambda: manager.queryRecordedStatus(1)[0] == ActionStatus.COMPLETED)
         with self.assertRaises(ValueError):

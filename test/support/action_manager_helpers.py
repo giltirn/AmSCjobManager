@@ -17,19 +17,31 @@ from amscjobmanager.globus_transfer_action import GlobusDataTransfers
 class DirectAsyncActions:
     """Execute asynchronous-manager reconciliation on the test caller thread."""
 
-    def startOrResumeAction(self, action, workflow_id, action_id):
+    def scheduleAction(self, action, workflow_id, action_id):
         """Record action/workflow_id/action_id and run one production reconciliation; return None."""
         self._recordSchedulingIntentIfNew(action, workflow_id, action_id)
         self._reconcileScheduledAction(action_id)
 
-    def cancelOrResumeCancelingAction(self, action_id, *, recovery=None):
-        """Record/cancel positive action_id with optional (action, workflow_id) recovery; return None."""
-        if recovery is not None:
-            action, workflow_id = recovery
-            self._recordSchedulingIntentIfNew(action, workflow_id, action_id)
-        self._recordCancelingIntentIfNotAlready(action_id)
-        if self.queryRecordedStatus(action_id)[0] != ActionStatus.CANCELED:
+    def requestCancellation(self, action_id):
+        """Accept cancellation for global action_id and advance a new intent synchronously."""
+        status = super().requestCancellation(action_id)
+        if status == ActionStatus.CANCELING:
             self._reconcileCancelingAction(action_id)
+            status, _ = self.queryRecordedStatus(action_id)
+        return status
+
+    def progress(self):
+        """Run one deterministic reconciliation pass and return None."""
+        for action_id, status in self._unfinishedActions():
+            try:
+                if status == ActionStatus.CANCELING:
+                    self._reconcileCancelingAction(action_id)
+                else:
+                    self._reconcileScheduledAction(action_id)
+            except SimulatedCrash:
+                raise
+            except Exception as exc:
+                wfmanLog(f'Deterministic worker action {action_id} deferred: {exc}')
 
     def queryRecordedStatus(self, action_id, *, force_update=False):
         """Read/poll action_id using the old test timing contract.
@@ -59,11 +71,20 @@ class DirectGlobusActions(DirectAsyncActions, GlobusDataTransfers):
 class DirectAPIActions(APIActions):
     """Production API sequence execution without background scheduling in deterministic tests."""
 
-    def startOrResumeAction(self, action, workflow_id, action_id):
+    def scheduleAction(self, action, workflow_id, action_id):
         """Record action/workflow_id/action_id and execute its saved sequence; return None."""
         if self._recordAction(action, workflow_id, action_id, ActionStatus.SCHEDULING):
             self._maybeSimulateCrash('action_intent_persisted')
         self._executeAction(action_id)
+
+
+    def progress(self):
+        """Resume checkpointed API records synchronously and return None."""
+        for action_id, status in self._unfinishedActions():
+            if status == ActionStatus.CANCELING:
+                self._completeCancellation(action_id)
+            else:
+                self._executeAction(action_id)
 
 
 def advanceWorkers(workflows) -> None:
@@ -76,19 +97,5 @@ def advanceWorkers(workflows) -> None:
     crashes, while ordinary API errors retain durable intent for the next pass.
     """
     for manager in workflows.action_man.values():
-        if not isinstance(manager, DirectAsyncActions):
-            continue
-        with manager.conn as conn:
-            rows = conn.execute(f'SELECT action_id, action_status FROM {manager.table_name} '
-                                'WHERE action_status IN (?, ?) ORDER BY action_id',
-                                (ActionStatus.SCHEDULING.name, ActionStatus.CANCELING.name)).fetchall()
-        for row in rows:
-            try:
-                if row['action_status'] == ActionStatus.SCHEDULING.name:
-                    manager._reconcileScheduledAction(row['action_id'])
-                else:
-                    manager._reconcileCancelingAction(row['action_id'])
-            except SimulatedCrash:
-                raise
-            except Exception as exc:
-                wfmanLog(f'Deterministic worker action {row["action_id"]} deferred: {exc}')
+        if isinstance(manager, DirectAsyncActions):
+            manager.progress()

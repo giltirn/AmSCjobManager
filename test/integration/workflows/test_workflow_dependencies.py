@@ -348,7 +348,7 @@ class WorkflowDependencyTests(unittest.TestCase):
         advanceWorkers(self.workflows)
         self.workflows.startWorkflows([producer])
         action_id = self.workflows.workflowState(producer)['head_action_id']
-        self.workflows.action_man[ActionClass.TRANSFER].cancelOrResumeCancelingAction(action_id)
+        self.workflows.action_man[ActionClass.TRANSFER].requestCancellation(action_id)
         advanceWorkers(self.workflows)
         self.workflows.progress(force_poll=True)
         self.assertEqual(self.workflows.workflowStatus(producer), ActionStatus.CANCELED)

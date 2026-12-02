@@ -119,8 +119,7 @@ class ActionInfoTests(unittest.TestCase):
                 ('computes', 'computes', 'transfers', 'api_actions'),
                 (ActionStatus.COMPLETED, ActionStatus.FAILED, ActionStatus.PROVIDER_HELD, ActionStatus.CANCELED)):
             manager = self.workflows.getManager(category)
-            with patch.object(manager, '_startExecutionWorker'):
-                manager.startOrResumeAction(action, workflow_id, action_id)
+            manager.scheduleAction(action, workflow_id, action_id)
             with manager.conn as conn:
                 conn.execute(f'UPDATE {table} SET action_status = ? WHERE action_id = ?',
                              (status.name, action_id))
@@ -180,7 +179,7 @@ class ActionInfoTests(unittest.TestCase):
             action_id = index + 1
             manager = self.workflows.getManager((ActionClass.COMPUTE, ActionClass.COMPUTE,
                                                  ActionClass.TRANSFER, ActionClass.API)[index])
-            with patch.object(manager, 'startOrResumeAction', side_effect=AssertionError('submitted')), \
+            with patch.object(manager, 'scheduleAction', side_effect=AssertionError('submitted')), \
                     patch.object(manager, 'queryRecordedStatus', side_effect=AssertionError('polled')):
                 info = self.workflows.getActionSummary(action_id)
                 wire, _ = registry.invoke(self.workflows, 'mcp', 'get_action_info', {'action_id': action_id})
@@ -282,7 +281,7 @@ class ActionInfoTests(unittest.TestCase):
             action_id = index + 1
             manager = self.workflows.getManager((ActionClass.COMPUTE, ActionClass.COMPUTE,
                                                  ActionClass.TRANSFER, ActionClass.API)[index])
-            with patch.object(manager, 'startOrResumeAction', side_effect=AssertionError('submitted')), \
+            with patch.object(manager, 'scheduleAction', side_effect=AssertionError('submitted')), \
                     patch.object(manager, 'queryRecordedStatus', side_effect=AssertionError('polled')):
                 info = self.workflows.getActionDetails(action_id).model_dump()
                 wire, _ = registry.invoke(self.workflows, 'mcp', 'get_action_info', {'action_id': action_id, 'detailed': True})
@@ -387,7 +386,7 @@ class ActionInfoTests(unittest.TestCase):
         self.assertEqual(self.workflows.listWorkflows(), [])
         manager = self.workflows.getManager(ActionClass.COMPUTE)
         with self.assertRaisesRegex(ValueError, 'Unregistered action'):
-            manager.startOrResumeAction(custom, workflow_id=1, action_id=1)
+            manager.scheduleAction(custom, workflow_id=1, action_id=1)
         self.assertFalse(manager.hasAction(1))
 
         self.workflows.enqueueWorkflow(self.compute)

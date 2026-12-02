@@ -3,7 +3,8 @@ import uuid
 
 import math
 import time
-from typing import Literal
+from typing import Callable, Literal
+from .actions_base import ActionDefinition
 from .action_manager import ActionManager, ActionStatus, ActionStatusGroup, SimulatedCrash, initializeActionStatusViews, _ser, _unser
 from .action_info import ActionExecutionDetails, ManagedActionDetails, registerActionExecutionSchema
 from .logging import wfmanLog
@@ -48,7 +49,8 @@ class AsyncActionManager(ActionManager):
 
     def __init__(self, connection: LockedConnection, table_name, api_action_status_map : dict,
                  *, _test_crash_at: str | None = None,
-                 scheduling_retry_delay=30, max_submission_attempts=3, workers: Workers | None = None, poll_freq=30):
+                 scheduling_retry_delay=30, max_submission_attempts=3, workers: Workers | None = None, poll_freq=30,
+                 lookup_action: Callable[[int], tuple[ActionDefinition, int]] | None = None):
         """Initialize remote-action storage, shared status views, and supervision settings.
 
         connection (LockedConnection) is WorkflowData's shared locking context manager.
@@ -58,9 +60,10 @@ class AsyncActionManager(ActionManager):
         (int, default 3) limits submissions. workers (Workers | None) supplies
         supervisor execution; poll_freq (float, default 30) is seconds between
         polls/recovery attempts. _test_crash_at (str | None) selects a test crash
-        boundary. Return None; existing records remain unchanged.
+        boundary. lookup_action optionally resolves a missing global action ID to
+        (definition, workflow ID). Return None; existing records remain unchanged.
         """
-        super().__init__(workers=workers)
+        super().__init__(workers=workers, lookup_action=lookup_action)
         self.poll_freq = poll_freq
         self.conn = connection
         self.table_name = table_name
@@ -201,26 +204,23 @@ class AsyncActionManager(ActionManager):
         self._maybeSimulateCrash("action_intent_persisted")
         return action_id
 
-    def startOrResumeAction(self, action, workflow_id, action_id) -> None:
-        """Start an action or recover its submission, monitoring or cancellation.
+    def scheduleAction(self, action: ActionDefinition, workflow_id: int, action_id: int) -> None:
+        """Record action under the positive workflow and global action IDs. Return None.
 
-        action (object) is the serialized definition used only for a missing
-        record; workflow_id (int) is its positive workflow ID; action_id (int) is
-        always allocated by WorkflowData and reused for recovery. Resumption restores
-        supervision after worker failure or manager reconstruction, respecting the
-        current manager's retry delay and failure limit. A live worker is reused and
-        progresses without repeated calls. This call never waits for API work.
-        Return None; queryRecordedStatus observes progress independently.
+        action supplies the action definition for a missing record.
+        The next progress() pass can dispatch the recorded intent.
         """
         self._recordSchedulingIntentIfNew(action, workflow_id, action_id)
-        status, _ = self.queryRecordedStatus(action_id)
-        if status == ActionStatus.CANCELING:
-            self._startCancellationWorker(action_id, complete_cancellation=self._completeCancellation)
-        elif status in ActionStatusGroup.EXECUTING.value:
-            self._startExecutionWorker(
-                action_id, execute_action=self._executeAction,
-                complete_cancellation=self._completeCancellation,
-            )
+
+    def _unfinishedActions(self) -> list[tuple[int, ActionStatus]]:
+        """Return (global action ID, ActionStatus) pairs for records needing supervision."""
+        statuses = (*ActionStatusGroup.EXECUTING.value, ActionStatus.CANCELING)
+        placeholders = ', '.join('?' for _ in statuses)
+        with self.conn as conn:
+            rows = conn.execute(f'SELECT action_id, action_status FROM {self.table_name} '
+                                f'WHERE action_status IN ({placeholders}) ORDER BY action_id',
+                                tuple(status.name for status in statuses)).fetchall()
+        return [(row['action_id'], ActionStatus[row['action_status']]) for row in rows]
 
     def hasAction(self, action_id):
         """Return whether this manager has persisted the supplied action ID."""
@@ -240,29 +240,6 @@ class AsyncActionManager(ActionManager):
             return conn.execute(
                 f"SELECT MAX(action_id) FROM {self.table_name}"
             ).fetchone()[0]
-
-    def _recordCancelingIntentIfNotAlready(self, action_id) -> bool:
-        """Persist cancellation for positive integer action_id before API calls.
-
-        Return True for a new CANCELING intent, False if already CANCELING or
-        CANCELED. Repeated calls must not interrupt the cancellation worker's
-        own authentication queries. Raise ValueError for an unknown action.
-        """
-        with self.conn as conn:
-            action = conn.execute(
-                f"SELECT action_status FROM {self.table_name} WHERE action_id = ?",
-                (action_id,),
-            ).fetchone()
-            if action is None:
-                raise ValueError(f"Unknown action_id: {action_id}")
-            if action["action_status"] in (ActionStatus.CANCELING.name, ActionStatus.CANCELED.name):
-                return False
-            conn.execute(
-                f"UPDATE {self.table_name} SET action_status = ?, last_update = ? WHERE action_id = ?",
-                (ActionStatus.CANCELING.name, int(time.time()), action_id),
-            )
-        self._maybeSimulateCrash("action_canceling_persisted")
-        return True
 
     def _reconcileCancelingAction(self, action_id):
         """Finish a recorded cancellation without submitting new work.
@@ -339,41 +316,37 @@ class AsyncActionManager(ActionManager):
         self._maybeSimulateCrash("cancellation_settled")
         return action_id
 
-    def cancelOrResumeCancelingAction(self, action_id, *, recovery: tuple[object, int] | None = None):
-        """Request or recover cancellation without submitting new work.
+    def requestCancellation(self, action_id: int) -> ActionStatus:
+        """Record cancellation for the positive global action ID and return its status.
 
-        Args:
-            action_id (int): Positive, WorkflowData-issued action ID.
-            recovery (tuple[object, int] | None): Optional pair containing the
-                stored action definition at index 0 and its positive workflow
-                ID at index 1. Used to recover a missing action record after a
-                crash. An existing record is left unchanged. Defaults to None.
-
-        Returns:
-            None: Cancellation intent is persisted and the supervisor is
-                signaled. Observe its outcome with queryRecordedStatus; remote API
-                failures retain intent for that supervisor to retry.
-
-        Raises:
-            ValueError: If the action is unknown and no recovery definition
-                is supplied.
+        Look up a missing action definition through WorkflowData. Preserve
+        terminal states and previously recorded cancellation intent on repeat
+        requests. Interrupt execution only after the cancellation commits.
         """
-        if recovery is not None:
-            action, workflow_id = recovery
-            # A crash may leave the workflow head persisted without an action
-            # record. Recreate that record so cancellation can persist its
-            # intent and reconcile any remote work; this does not submit the
-            # action, and an existing record is left unchanged.
-            self._recordSchedulingIntentIfNew(action, workflow_id, action_id)
-        # Publish intent and interrupt execution before its worker can enter
-        # cancellation. Repeated requests must not interrupt cancellation queries.
+        missing = None
+        if not self.hasAction(action_id):
+            if self._lookup_action is None:
+                raise ValueError(f'Unknown action_id: {action_id}')
+            missing = self._lookup_action(action_id)
         with self._worker_lock:
-            new_intent = self._recordCancelingIntentIfNotAlready(action_id)
-            if self.queryRecordedStatus(action_id)[0] == ActionStatus.CANCELED:
-                return
-            if new_intent:
-                self.workers.interrupt(action_id)
-        self._startCancellationWorker(action_id, complete_cancellation=self._completeCancellation, clear_suspension_at_start=new_intent)
+            if missing is not None:
+                action, workflow_id = missing
+                self._recordSchedulingIntentIfNew(action, workflow_id, action_id)
+            # Only a new intent interrupts execution. A repeat must leave
+            # any cancellation worker and its authentication waits alone.
+            with self.conn as conn:
+                row = conn.execute(f'SELECT action_status FROM {self.table_name} WHERE action_id = ?',
+                                   (action_id,)).fetchone()
+                if row is None:
+                    raise ValueError(f'Unknown action_id: {action_id}')
+                status = ActionStatus[row['action_status']]
+                if status not in ActionStatusGroup.EXECUTING.value:
+                    return status
+                conn.execute(f'UPDATE {self.table_name} SET action_status = ?, last_update = ? WHERE action_id = ?',
+                             (ActionStatus.CANCELING.name, int(time.time()), action_id))
+            self._maybeSimulateCrash('action_canceling_persisted')
+            self.workers.interrupt(action_id)
+            return ActionStatus.CANCELING
 
     def _reconcileScheduledAction(self, action_id):
         """Submit or recover a SCHEDULING action from its durable intent.

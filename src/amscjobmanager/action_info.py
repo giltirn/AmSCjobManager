@@ -12,13 +12,13 @@ from .schema_registry import RegisteredSchema
 class WorkerFailure(BaseModel):
     """Describe one failed attempt in an exhausted worker retry loop.
 
-    phase identifies execution, cancellation, or completion handoff. timestamp
+    phase identifies execution or cancellation. timestamp
     is Unix time in whole seconds; error is the exception type and message.
     Records are immutable and contain no exception objects or tracebacks.
     """
 
     model_config = ConfigDict(frozen=True)
-    phase: Literal['execution', 'cancellation', 'handoff']
+    phase: Literal['execution', 'cancellation']
     timestamp: int
     error: str
 
@@ -58,7 +58,7 @@ class ActionExecutionDetails(BaseModel):
         """Return the last suspended failure time (Unix seconds, int | None); take no inputs."""
         return self.worker_failures[-1].timestamp if self.worker_failures else None
 
-    @computed_field(description='Number of retained failures from exhausted loops, derived from worker_failures. Includes both execution and handoff failures when both loops exhausted their budgets.')
+    @computed_field(description='Number of retained failures from the exhausted worker, derived from worker_failures.')
     @property
     def consecutive_worker_failures(self) -> int:
         """Return the retained failure-list length (nonnegative int); take no inputs."""

@@ -78,10 +78,10 @@ no extra poll-failure counter or backoff is maintained. Only a successful status
 read can authorize the next workflow step. Direct status API calls can still
 raise errors to their callers.
 
-For manual starts, use `workflows.startWorkflows([workflow_id, ...])` under the lock. An
-explicit list starts eligible heads without applying the automatic concurrency
-selection. Applications can also use WorkflowData without a background manager and
-step it by calling `progress()`, which also fills available automatic slots.
+For manual starts, use `workflows.startWorkflows([workflow_id, ...])` under the lock.
+An explicit list records scheduling intent for eligible heads without applying
+the automatic concurrency cap. The next progress pass can dispatch their workers.
+When using WorkflowData directly, call `progress()` to run each pass.
 
 ## Workflow and action states
 
@@ -265,31 +265,25 @@ Each execution or cancellation loop allows at most three failed invocations,
 waiting 30 seconds between failures. An invocation resumes from durable state;
 intermediate checkpoints do not replenish this budget. A normal return ends the
 loop and discards its local failures. Every failed attempt is logged, but the
-manager receives a failure list only when a loop exhausts its budget. The
-completion callback has a separate three-attempt budget for cancellation handoff
-and releases the lifecycle lock during retry waits. Shutdown interrupts both
-waits, and a new worker supersedes an older callback. Ordinary API polling outages
-continue using their existing delayed retries and do not consume this
-worker-failure budget.
+manager receives a failure list only when a loop exhausts its budget. Cancellation and shutdown interrupt retry waits. Cancellation starts on a
+manager tick after any interrupted execution worker finishes. Ordinary API
+polling outages use their existing delayed retries outside this budget.
 
 Execution details expose:
 
 - `worker_failures`: failures from exhausted loops in recording order. Each has
-  `phase` (`execution`, `cancellation`, or `handoff`), `timestamp` (Unix seconds),
+  `phase` (`execution` or `cancellation`), `timestamp` (Unix seconds),
   and `error` (exception type/message).
 - `worker_error` and `last_worker_failure`: the final list entry's error and
   timestamp, or null when the list is empty.
-- `consecutive_worker_failures`: the list length. This includes both sets of
-  failures if execution and handoff each exhausted their three attempts.
+- `consecutive_worker_failures`: the list length.
 - `worker_recovery_suspended`: true when the list is nonempty. Its presence is
   the suspension marker; no separate counter controls retries.
 
 The manager stores these lists only in memory, with no database writes. Transient
-failures recovered within a loop remain in the logs, not action inspection. A
-successful callback leaves any execution suspension intact; exhausted handoff
-failures append to it instead of overwriting it. Explicit retry clears the list;
-if launching the replacement fails, the old list is restored. A new cancellation
-phase clears previous failures only after its worker is accepted. Opening a new
+failures recovered within a loop remain in the logs. Explicit retry or a
+successful cancellation worker launch clears the previous suspension list.
+If launch fails, the old list remains inspectable. Opening a new
 manager starts with no suspension lists and recovers unfinished executions from
 durable state. Fatal database failures still stop the entire manager as described
 below; suspension does not bypass that policy.
@@ -418,7 +412,7 @@ Each action has one worker thread. For compute and transfer actions,
 `AsyncActionManager` runs submission, status polling and cancellation sequentially
 through separate execution and cancellation-completion hooks. API actions run
 their complete remaining sequence directly on their worker, without periodic
-polling or a retry delay. `startOrResumeAction` persists
+polling or a retry delay. `scheduleAction` persists
 intent and starts or reuses execution without waiting; `WorkflowData` observes recorded
 action states and advances workflow stages.
 Nested calls can wait for shared authentication without occupying the workflow
@@ -444,13 +438,13 @@ attempts and retry timing, without a scheduling step counter. A saved remote ID
 bypasses submission. API sequences retain their operation cursor to skip completed
 operations. Existing prototype counter columns are ignored.
 
-Resumption refers to recovery of missing worker supervision when constructing
-a new manager after shutdown or process failure, not a pause/resume feature for workflows. Normal
-workers progress independently; repeated start/resume calls reuse live workers.
+When a new manager opens the database, its first progress pass restores workers
+for unfinished records. Workers own their provider polling and retry delays.
+Subsequent manager passes dispatch missing workers and collect finished ones.
 
 After a process crash, workers and questions are gone. WorkflowData construction
-calls `_resumeActions` once to restore supervisors for current unfinished workflow
-heads, including already ACTIVE jobs; historical abandoned records are not restarted. API sequences replay the
+delivers workflow cancellation intents before the action managers dispatch work
+from their unfinished records, including already ACTIVE jobs. API sequences replay the
 unfinished operation. Submission recovery discovers accepted work by its stable
 name before retrying. Cancellation retains its intent and remote ID and checks
 remote status before another cancellation request. No query UUIDs, user responses

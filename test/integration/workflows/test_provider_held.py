@@ -228,6 +228,7 @@ class ProviderHeldTests(unittest.TestCase):
         manager.poll_freq = .01
         advanceWorkers(workflows)
         workflows.startWorkflows([workflow_id])
+        manager.progress()
         self._waitUntil(lambda: manager.queryRecordedStatus(action_id)[0] == ActionStatus.PROVIDER_HELD)
         with ThreadPoolExecutor(max_workers=1) as executor:
             waiting = executor.submit(manager.waitForAction, action_id, .001)

@@ -365,6 +365,7 @@ class WorkflowRestartTests(unittest.TestCase):
         with patch.object(manager, '_executeAction', side_effect=execute_then_wait):
             advanceWorkers(workflows)
             workflows.startWorkflows([workflow_id])
+            manager.progress()
             self.assertTrue(recorded.wait(3))
             advanceWorkers(workflows)
             workflows.progress()

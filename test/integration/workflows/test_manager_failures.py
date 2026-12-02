@@ -107,6 +107,8 @@ class ManagerFailureTests(unittest.TestCase):
                 with manager as workflows:
                     workflow_id = workflows.enqueueWorkflow(APIAction([WriteFile('local', str(output), 'completed')]))
                     workflows.startWorkflows([workflow_id])
+                    for owner in workflows.action_man.values():
+                        owner.progress()
                     self.assertTrue(entered.wait(2))
                     with workflows.conn as conn:
                         conn.execute('PRAGMA query_only = ON')

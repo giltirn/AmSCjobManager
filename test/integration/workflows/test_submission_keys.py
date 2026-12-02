@@ -94,6 +94,7 @@ class SubmissionKeyTests(unittest.TestCase):
         self.workflows.cancelWorkflow(canceled)
         self.workflows.progress()
         action_id = self.workflows.workflowState(completed)['head_action_id']
+        self.workflows.action_man[ActionClass.API].progress()
         self.workflows.action_man[ActionClass.API].waitForAction(action_id, .01)
         self.workflows.progress()
         self.assertEqual(self.workflows.workflowStatus(completed), ActionStatus.COMPLETED)
@@ -197,6 +198,7 @@ class SubmissionKeyTests(unittest.TestCase):
             self.assertEqual(recovered.listWorkflows(), original)
             recovered.progress()
             action_id = recovered.workflowState(retry)['head_action_id']
+            recovered.action_man[ActionClass.API].progress()
             recovered.action_man[ActionClass.API].waitForAction(action_id, .01)
             recovered.progress()
             self.assertEqual(recovered.workflowStatus(retry), ActionStatus.COMPLETED)

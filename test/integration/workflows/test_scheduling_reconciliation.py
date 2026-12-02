@@ -698,14 +698,14 @@ class SchedulingReconciliationTests(unittest.TestCase):
         action_manager._test_crash_at = "action_canceling_persisted"
 
         with self.assertRaises(SimulatedCrash):
-            action_manager.cancelOrResumeCancelingAction(action_id)
+            action_manager.requestCancellation(action_id)
         self._assert_persisted_states(
             workflow_data, workflow_id, ActionStatus.ACTIVE, ActionStatus.CANCELING
         )
         workflow_data.conn.close()
 
         recovered = self._new_workflow_data()
-        recovered.action_man[ActionClass.TRANSFER].cancelOrResumeCancelingAction(action_id)
+        recovered.action_man[ActionClass.TRANSFER].requestCancellation(action_id)
         self.assertEqual(recovered.workflowStatus(workflow_id), ActionStatus.ACTIVE)
         advanceWorkers(recovered)
         recovered.progress()

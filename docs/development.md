@@ -290,7 +290,7 @@ The public registration decorators remain owned by their domain modules.
 
 `ActionManager` is the abstract workflow-facing interface in `action_manager.py`.
 Implementations own their database schemas and transitions. Its public methods
-are `validateAction`, `startOrResumeAction`, `cancelOrResumeCancelingAction`, `hasAction`, `getMaxActionId`, `queryRecordedStatus`,
+are `validateAction`, `scheduleAction`, `requestCancellation`, `progress`, `hasAction`, `getMaxActionId`, `queryRecordedStatus`,
 `updateStatuses`, `waitForAction`, `getLiveActions`, `getActionSummary`, `getActionDetails`, and
 `stopWorkers`.
 `getLiveActions` selects the LIVE group (ACTIVE and PROVIDER_HELD). EXECUTING
@@ -313,34 +313,21 @@ excludes scripts/arguments. WorkflowData's `getActionDetails()` also
 handles queued actions without manager records and is exposed as `get_action_info`
 with `detailed=true`; its summary form is the default.
 Keep stored remote paths unchanged rather than resolving them locally.
-WorkflowData allocates all action IDs as primary keys when the workflow is enqueued and supplies the
-same ID during recovery. "Resume" in `startOrResumeAction` specifically means
-recovering supervision from persisted state after a worker stopped, for example
-when constructing a new manager after shutdown or process failure. Normal execution needs no
-repeated calls: calls for a live worker reuse it. This is not a user-facing
-workflow pause/resume operation. Explicit `WorkflowData.restartWorkflow()`
-resets terminal execution records through the manager interface.
-`startOrResumeAction` and `cancelOrResumeCancelingAction` return `None`: they
-persist intent and start or signal supervision without waiting for provider work.
-`queryRecordedStatus` observes recorded state without accepting or changing a
-polling interval. Configure the interval at manager construction. Forced refresh
-wakes the worker and may return before the requested API poll finishes.
+WorkflowData allocates global action IDs and hands off durable workflow intents.
+`scheduleAction` records execution intent and returns None. `requestCancellation`
+returns the recorded status and signals a running execution worker after
+committing intent. A lookup callback supplies the workflow ID and definition
+when the manager has no record yet. `queryRecordedStatus` reads the manager's
+state and can optionally wake an existing worker for an early provider poll.
 
-The base supplies shared worker startup, interruption, error handling and cleanup.
-Derived managers explicitly pass execution and cancellation callables to the
-worker starters; neither callable is an abstract ActionManager method.
-`_startExecutionWorker(action_id, execute_action=..., complete_cancellation=...)`
-starts normal execution and retains the supplied cancellation callable for its
-handoff. `_startCancellationWorker(action_id, complete_cancellation=...)` starts
-cancellation recovery directly. Both callables take the global action ID and
-return None; they own persistence/recovery using the derived manager's schema.
-`_recordWorkerFailures` stores only exhausted-loop failure lists in the base manager. Shared `_startWorker`
-handles registration, failures and cleanup for either operation. When execution has
-finished running with a recorded CANCELING intent, its Future completion handoff starts
-cancellation on a separate worker. The handoff is serialized with new requests
-and shutdown, so execution and cancellation never perform work concurrently for
-one action. Recovery of CANCELING goes directly to the cancellation starter;
-shutdown suppresses the handoff and preserves intent.
+`ActionManager.progress()` reaps finished workers and starts missing workers
+from that manager's own unfinished records. The concrete managers supply the
+record scan and the execution and cancellation operations. A recorded
+CANCELING action waits for its execution worker to finish before the next
+eligible tick starts cancellation. If a thread fails to start, a later tick
+tries again. A new cancellation can supersede suspended execution, while
+cancellation suspension requires explicit retry.
+
 `AsyncActionManager._executeAction` supervises remote actions with polling/retry
 delays; `APIActions._executeAction` runs its remaining sequence
 directly without a periodic loop or polling interval. Remote cancellation has
@@ -351,11 +338,11 @@ transactions through WorkflowData's shared `LockedConnection` context manager.
 Use `with self.conn as conn:` for every SQL operation and fetch results before
 leaving the block. It yields a normal SQLite connection; neither connections
 nor cursors require SQL-method wrappers. Never hold its lock across API I/O or
-user input. WorkflowData construction calls `_resumeActions` after its tables and head
-view are initialized, restoring workers for current unfinished heads,
-including ACTIVE actions. Workflow starting/progression does not trigger this
-recovery pass. WorkflowManager is single-use; neither shutdown nor failure can be
-cleared by calling start() on the same instance.
+user input. At construction and during normal progression, WorkflowData
+delivers workflow cancellation intents before calling the managers' progress
+methods. Startup resumes existing records and missing handoffs before
+admitting pending workflows. WorkflowManager is single-use.
+
 
 `AsyncActionManager` in `async_action_manager.py` supplies the existing compute
 and transfer persistence, retries, polling, and crash recovery. `ComputeActions`
@@ -518,9 +505,9 @@ without undoing the explicitly requested restart.
 Worker orchestration failures are handled inside the existing nested `run()`
 wrapper in ActionManager._startWorker. A fixed for-loop allows three failed
 invocations of the supplied execution/cancellation callable. Each invocation
-recovers from durable state. Both retry loops keep local lists of immutable
+recovers from durable state. Each worker keeps a local list of immutable
 `WorkerFailure` records (phase, Unix timestamp, exception type/message). Every
-failed attempt is logged; only exhaustion calls `_recordWorkerFailures` to append
+failed attempt is logged; only exhaustion calls `_recordWorkerFailures` to save
 the list to `_suspended_worker_failures[action_id]`. Backoff
 waits on the thread-current worker's interrupt event, so forced provider polls
 cannot bypass the delay, while cancellation and shutdown end it promptly.
@@ -529,15 +516,10 @@ the fixed for-loop budget. Suspension is the presence of a stored nonempty list,
 not a separately tracked count. ActionExecutionDetails derives its failure count,
 latest message/time and suspension flag from a snapshot of that list.
 
-The `finished()` callback has an independent three-attempt loop for cancellation
-handoff. It checks ownership/shutdown under the lifecycle lock, releases that
-lock before waiting on the completed worker's stop event, and never removes a
-newer replacement. A registration event keeps a fast worker from finishing
-before its callback is attached: completion retries run on the worker thread,
-rather than blocking the thread that starts it. A replacement or manager shutdown
-signals the completed worker so its waiting callback exits promptly. A recovered
-handoff discards its local errors and leaves any execution suspension intact.
-An exhausted handoff appends its failures, preserving both phases when necessary.
+Worker futures publish completion. The next manager tick cleans up completed
+registrations and handles cancellation using the recorded intent. Worker waits
+hold neither the database lock nor the lifecycle lock. Simulated crashes remain
+inspectable through their futures.
 
 WorkflowData starts newly eligible stages, explicitly resumes previous-session
 heads, and completes missing initial handoffs. Its ordinary polling paths only
@@ -548,13 +530,10 @@ forgets diagnostics and suspension, granting unfinished work a fresh budget.
 Provider identities, API cursors and wallet accounting remain durable. Keep all
 checkpoint/accounting writes inside ordinary shared-connection transactions.
 
-`retryActionWorker()` removes the suspension list before starting a fresh loop for
-the same execution or cancellation, restoring the list if the launch fails.
-Cancellation dispatch passes `clear_suspension_at_start=True` for a new intent
-or execution handoff. The worker launcher removes old failures after registering
-the replacement and before letting it run. Synchronous API
-cancellation also removes suspension after recording its completed transition.
-There is no count-reset helper or per-checkpoint failure bookkeeping.
+Explicit retry clears the suspension list after successfully starting a
+replacement worker. The manager also clears an execution suspension after
+successfully starting a cancellation worker. If launch fails, the old errors
+remain inspectable.
 WorkflowData registers the universal `retry_action_worker` tool, resolving the
 owning manager by global action ID; native callers use
 `getManager(...).retryActionWorker(...)`. The separate metadata lock guards only

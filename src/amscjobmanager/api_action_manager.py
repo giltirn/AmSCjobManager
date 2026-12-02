@@ -1,7 +1,8 @@
 """Durable execution of synchronous API operation sequences."""
 
 import time
-from typing import Literal
+from typing import Callable, Literal
+from .actions_base import ActionDefinition
 
 from .action_manager import ActionManager, ActionStatus, SimulatedCrash, initializeActionStatusViews, _ser, _unser
 from .api_actions import APIAction
@@ -35,16 +36,17 @@ class APIActions(ActionManager):
     """
 
     def __init__(self, connection: LockedConnection, *, _test_crash_at: str | None = None,
-                 workers: Workers | None = None):
+                 workers: Workers | None = None, lookup_action: Callable[[int], tuple[ActionDefinition, int]] | None = None):
         """Create API action storage and shared status views on connection (LockedConnection).
 
         connection yields a SQLite connection with sqlite3.Row records and is
         owned by WorkflowData. All SQL access stays inside its context blocks.
         workers (Workers | None) supplies execution, default a new registry.
         _test_crash_at (str | None) selects a test-only crash boundary; default
-        None disables injection. Return None; no remote API is contacted.
+        None disables injection. lookup_action optionally resolves a missing action
+        ID to (definition, workflow ID). Return None; no remote API is contacted.
         """
-        super().__init__(workers=workers)
+        super().__init__(workers=workers, lookup_action=lookup_action)
         self.conn = connection
         initializeActionStatusViews(self.conn)
         self._test_crash_at = _test_crash_at
@@ -81,27 +83,24 @@ class APIActions(ActionManager):
                          (action_id, workflow_id, _ser(action), status.name, int(time.time())))
         return True
 
-    def startOrResumeAction(self, action: APIAction, workflow_id: int, action_id: int) -> None:
-        """Start an API sequence or recover execution from its saved checkpoint.
+    def scheduleAction(self, action: APIAction, workflow_id: int, action_id: int) -> None:
+        """Record action under the positive workflow and global action IDs. Return None.
 
-        action supplies the APIAction definition for a missing record. workflow_id
-        and action_id (positive ints) are assigned by WorkflowData. Existing terminal
-        records are retained. Resumption is recovery after the previous worker
-        stopped or failed: unfinished work continues from its saved cursor,
-        respecting the current manager's retry delay and failure limit. A live worker
-        is reused and executes the sequence without repeated calls.
-        Return None without waiting for the sequence or cancellation to finish.
+        action supplies the API sequence for a missing record.
+        The next progress() pass can dispatch the recorded intent.
         """
         if self._recordAction(action, workflow_id, action_id, ActionStatus.SCHEDULING):
             self._maybeSimulateCrash('action_intent_persisted')
-        status, _ = self.queryRecordedStatus(action_id)
-        if status == ActionStatus.CANCELING:
-            self._startCancellationWorker(action_id, complete_cancellation=self._completeCancellation)
-        elif status == ActionStatus.SCHEDULING:
-            self._startExecutionWorker(
-                action_id, execute_action=self._executeAction,
-                complete_cancellation=self._completeCancellation,
-            )
+
+    def _unfinishedActions(self) -> list[tuple[int, ActionStatus]]:
+        """Return (global action ID, ActionStatus) pairs for records needing supervision."""
+        statuses = (ActionStatus.SCHEDULING, ActionStatus.CANCELING)
+        placeholders = ', '.join('?' for _ in statuses)
+        with self.conn as conn:
+            rows = conn.execute(f'SELECT action_id, action_status FROM {'api_actions'} '
+                                f'WHERE action_status IN ({placeholders}) ORDER BY action_id',
+                                tuple(status.name for status in statuses)).fetchall()
+        return [(row['action_id'], ActionStatus[row['action_status']]) for row in rows]
 
     def _executeAction(self, action_id: int) -> None:
         """Execute remaining operations sequentially for positive action_id; return None.
@@ -160,41 +159,38 @@ class APIActions(ActionManager):
                              (ActionStatus.COMPLETED.name, int(time.time()), action_id, ActionStatus.SCHEDULING.name))
         self._maybeSimulateCrash('api_action_completed')
 
-    def cancelOrResumeCancelingAction(self, action_id: int, *, recovery: tuple[APIAction, int] | None = None) -> None:
-        """Request API-sequence cancellation or recover its pending completion.
+    def requestCancellation(self, action_id: int) -> ActionStatus:
+        """Record cancellation for the positive global action ID and return its status.
 
-        action_id is a positive int. recovery optionally supplies the stored
-        APIAction at index 0 and its workflow ID at index 1. Without a live
-        operation, mark CANCELED directly. A live sequence first gets CANCELING
-        intent and a cooperative interrupt; earlier file effects remain.
-        Return None without waiting; an existing cancellation worker is reused.
+        Look up a missing action definition through WorkflowData. Preserve
+        terminal states and previously recorded cancellation intent on repeat
+        requests. Interrupt execution only after the cancellation commits.
         """
-        if recovery is not None:
-            action, workflow_id = recovery
-            self._recordAction(action, workflow_id, action_id, ActionStatus.CANCELED)
-        # Record intent and signal under the handoff lock so an interrupt cannot
-        # arrive late and abort the worker's cancellation-completion phase.
+        missing = None
+        if not self.hasAction(action_id):
+            if self._lookup_action is None:
+                raise ValueError(f'Unknown action_id: {action_id}')
+            missing = self._lookup_action(action_id)
         with self._worker_lock:
-            status, _ = self.queryRecordedStatus(action_id)
-            if status == ActionStatus.CANCELED:
-                return
-            worker = self._action_workers.get(action_id)
-            running = worker is not None and not worker.future.done()
-            new_intent = status != ActionStatus.CANCELING
-            if new_intent:
+            if missing is not None:
+                action, workflow_id = missing
+                self._recordAction(action, workflow_id, action_id, ActionStatus.CANCELED)
+            with self.conn as conn:
+                status = ActionStatus[conn.execute('SELECT action_status FROM api_actions WHERE action_id = ?',
+                                                   (action_id,)).fetchone()[0]]
+                if status != ActionStatus.SCHEDULING:
+                    return status
+                worker = self._action_workers.get(action_id)
+                running = worker is not None and not worker.future.done()
                 status = ActionStatus.CANCELING if running else ActionStatus.CANCELED
-                with self.conn as conn:
-                    conn.execute('UPDATE api_actions SET action_status = ?, last_update = ? WHERE action_id = ?',
-                                 (status.name, int(time.time()), action_id))
-                if not running:
-                    # Cancellation finishes synchronously when there is no
-                    # operation left to interrupt or supervise.
-                    with self._worker_failure_lock:
-                        self._suspended_worker_failures.pop(action_id, None)
-                if running:
-                    self.workers.interrupt(action_id)
-        if status == ActionStatus.CANCELING:
-            self._startCancellationWorker(action_id, complete_cancellation=self._completeCancellation, clear_suspension_at_start=new_intent)
+                conn.execute('UPDATE api_actions SET action_status = ?, last_update = ? WHERE action_id = ?',
+                             (status.name, int(time.time()), action_id))
+            if running:
+                self.workers.interrupt(action_id)
+            else:
+                with self._worker_failure_lock:
+                    self._suspended_worker_failures.pop(action_id, None)
+            return status
 
     def _completeCancellation(self, action_id: int) -> None:
         """Acknowledge API-sequence cancellation after its operation has finished running.

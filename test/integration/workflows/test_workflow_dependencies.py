@@ -31,13 +31,14 @@ def crash_after_dependent_scheduling(database: str, directory: str) -> None:
     Return no value: exit code 29 represents death after the dependent's
     scheduling transaction, before its execution-manager record exists.
     """
-    workflows = WorkflowData(database, _test_action_manager_factories={ActionClass.API: DirectAPIActions})
+    workflows = WorkflowData(database, max_workflows_active=0,
+                             _test_action_manager_factories={ActionClass.API: DirectAPIActions})
     producer = workflows.enqueueWorkflow(APIAction([WriteFile('local', directory + '/producer', 'prepared')], producer_key='ready'))
     dependent = workflows.enqueueWorkflow(APIAction([WriteFile('local', directory + '/consumer', 'processed')], depends_on='ready'))
     advanceWorkers(workflows)
     workflows.startWorkflows([producer])
     advanceWorkers(workflows)
-    workflows.progressActiveState()
+    workflows.progress()
     workflows._test_crash_at = 'workflow_head_scheduling_persisted'
     try:
         advanceWorkers(workflows)
@@ -102,9 +103,9 @@ class WorkflowDependencyTests(unittest.TestCase):
         advanceWorkers(self.workflows)
         self.workflows.startWorkflows([workflow_id])
         advanceWorkers(self.workflows)
-        self.workflows.progressActiveState()
+        self.workflows.progress()
         advanceWorkers(self.workflows)
-        self.workflows.progressActiveState()
+        self.workflows.progress()
         self.assertEqual(self.workflows.workflowStatus(workflow_id), ActionStatus.COMPLETED)
 
     def test_canceled_references_respect_boolean_alternatives_and_success_history(self):
@@ -135,7 +136,7 @@ class WorkflowDependencyTests(unittest.TestCase):
         advanceWorkers(self.workflows)
         self.workflows.startWorkflows([consumer])
         advanceWorkers(self.workflows)
-        self.workflows.progressActiveState()
+        self.workflows.progress()
         self.assertEqual(self.workflows.workflowStatus(consumer), ActionStatus.COMPLETED)
 
     def test_split_and_grouped_join_wait_for_success_while_branches_run_concurrently(self):
@@ -160,25 +161,23 @@ class WorkflowDependencyTests(unittest.TestCase):
         advanceWorkers(self.workflows)
         self.workflows.startWorkflows([producer])
         advanceWorkers(self.workflows)
-        self.workflows.progressActiveState()
-        advanceWorkers(self.workflows)
-        self.workflows.startWorkflows()
+        self.workflows.progress()
         self.assertEqual(self.harness.submission_count, 3)
         self.assertTrue(all(self.workflows.workflowStatus(workflow) == ActionStatus.ACTIVE for workflow in branches))
         self.harness.status_by_api_key['transfer-2'] = 'SUCCEEDED'
         advanceWorkers(self.workflows)
-        self.workflows.progressActiveState(force_poll=True)
+        self.workflows.progress(force_poll=True)
         with patch.object(self.harness, 'status', side_effect=AssertionError('Readiness queried provider')):
             advanceWorkers(self.workflows)
             self.workflows.startWorkflows([join])
         self.assertFalse(output.exists())
         self.harness.status_by_api_key['transfer-1'] = 'SUCCEEDED'
         advanceWorkers(self.workflows)
-        self.workflows.progressActiveState(force_poll=True)
+        self.workflows.progress(force_poll=True)
         advanceWorkers(self.workflows)
         self.workflows.startWorkflows([join])
         advanceWorkers(self.workflows)
-        self.workflows.progressActiveState()
+        self.workflows.progress()
         self.assertEqual(output.read_text(), 'joined')
         self.assertEqual(self.workflows.workflowStatus(join), ActionStatus.COMPLETED)
         self.assertEqual(self.workflows.workflowStatus(branches[2]), ActionStatus.ACTIVE)
@@ -200,23 +199,22 @@ class WorkflowDependencyTests(unittest.TestCase):
         advanceWorkers(self.workflows)
         self.workflows.startWorkflows([producer, dependent])
         advanceWorkers(self.workflows)
-        self.workflows.progressActiveState(force_poll=True)
+        self.workflows.progress(force_poll=True)
         self.assertEqual(self.workflows.workflowStatus(dependent), ActionStatus.PENDING)
         self.assertEqual(self.workflows.workflowState(dependent)['workflow_stage'], 1)
         blocked_id = self.workflows.workflowState(dependent)['head_action_id']
         self.assertFalse(self.workflows.action_man[ActionClass.API].hasAction(blocked_id))
         setup.write_text('preserve successful setup')
-        advanceWorkers(self.workflows)
-        self.workflows.startWorkflows()
+        # The same pass that moved the dependent to PENDING filled its slot.
         self.assertTrue(unrelated.exists())
         self.assertFalse(output.exists())
         self.harness.status_by_api_key['transfer-1'] = 'SUCCEEDED'
         advanceWorkers(self.workflows)
-        self.workflows.progressActiveState(force_poll=True)
+        self.workflows.progress(force_poll=True)
         advanceWorkers(self.workflows)
-        self.workflows.startWorkflows()
+        self.workflows.progress()
         advanceWorkers(self.workflows)
-        self.workflows.progressActiveState()
+        self.workflows.progress()
         self.assertEqual(self.workflows.workflowStatus(dependent), ActionStatus.COMPLETED)
         self.assertEqual(setup.read_text(), 'preserve successful setup')
         self.assertEqual(output.read_text(), 'output')
@@ -329,12 +327,10 @@ class WorkflowDependencyTests(unittest.TestCase):
         self.workflows.startWorkflows([producer])
         self.harness.status_by_api_key['transfer-1'] = 'FAILED'
         advanceWorkers(self.workflows)
-        self.workflows.progressActiveState(force_poll=True)
+        self.workflows.progress(force_poll=True)
         for _ in range(2):
             advanceWorkers(self.workflows)
-            self.workflows.startWorkflows()
-            advanceWorkers(self.workflows)
-            self.workflows.progressActiveState()
+            self.workflows.progress()
         self.assertEqual(self.workflows.workflowStatus(producer), ActionStatus.FAILED)
         self.assertEqual(self.workflows.workflowStatus(consumer), ActionStatus.PENDING)
         self.assertIsNone(self.workflows.workflowState(producer)['cancellation_reason'])
@@ -354,7 +350,7 @@ class WorkflowDependencyTests(unittest.TestCase):
         action_id = self.workflows.workflowState(producer)['head_action_id']
         self.workflows.action_man[ActionClass.TRANSFER].cancelOrResumeCancelingAction(action_id)
         advanceWorkers(self.workflows)
-        self.workflows.progressActiveState(force_poll=True)
+        self.workflows.progress(force_poll=True)
         self.assertEqual(self.workflows.workflowStatus(producer), ActionStatus.CANCELED)
         self.assertEqual(self.workflows.workflowStatus(consumer), ActionStatus.CANCELED)
         self.assertEqual(self.workflows.workflowState(producer)['cancellation_reason'], CancellationReason.User)
@@ -395,7 +391,7 @@ class WorkflowDependencyTests(unittest.TestCase):
         self.workflows.conn.close()
         recovered = self._openWorkflows()
         advanceWorkers(recovered)
-        recovered.progressActiveState()
+        recovered.progress()
         self.assertTrue(all(recovered.workflowStatus(workflow) == ActionStatus.CANCELED for workflow in (root, active, final)))
         for workflow_id, reason in expected_reasons.items():
             self.assertEqual(recovered.workflowState(workflow_id)['cancellation_reason'], reason)
@@ -430,7 +426,7 @@ class WorkflowDependencyTests(unittest.TestCase):
         recovered = self._openWorkflows(database)
         self.assertEqual(recovered.workflowState(2)['head_action_id'], action_id)
         advanceWorkers(recovered)
-        recovered.progressActiveState()
+        recovered.progress()
         self.assertEqual(recovered.workflowStatus(2), ActionStatus.COMPLETED)
         self.assertEqual((self.root / 'consumer').read_text(), 'processed')
         self.assertEqual((self.root / 'producer').read_text(), 'preserve completed effect')
@@ -456,7 +452,7 @@ class WorkflowDependencyTests(unittest.TestCase):
         self.workflows.conn.close()
         recovered = self._openWorkflows()
         advanceWorkers(recovered)
-        recovered.progressActiveState()
+        recovered.progress()
         self.assertTrue(all(recovered.workflowStatus(workflow) == ActionStatus.CANCELED for workflow in descendants))
         self.assertEqual(self.harness.cancellation_count, 2)
         self.assertEqual(self.harness.submission_count, 2)
@@ -483,7 +479,7 @@ class WorkflowDependencyTests(unittest.TestCase):
                     workflows.startWorkflows([workflow_id])
                 if state == 'completed':
                     advanceWorkers(workflows)
-                    workflows.progressActiveState()
+                    workflows.progress()
                 with workflows.conn as conn:
                     recorded = conn.execute('SELECT action_id, action_status FROM actions ORDER BY workflow_stage').fetchall()
                 workflows._test_crash_at = 'workflow_cancellation_cascade_persisted'

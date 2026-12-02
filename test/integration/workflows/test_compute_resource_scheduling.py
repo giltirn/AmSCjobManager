@@ -89,7 +89,7 @@ class ComputeResourceSchedulingTests(unittest.TestCase):
 
         self.resource_status.return_value = True
         advanceWorkers(workflow_data)
-        workflow_data.submitSchedulingActions()
+        workflow_data._submitSchedulingActions()
         self.assertEqual(self.submit.call_count, 1)
         self.assertEqual(workflow_data.workflowState(workflow_id)["head_action_status"], ActionStatus.ACTIVE)
         with workflow_data.conn as conn:
@@ -110,7 +110,7 @@ class ComputeResourceSchedulingTests(unittest.TestCase):
         self.resource_status.side_effect = None
         recovered = self._new_workflow_data()
         advanceWorkers(recovered)
-        recovered.submitSchedulingActions()
+        recovered._submitSchedulingActions()
         self.assertEqual(self.submit.call_count, 1)
         self.assertEqual(recovered.workflowState(workflow_id)["head_action_status"], ActionStatus.ACTIVE)
 
@@ -132,7 +132,7 @@ class ComputeResourceSchedulingTests(unittest.TestCase):
 
                 recovered = self._new_workflow_data()
                 advanceWorkers(recovered)
-                recovered.submitSchedulingActions()
+                recovered._submitSchedulingActions()
                 self.assertEqual(self.submit.call_count, 1)
                 self.assertEqual(
                     recovered.workflowState(workflow_id)["head_action_status"], ActionStatus.ACTIVE
@@ -152,7 +152,7 @@ class ComputeResourceSchedulingTests(unittest.TestCase):
         self.resource_status.side_effect = AssertionError("availability check must be skipped")
         recovered = self._new_workflow_data()
         advanceWorkers(recovered)
-        recovered.submitSchedulingActions()
+        recovered._submitSchedulingActions()
         self.resource_status.assert_not_called()
         self.assertEqual(self.submit.call_count, 1)
         self.assertEqual(recovered.workflowState(workflow_id)["head_action_status"], ActionStatus.ACTIVE)
@@ -168,13 +168,13 @@ class ComputeResourceSchedulingTests(unittest.TestCase):
 
         self.resource_status.return_value = False
         advanceWorkers(workflow_data)
-        workflow_data.submitSchedulingActions()
+        workflow_data._submitSchedulingActions()
         self.assertEqual(workflow_data.workflowState(workflow_id)["head_action_status"], ActionStatus.SCHEDULING)
         self.assertEqual(self.submit.call_count, 1)
 
         self.resource_status.return_value = True
         advanceWorkers(workflow_data)
-        workflow_data.submitSchedulingActions()
+        workflow_data._submitSchedulingActions()
         self.assertEqual(workflow_data.workflowState(workflow_id)["head_action_status"], ActionStatus.FAILED)
         self.assertEqual(self.submit.call_count, 1)
 
@@ -195,7 +195,7 @@ class ComputeResourceSchedulingTests(unittest.TestCase):
         self.resource_status.return_value = False
         recovered = self._new_workflow_data()
         advanceWorkers(recovered)
-        recovered.submitSchedulingActions()
+        recovered._submitSchedulingActions()
         self.assertEqual(recovered.workflowState(workflow_id)["head_action_status"], ActionStatus.SCHEDULING)
         with recovered.conn as conn:
             self.assertEqual(
@@ -205,7 +205,7 @@ class ComputeResourceSchedulingTests(unittest.TestCase):
 
         self.resource_status.return_value = True
         advanceWorkers(recovered)
-        recovered.submitSchedulingActions()
+        recovered._submitSchedulingActions()
         self.assertEqual(self.submit.call_count, 1)
         self.assertEqual(recovered.workflowState(workflow_id)["head_action_status"], ActionStatus.ACTIVE)
 

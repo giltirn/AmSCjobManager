@@ -81,7 +81,7 @@ raise errors to their callers.
 For manual starts, use `workflows.startWorkflows([workflow_id, ...])` under the lock. An
 explicit list starts eligible heads without applying the automatic concurrency
 selection. Applications can also use WorkflowData without a background manager and
-call `startWorkflows()` and `progressActiveState()` themselves.
+step it by calling `progress()`, which also fills available automatic slots.
 
 ## Workflow and action states
 
@@ -163,7 +163,7 @@ with manager as workflows:
 ```
 
 The workflow record remains in the database. Every affected workflow first enters
-`CANCELING`, with its action rows unchanged. `WorkflowData.performPendingCancellations()` cancels pending stages
+`CANCELING`, with its action rows unchanged. `WorkflowData._performPendingCancellations()` cancels pending stages
 locally, preserves completed/failed history, and delegates executing heads to their
 action managers. Those heads enter `CANCELING` before remote cancellation. Once
 resolved, the workflow becomes `CANCELED`. Subsequent passes retry unfinished
@@ -199,7 +199,7 @@ terminal, reconciliation avoids another cancel request.
 Cancellation always stops executing work in the affected workflows. It does not
 delete prior action records, remove files, or undo completed operations.
 On reopening the database, workflow cancellation is
-processed by `performPendingCancellations()` before ordinary execution workers are
+processed by `_performPendingCancellations()` before ordinary execution workers are
 restored. An externally canceled head follows the same path to cancel its remaining
 queued stages.
 
@@ -449,7 +449,7 @@ a new manager after shutdown or process failure, not a pause/resume feature for 
 workers progress independently; repeated start/resume calls reuse live workers.
 
 After a process crash, workers and questions are gone. WorkflowData construction
-calls `resumeActions` once to restore supervisors for current unfinished workflow
+calls `_resumeActions` once to restore supervisors for current unfinished workflow
 heads, including already ACTIVE jobs; historical abandoned records are not restarted. API sequences replay the
 unfinished operation. Submission recovery discovers accepted work by its stable
 name before retrying. Cancellation retains its intent and remote ID and checks

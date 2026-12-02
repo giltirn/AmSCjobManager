@@ -351,7 +351,7 @@ transactions through WorkflowData's shared `LockedConnection` context manager.
 Use `with self.conn as conn:` for every SQL operation and fetch results before
 leaving the block. It yields a normal SQLite connection; neither connections
 nor cursors require SQL-method wrappers. Never hold its lock across API I/O or
-user input. WorkflowData construction calls `resumeActions` after its tables and head
+user input. WorkflowData construction calls `_resumeActions` after its tables and head
 view are initialized, restoring workers for current unfinished heads,
 including ACTIVE actions. Workflow starting/progression does not trigger this
 recovery pass. WorkflowManager is single-use; neither shutdown nor failure can be

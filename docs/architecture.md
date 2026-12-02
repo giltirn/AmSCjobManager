@@ -138,7 +138,7 @@ dependency in a later stage. The complete cascade is recorded atomically
 before remote cancellation. Intent recording changes only workflow records;
 reconciliation handles pending heads locally, preserves terminal action history,
 and delegates executing heads to their action managers. Constructor recovery calls
-the same `WorkflowData.performPendingCancellations()` method before restoring ordinary
+the same `WorkflowData._performPendingCancellations()` method before restoring ordinary
 ACTIVE execution workers.
 The cancellation check follows prerequisite chains, so a waiting action cannot count its
 own future output or a circular fallback as an alternative after a producer is

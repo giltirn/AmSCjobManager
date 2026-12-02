@@ -145,7 +145,7 @@ class WorkflowData:
         # Only current unfinished heads recover execution workers. Queued action
         # records already have permanent IDs, but must not start during recovery.
         try:
-            self.resumeActions()
+            self._resumeActions()
         except BaseException:
             self.stopWorkers()
             self.conn.close()
@@ -262,7 +262,7 @@ class WorkflowData:
             try:
                 states = workflows.listWorkflows(args.workflow_id, statuses, cancellation_reason=args.cancellation_reason)
                 if args.refresh:
-                    workflows.progressActiveActions(force_poll=True)
+                    workflows._progressActiveActions(force_poll=True)
                     states = workflows.listWorkflows(args.workflow_id, statuses, cancellation_reason=args.cancellation_reason)
             except ValueError as exc:
                 raise FunctionError('workflow_not_found', str(exc)) from exc
@@ -818,9 +818,9 @@ class WorkflowData:
         self._maybeSimulateCrash('workflow_cancellation_cascade_persisted')
         if canceling:
             self._maybeSimulateCrash('workflow_head_canceling_persisted')
-            self.performPendingCancellations(canceling, raise_errors=True)
+            self._performPendingCancellations(canceling, raise_errors=True)
 
-    def performPendingCancellations(self, workflow_ids=None, *, raise_errors=False):
+    def _performPendingCancellations(self, workflow_ids=None, *, raise_errors=False):
         """Perform pending workflow cancellations locally or through their action managers.
 
         workflow_ids (list[int] | None) restricts positive workflow IDs; None selects
@@ -1104,7 +1104,7 @@ class WorkflowData:
         """
         state = self.workflowState(workflow_id)
         if force_poll:
-            self.progressActiveActions(force_poll=True) #TODO: do we really want this query to force a polling of every action?
+            self._progressActiveActions(force_poll=True) #TODO: do we really want this query to force a polling of every action?
             state = self.workflowState(workflow_id)
         action_status = state['head_action_status']
         if not return_api_status:
@@ -1175,7 +1175,7 @@ class WorkflowData:
             if observed_cancellation:
                 self._recordCancellationIntents(conn, list(observed_cancellation))
 
-    def progressWorkflows(self, condition: Tuple[str, list | None], *, max_starts: int | None = None):
+    def _progressWorkflows(self, condition: Tuple[str, list | None], *, max_starts: int | None = None):
         """Start or advance selected sequential workflows using their stored actions.
 
         condition is ('COMPLETE', None) to advance completed heads, or
@@ -1260,33 +1260,18 @@ class WorkflowData:
         self._maybeSimulateCrash('action_state_persisted_before_workflow_head_update')
         self._recordActionStatuses(updates, ActionStatus.SCHEDULING)
 
-    def startWorkflows(self, workflow_ids: list | None = None):
-        """Start dependency-ready pending workflows or automatically fill capacity.
+    def startWorkflows(self, workflow_ids: list[int]) -> None:
+        """Start or advance selected workflows on request.
 
-        workflow_ids (list[int] | None) contains workflow database IDs. None considers
-        all pending workflows in ID order, counting only eligible starts toward
-        max_workflows_active. An explicit list bypasses that cap but still checks
-        dependencies. Return None. Recover scheduling heads first; blocked work
-        cannot hide ready workflows behind the automatic scheduling limit.
+        workflow_ids (list[int]) contains workflow database IDs. An empty list
+        does nothing. Eligible heads must satisfy their dependencies. These
+        explicit starts bypass max_workflows_active. Return None without
+        waiting for the actions to finish.
         """
-        self.submitSchedulingActions()
-        if workflow_ids is None:
-            with self.conn as conn:
-                count = conn.execute('SELECT COUNT(*) FROM workflows WHERE workflow_status IN (?, ?)',
-                                     (ActionStatus.ACTIVE.name, ActionStatus.CANCELING.name)).fetchone()[0]
-            self.progressWorkflows(('PENDING', None), max_starts=max(0, self.max_workflows_active - count))
-        elif workflow_ids:
-            self.progressWorkflows(('VALID_IN', workflow_ids))
+        if workflow_ids:
+            self._progressWorkflows(('VALID_IN', workflow_ids))
 
-    def progressActiveWorkflows(self):
-        """Advance successfully completed heads to their next stage or workflow completion.
-
-        Take no arguments; return None. Earlier action rows and their completion
-        statuses remain available after the head advances.
-        """
-        self.progressWorkflows(('COMPLETE', None))
-
-    def submitSchedulingActions(self):
+    def _submitSchedulingActions(self):
         """Complete missing scheduling handoffs and copy accepted managers' recorded statuses.
 
         Take no arguments; return None without waiting for API work. A missing
@@ -1316,18 +1301,17 @@ class WorkflowData:
             updates.append((status.name, int(time.time()), action_id))
         self._recordActionStatuses(updates, ActionStatus.SCHEDULING)
 
-    def progressActiveActions(self, force_poll=False):
+    def _progressActiveActions(self, force_poll: bool = False) -> None:
         """Copy live-action statuses recorded independently by their action managers.
 
         force_poll (bool, default False) requests earlier supervisor API polls
-        without waiting. Return dict[int, ActionStatus] mapping changed workflow
-        IDs to their new head statuses. Log read failures and retain cached state.
+        without waiting. Record changed head statuses and return None. Log
+        read failures and retain cached state.
         """
         with self.conn as conn:
             workflows = conn.execute('SELECT * FROM workflow_heads WHERE head_action_status IN '
                                 "(SELECT action_status FROM action_status_groups WHERE group_name = 'LIVE') "
                                 'AND workflow_status = ?', (ActionStatus.ACTIVE.name,)).fetchall()
-        updates = {}
         recorded = []
         for workflow in workflows:
             manager = self.action_man[ActionClass[workflow['head_action_class']]]
@@ -1339,24 +1323,31 @@ class WorkflowData:
                 wfmanLog(f"Could not poll action {workflow['head_action_id']} for workflow {workflow['workflow_id']}: {exc}")
                 continue
             if status.name != workflow['head_action_status']:
-                updates[workflow['workflow_id']] = status
                 recorded.append((status.name, int(time.time()), workflow['head_action_id']))
                 wfmanLog(f"Progressed workflow {workflow['workflow_id']} action {workflow['head_action_type']} to {status.name}")
         self._recordActionStatuses(recorded, ActionStatusGroup.LIVE.value)
-        return updates
 
-    def progressActiveState(self, force_poll=False):
-        """Observe action managers and advance completed workflow stages.
+    def progress(self, force_poll: bool = False) -> None:
+        """Advance workflows and use available capacity to start pending work.
 
-        force_poll (bool, default False) requests earlier polls without waiting.
-        Return None. Existing workers progress independently of these calls.
+        force_poll (bool, default False) requests earlier provider polls without
+        waiting. Return None after processing outstanding handoffs, recording
+        observed statuses, and starting dependency-ready work within
+        max_workflows_active. Existing workers progress independently.
         """
-        self.submitSchedulingActions()
-        self.progressActiveActions(force_poll=force_poll)
-        self.performPendingCancellations()
+        self._submitSchedulingActions()
+        self._progressActiveActions(force_poll=force_poll)
+        self._performPendingCancellations()
         with self.conn as conn:
             self._restoreDependencyCanceledWorkflows(conn)
-        self.progressActiveWorkflows()
+
+        # Advance completed heads to the next stage or finish their workflows.
+        self._progressWorkflows(('COMPLETE', None))
+
+        # Count capacity after recording completions and cancellations so
+        # workflows that finished in this pass free their slots immediately.
+        active_count = self.countWorkflowsWithStatus([ActionStatus.ACTIVE, ActionStatus.CANCELING])
+        self._progressWorkflows(('PENDING', None), max_starts=max(0, self.max_workflows_active - active_count))
 
     def countWorkflowsWithStatus(self, statuses: ActionStatus | list[ActionStatus]):
         """Count workflows matching any supplied persisted overall status.
@@ -1382,7 +1373,7 @@ class WorkflowData:
         for manager in self.action_man.values():
             manager.stopWorkers()
 
-    def resumeActions(self) -> None:
+    def _resumeActions(self) -> None:
         """Recover workflow cancellations before restoring ordinary execution supervision.
 
         Take no arguments; return None. CANCELING workflows use the same WorkflowData
@@ -1403,7 +1394,7 @@ class WorkflowData:
             if manager.hasAction(action_id) and manager.queryRecordedStatus(action_id)[0] == ActionStatus.CANCELING:
                 manager.cancelOrResumeCancelingAction(action_id,
                     recovery=(_unser(workflow['action_details']), workflow['workflow_id']))
-        self.performPendingCancellations()
+        self._performPendingCancellations()
         with self.conn as conn:
             self._restoreDependencyCanceledWorkflows(conn)
             workflows = conn.execute('SELECT * FROM workflow_heads WHERE workflow_status = ? AND '

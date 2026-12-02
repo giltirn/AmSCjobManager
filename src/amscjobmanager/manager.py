@@ -115,8 +115,7 @@ class WorkflowManager:
                     if self._stop.is_set():
                         break
                     try:
-                        self.workflow_data.startWorkflows()
-                        self.workflow_data.progressActiveState()
+                        self.workflow_data.progress()
                     except BaseException:
                         # Mark failure before unlocking so a waiting request
                         # cannot mistake the exiting thread for a healthy one.

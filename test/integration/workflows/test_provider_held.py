@@ -96,17 +96,17 @@ class ProviderHeldTests(unittest.TestCase):
                 self.assertEqual(len(manager.getLiveActions()), 1)
                 for _ in range(2):
                     advanceWorkers(workflows)
-                    workflows.progressActiveState(force_poll=True)
+                    workflows.progress(force_poll=True)
                 self.assertFalse(output.exists())
                 self.status[action_class].return_value = 'active' if action_class == ActionClass.COMPUTE else 'ACTIVE'
                 advanceWorkers(workflows)
-                workflows.progressActiveState(force_poll=True)
+                workflows.progress(force_poll=True)
                 self.assertEqual(workflows.headActionStatus(workflow_id), ActionStatus.ACTIVE)
                 self.status[action_class].return_value = 'completed' if action_class == ActionClass.COMPUTE else 'SUCCEEDED'
                 advanceWorkers(workflows)
-                workflows.progressActiveState(force_poll=True)
+                workflows.progress(force_poll=True)
                 advanceWorkers(workflows)
-                workflows.progressActiveState()
+                workflows.progress()
                 self.assertEqual(workflows.workflowStatus(workflow_id), ActionStatus.COMPLETED)
                 self.assertEqual(output.read_text(), 'done')
                 self.submit[action_class].assert_called_once()
@@ -123,17 +123,17 @@ class ProviderHeldTests(unittest.TestCase):
                 workflows.startWorkflows([workflow_id])
                 self.status[action_class].return_value = 'held' if action_class == ActionClass.COMPUTE else 'INACTIVE'
                 advanceWorkers(workflows)
-                workflows.progressActiveState(force_poll=True)
+                workflows.progress(force_poll=True)
                 self.assertEqual(workflows.headActionStatus(workflow_id), ActionStatus.PROVIDER_HELD)
                 self.status[action_class].side_effect = RuntimeError('temporary polling outage')
                 advanceWorkers(workflows)
-                workflows.progressActiveState(force_poll=True)
+                workflows.progress(force_poll=True)
                 self.assertEqual(workflows.headActionStatus(workflow_id), ActionStatus.PROVIDER_HELD)
                 self.assertEqual(workflows.workflowStatus(workflow_id), ActionStatus.ACTIVE)
                 self.status[action_class].side_effect = None
                 self.status[action_class].return_value = 'failed' if action_class == ActionClass.COMPUTE else 'FAILED'
                 advanceWorkers(workflows)
-                workflows.progressActiveState(force_poll=True)
+                workflows.progress(force_poll=True)
                 self.assertEqual(workflows.workflowStatus(workflow_id), ActionStatus.FAILED)
 
     def test_held_jobs_are_cancellable_and_failed_transfers_need_no_remote_cancel(self):
@@ -182,7 +182,7 @@ class ProviderHeldTests(unittest.TestCase):
                 workflows.conn.close()
                 recovered = self._newWorkflows(filename=filename)
                 advanceWorkers(recovered)
-                recovered.progressActiveState()
+                recovered.progress()
                 self.assertEqual(recovered.workflowStatus(workflow_id), ActionStatus.CANCELED)
                 self.cancel[action_class].assert_called_once()
                 self.submit[action_class].assert_called_once()
@@ -214,7 +214,7 @@ class ProviderHeldTests(unittest.TestCase):
                 manager.updateStatuses()
                 self._waitUntil(lambda: manager.queryRecordedStatus(action_id)[0] == ActionStatus.COMPLETED)
                 advanceWorkers(recovered)
-                recovered.progressActiveState()
+                recovered.progress()
                 self.assertEqual(recovered.workflowStatus(workflow_id), ActionStatus.COMPLETED)
                 self.submit[action_class].assert_called_once()
                 recovered.stopWorkers()
@@ -242,7 +242,7 @@ class ProviderHeldTests(unittest.TestCase):
                 self.status[ActionClass.COMPUTE].return_value = 'completed'
                 manager.updateStatuses()
         advanceWorkers(workflows)
-        workflows.progressActiveState()
+        workflows.progress()
         self.assertEqual(workflows.workflowStatus(workflow_id), ActionStatus.COMPLETED)
         self.submit[ActionClass.COMPUTE].assert_called_once()
 

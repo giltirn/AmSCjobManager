@@ -122,8 +122,8 @@ class WorkflowDependencyGroupTests(unittest.TestCase):
                          (ActionStatus.COMPLETED.name, root))
             before = list(conn.iterdump())
         with patch.object(self.workflows, 'getManager', side_effect=AssertionError('Action manager queried')), \
-             patch.object(self.workflows, 'progressActiveState', side_effect=AssertionError('Workflow progressed')), \
-             patch.object(self.workflows, 'progressActiveActions', side_effect=AssertionError('Polling requested')):
+             patch.object(self.workflows, 'progress', side_effect=AssertionError('Workflow progressed')), \
+             patch.object(self.workflows, '_progressActiveActions', side_effect=AssertionError('Polling requested')):
             group = self.workflows.listWorkflowDependencyGroups()[0]
         self.assertEqual([row['workflow_id'] for row in group], [root, *descendants])
         self.assertEqual([row['workflow_status'] for row in group[1:]], list(states))

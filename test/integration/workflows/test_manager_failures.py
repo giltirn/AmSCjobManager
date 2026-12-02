@@ -46,7 +46,7 @@ class ManagerFailureTests(unittest.TestCase):
     def test_background_failure_releases_lock_and_logs_reason(self):
         """Crash submission/progression while the real worker holds the manager lock.
 
-        Replace each progression entry point in turn with a failing API call,
+        Replace the workflow step with a failing call,
         start the actual background thread, and wait with a deadline for exit.
         Verify failed health, the original error in wfmanLog, and successful
         acquisition of the lock. No workflows or remote jobs are submitted.
@@ -58,24 +58,22 @@ class ManagerFailureTests(unittest.TestCase):
         Returns:
             None: Checks report failures through unittest assertions.
         """
-        for operation in ('startWorkflows', 'progressActiveState'):
-            with self.subTest(operation=operation):
-                manager = WorkflowManager(max_workflows_active=0)
-                try:
-                    with patch.object(manager.workflow_data, operation, side_effect=RuntimeError('unexpected worker failure')), \
-                         patch('amscjobmanager.manager.wfmanLog') as log:
-                        manager.start()
-                        manager._thread.join(timeout=3)
-                        self.assertFalse(manager._thread.is_alive())
-                        self.assertFalse(manager.isAlive())
-                        self.assertTrue(manager._lock.acquire(timeout=1), 'Failed worker retained its lock')
-                        manager._lock.release()
-                        log.assert_called_once()
-                        self.assertIn('RuntimeError: unexpected worker failure', log.call_args.args[0])
-                        with self.assertRaisesRegex(RuntimeError, 'cannot be restarted'):
-                            manager.start()
-                finally:
-                    manager.stop(wait_until_done=False, close_database=True)
+        manager = WorkflowManager(max_workflows_active=0)
+        try:
+            with patch.object(manager.workflow_data, 'progress', side_effect=RuntimeError('unexpected worker failure')), \
+                 patch('amscjobmanager.manager.wfmanLog') as log:
+                manager.start()
+                manager._thread.join(timeout=3)
+                self.assertFalse(manager._thread.is_alive())
+                self.assertFalse(manager.isAlive())
+                self.assertTrue(manager._lock.acquire(timeout=1), 'Failed worker retained its lock')
+                manager._lock.release()
+                log.assert_called_once()
+                self.assertIn('RuntimeError: unexpected worker failure', log.call_args.args[0])
+                with self.assertRaisesRegex(RuntimeError, 'cannot be restarted'):
+                    manager.start()
+        finally:
+            manager.stop(wait_until_done=False, close_database=True)
 
     def test_storage_failure_in_worker_stops_manager_and_recovers_durable_intent(self):
         """Fail a real worker checkpoint using SQLite query_only.
@@ -219,7 +217,7 @@ class ManagerFailureTests(unittest.TestCase):
                 machine='local', executable='/bin/true', arguments=[], account='', queue='', time='60',
                 rundir='/tmp', nodes=1, ranks_per_node=1, gpus_per_rank=0,
             )))
-            with patch.object(manager.workflow_data, 'startWorkflows', side_effect=RuntimeError('worker stopped')), \
+            with patch.object(manager.workflow_data, 'progress', side_effect=RuntimeError('worker stopped')), \
                  patch('amscjobmanager.manager.wfmanLog'):
                 manager.start()
                 manager._thread.join(timeout=3)

@@ -69,7 +69,7 @@ class WorkerRecoveryTests(unittest.TestCase):
             if time.monotonic() >= deadline:
                 self.fail('Worker recovery condition timed out')
             if workflows is not None:
-                workflows.progressActiveState()
+                workflows.progress()
             time.sleep(.005)
 
     def test_three_worker_failures_suspend_without_failing_workflow_and_explicit_retry_recovers(self):
@@ -85,7 +85,7 @@ class WorkerRecoveryTests(unittest.TestCase):
             self.waitFor(lambda: manager.getActionDetails(1).execution.worker_recovery_suspended)
             self.waitFor(lambda: not manager._action_workers)
             for _ in range(5):
-                self.workflows.progressActiveState()
+                self.workflows.progress()
             self.assertEqual(execute.call_count, 3)
             self.assertEqual(self.workflows.workflowStatus(workflow_id), ActionStatus.ACTIVE)
             self.assertEqual(self.workflows.headActionStatus(workflow_id), ActionStatus.SCHEDULING)
@@ -314,7 +314,7 @@ class WorkerRecoveryTests(unittest.TestCase):
                 self.waitFor(lambda: manager.queryRecordedStatus(action_id)[0] == ActionStatus.COMPLETED)
                 self.waitFor(lambda: action_id not in manager._action_workers)
                 self.assertEqual(manager.getActionDetails(action_id).execution.consecutive_worker_failures, 0)
-                self.workflows.progressActiveState()
+                self.workflows.progress()
                 self.assertEqual(self.workflows.workflowStatus(workflow_id), ActionStatus.COMPLETED)
 
     def test_cancellation_worker_failures_suspend_and_explicit_retry_finishes_cancellation(self):
@@ -419,7 +419,7 @@ class WorkerRecoveryTests(unittest.TestCase):
             record.assert_not_called()
         self.submit.assert_called_once()
         with self.assertRaises(DatabaseFailed):
-            self.workflows.progressActiveState()
+            self.workflows.progress()
         self.workflows.stopWorkers()
         self.workflows.conn.close()
         with closing(sqlite3.connect(self.path)) as conn:
@@ -550,7 +550,7 @@ class WorkerRecoveryTests(unittest.TestCase):
             self.waitFor(lambda: manager.getActionDetails(1).execution.worker_recovery_suspended)
             self.waitFor(lambda: not manager._action_workers)
             for _ in range(3):
-                self.workflows.progressActiveState()
+                self.workflows.progress()
             self.assertEqual(failures, [1, 1, 1])
         self.assertEqual(manager.queryRecordedStatus(1)[0], ActionStatus.CANCELING)
         self.cancel.assert_not_called()
@@ -668,17 +668,17 @@ class WorkerRecoveryTests(unittest.TestCase):
         with patch.object(type(self.action), 'queryResourceStatus', return_value=False):
             self.workflows.startWorkflows([workflow_id])
             with patch.object(manager, 'startOrResumeAction', side_effect=AssertionError('unexpected maintenance')) as start:
-                self.workflows.submitSchedulingActions()
+                self.workflows._submitSchedulingActions()
                 start.assert_not_called()
         self.waitFor(lambda: manager.queryRecordedStatus(1)[0] == ActionStatus.ACTIVE)
         with patch.object(manager, 'startOrResumeAction', side_effect=AssertionError('unexpected maintenance')) as start:
-            self.workflows.progressActiveActions()
+            self.workflows._progressActiveActions()
             start.assert_not_called()
         with patch('amscjobmanager.compute_action_manager.cancelJob', side_effect=pause_cancel):
             self.workflows.cancelWorkflow(workflow_id)
             self.assertTrue(entered.wait(2))
             with patch.object(manager, 'cancelOrResumeCancelingAction', side_effect=AssertionError('unexpected maintenance')) as cancel:
-                self.workflows.performPendingCancellations()
+                self.workflows._performPendingCancellations()
                 cancel.assert_not_called()
             release.set()
             self.waitFor(lambda: manager.queryRecordedStatus(1)[0] == ActionStatus.CANCELED)
@@ -775,7 +775,7 @@ class WorkerRecoveryTests(unittest.TestCase):
         self.assertFalse(manager.hasAction(1))
         with patch('amscjobmanager.workers.Thread.start', side_effect=RuntimeError('cannot create thread')):
             with self.assertRaisesRegex(RuntimeError, 'cannot create thread'):
-                self.workflows.submitSchedulingActions()
+                self.workflows._submitSchedulingActions()
         self.assertTrue(manager.hasAction(1))
         self.assertFalse(manager._action_workers)
         self.submit.assert_not_called()

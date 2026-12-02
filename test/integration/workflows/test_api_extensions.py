@@ -243,7 +243,7 @@ class APIExtensionTests(unittest.TestCase):
                 deadline = time.monotonic() + 5
                 while workflows.headActionStatus(workflow_id) != ActionStatus.COMPLETED and time.monotonic() < deadline:
                     advanceWorkers(workflows)
-                    workflows.progressActiveState()
+                    workflows.progress()
                     time.sleep(.01)
                 self.assertEqual(workflows.headActionStatus(workflow_id), ActionStatus.COMPLETED)
                 self.assertEqual(OBSERVED[-1][:2], (workflow_id, os.getpid()))
@@ -273,7 +273,7 @@ class APIExtensionTests(unittest.TestCase):
                 recovered = WorkflowData(database, _test_action_manager_factories=factories)
                 try:
                     advanceWorkers(recovered)
-                    recovered.submitSchedulingActions()
+                    recovered._submitSchedulingActions()
                     self.assertEqual(first.read_text(), 'checkpoint preserved')
                     self.assertEqual(second.read_text(), 'captured')
                     self.assertEqual(recovered.headActionStatus(workflow_id), ActionStatus.COMPLETED)
@@ -293,16 +293,16 @@ class APIExtensionTests(unittest.TestCase):
                 advanceWorkers(workflows)
                 workflows.startWorkflows([consumer, first])
                 advanceWorkers(workflows)
-                workflows.progressActiveState()
+                workflows.progress()
                 self.assertEqual(workflows.workflowStatus(consumer), ActionStatus.PENDING)
                 advanceWorkers(workflows)
                 workflows.startWorkflows([second])
                 advanceWorkers(workflows)
-                workflows.progressActiveState()
+                workflows.progress()
                 advanceWorkers(workflows)
                 workflows.startWorkflows([consumer])
                 advanceWorkers(workflows)
-                workflows.progressActiveState()
+                workflows.progress()
                 self.assertEqual(workflows.workflowStatus(consumer), ActionStatus.FAILED)
                 self.assertFalse(Path(output).exists())
             finally:

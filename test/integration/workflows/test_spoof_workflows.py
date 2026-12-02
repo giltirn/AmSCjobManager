@@ -115,7 +115,7 @@ class SpoofWorkflowTests(unittest.TestCase):
             if self.workflow_data.workflowStatus(workflow_id) == ActionStatus.COMPLETED:
                 break
             advanceWorkers(self.workflow_data)
-            self.workflow_data.progressActiveState(force_poll=True)
+            self.workflow_data.progress(force_poll=True)
         else:
             self.fail("Workflow did not complete within one progression pass per action")
         return workflow_id
@@ -203,7 +203,7 @@ class SpoofWorkflowTests(unittest.TestCase):
         advanceWorkers(self.workflow_data)
         self.workflow_data.startWorkflows([workflow_id])
         advanceWorkers(self.workflow_data)
-        self.workflow_data.progressActiveState(force_poll=True)
+        self.workflow_data.progress(force_poll=True)
         self.assertEqual(spoof_api.getSpoofActionHistory(), [])
 
     def test_canceled_active_workflow_is_retained_and_does_not_advance(self):
@@ -224,7 +224,7 @@ class SpoofWorkflowTests(unittest.TestCase):
             ActionStatus.CANCELED,
         )
         advanceWorkers(self.workflow_data)
-        self.workflow_data.progressActiveState(force_poll=True)
+        self.workflow_data.progress(force_poll=True)
         self.assertEqual(
             [event["event"] for event in spoof_api.getSpoofActionHistory()],
             ["submitted", "canceled"],

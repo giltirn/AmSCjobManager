@@ -225,7 +225,7 @@ class ComputeActionQueryTests(unittest.TestCase):
         state = self.workflows.workflowState(workflow)
         with patch.object(self.computes, '_queryStatusInternal', side_effect=AssertionError('Inspection polled')), \
              patch.object(self.computes, '_reconcileScheduledAction', side_effect=AssertionError('Inspection submitted')), \
-             patch.object(self.workflows, 'progressActiveState', side_effect=AssertionError('Inspection progressed')):
+             patch.object(self.workflows, 'progress', side_effect=AssertionError('Inspection progressed')):
             result = self.computes.listActiveAndPastComputeActions(ComputeActionFilter(action_id=action_id))
             info = self.computes.getActionSummary(action_id)
         self.assertEqual(result.result[0].api_status, 'queued')

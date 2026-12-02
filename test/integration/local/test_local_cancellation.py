@@ -289,7 +289,7 @@ class LocalCancellationTests(unittest.TestCase):
             # Advance the deterministic cancellation worker, then let WorkflowData
             # copy its recorded result without commanding another cancellation.
             advanceWorkers(workflows)
-            workflows.performPendingCancellations()
+            workflows._performPendingCancellations()
             self.assertEqual(workflows.workflowState(workflow_id)["head_action_status"], ActionStatus.CANCELED)
             self.assertEqual(local_api.getJobState(jobid), "canceled")
             with workflows.conn as conn:

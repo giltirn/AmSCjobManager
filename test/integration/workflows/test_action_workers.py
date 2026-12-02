@@ -63,7 +63,7 @@ class ActionWorkerTests(unittest.TestCase):
         while not condition():
             if time.monotonic() >= deadline:
                 self.fail('Workflow did not reach the expected state')
-            workflows.progressActiveState(force_poll=True)
+            workflows.progress(force_poll=True)
             time.sleep(.005)
 
     def test_clearing_worker_interrupt_preserves_shutdown_request(self):
@@ -120,7 +120,7 @@ class ActionWorkerTests(unittest.TestCase):
             self.assertEqual(manager.waitForAction(action_id, check_freq=.005), ActionStatus.COMPLETED)
             self.assertEqual((first.read_text(), second.read_text()), ('1', '2'))
             self.assertEqual(manager.getActionSummary(action_id).execution.next_operation, 2)
-            workflows.progressActiveState()
+            workflows.progress()
             self.assertEqual(workflows.workflowStatus(workflow_id), ActionStatus.COMPLETED)
         finally:
             workflows.stopWorkers()
@@ -157,7 +157,7 @@ class ActionWorkerTests(unittest.TestCase):
                 self.assertEqual(poll.call_count, 3)
                 self.assertEqual(manager.queryRecordedStatus(action_id),
                                  (ActionStatus.COMPLETED, 'completed'))
-                workflows.progressActiveState()
+                workflows.progress()
                 self.assertEqual(workflows.workflowStatus(workflow_id), ActionStatus.COMPLETED)
         finally:
             workflows.stopWorkers()
@@ -186,7 +186,7 @@ class ActionWorkerTests(unittest.TestCase):
                     time.sleep(.005)
                 for _ in range(25):
                     self.assertEqual(manager.queryRecordedStatus(action_id), (ActionStatus.ACTIVE, 'active'))
-                workflows.progressActiveState()
+                workflows.progress()
                 self.assertEqual(poll.call_count, 1)
                 self.assertEqual(manager.poll_freq, 3600)
 
@@ -207,7 +207,7 @@ class ActionWorkerTests(unittest.TestCase):
         without resubmission, while leaving the pending workflow untouched.
         """
         database = self.root / 'constructor-recovery.sqlite'
-        workflows = WorkflowData(database, poll_freq=.01)
+        workflows = WorkflowData(database, max_workflows_active=0, poll_freq=.01)
         action = ExecuteJobComputeAction('local', '', '', '60', '/bin/true', [], 1, 0, rundir=str(self.root), nodes=1)
         try:
             with patch('amscjobmanager.compute_actions.executeJob', return_value='remote-1'), \
@@ -266,7 +266,7 @@ class ActionWorkerTests(unittest.TestCase):
             with patch.object(ExecuteJobComputeAction, 'initiateAction') as submit, \
                  patch('amscjobmanager.compute_action_manager.findJobByName') as find:
                 recovered = WorkflowData(database, poll_freq=.01)
-                recovered.progressActiveState()
+                recovered.progress()
                 self.assertEqual(recovered.workflowStatus(workflow_id), ActionStatus.CANCELED)
                 self.assertEqual(recovered.action_man[ActionClass.COMPUTE]._action_workers, {})
                 submit.assert_not_called()
@@ -329,7 +329,7 @@ class ActionWorkerTests(unittest.TestCase):
             with patch.object(manager_logging, 'api_query_user_func', self._ask), patch.object(WriteFile, 'execute', execute):
                 waiting = workflows.enqueueWorkflow(APIAction([WriteFile('local', str(blocked), 'done')]))
                 other = workflows.enqueueWorkflow(APIAction([WriteFile('local', str(independent), 'done')]))
-                workflows.startWorkflows()
+                workflows.progress()
                 self.assertTrue(self.entered.wait(1))
                 self._progress_until(workflows, lambda: workflows.workflowStatus(other) == ActionStatus.COMPLETED)
                 self.assertEqual(workflows.headActionStatus(waiting), ActionStatus.SCHEDULING)
@@ -363,7 +363,7 @@ class ActionWorkerTests(unittest.TestCase):
                  patch.object(manager_logging, 'api_query_user_func', self._ask):
                 waiting = workflows.enqueueWorkflow(action)
                 other = workflows.enqueueWorkflow(APIAction([WriteFile('local', str(self.root / 'other'), 'done')]))
-                workflows.startWorkflows()
+                workflows.progress()
                 self._progress_until(workflows, self.entered.is_set)
                 self._progress_until(workflows, lambda: workflows.workflowStatus(other) == ActionStatus.COMPLETED)
                 with workflows.conn as conn:
@@ -402,7 +402,7 @@ class ActionWorkerTests(unittest.TestCase):
                 workflows.cancelWorkflow(workflow_id)
                 self.assertTrue(self.entered.wait(1))
                 for _ in range(5):
-                    workflows.progressActiveState()
+                    workflows.progress()
                     time.sleep(.01)
                 self.assertEqual(request.call_count, 1)
                 self.assertEqual(workflows.headActionStatus(workflow_id), ActionStatus.CANCELING)
@@ -453,7 +453,7 @@ class ActionWorkerTests(unittest.TestCase):
                  patch('amscjobmanager.compute_action_manager.getJobState', return_value='active'), \
                  patch('amscjobmanager.compute_action_manager.cancelJob', side_effect=cancel):
                 workflow_id = workflows.enqueueWorkflow(action)
-                workflows.startWorkflows()
+                workflows.progress()
                 self._progress_until(workflows, self.entered.is_set)
                 workflows.cancelWorkflow(workflow_id)
                 self.assertEqual(workflows.workflowStatus(workflow_id), ActionStatus.CANCELING)
@@ -531,12 +531,12 @@ class ActionWorkerTests(unittest.TestCase):
                  patch('amscjobmanager.compute_action_manager.getJobState', side_effect=status), \
                  patch.object(manager_logging, 'api_query_user_func', self._ask):
                 workflow_id = workflows.enqueueWorkflow(action)
-                workflows.startWorkflows()
+                workflows.progress()
                 self._progress_until(workflows, lambda: workflows.headActionStatus(workflow_id) == ActionStatus.ACTIVE)
                 challenge.set()
                 self._progress_until(workflows, self.entered.is_set)
                 other = workflows.enqueueWorkflow(APIAction([WriteFile('local', str(self.root / 'poll-other'), 'done')]))
-                workflows.startWorkflows()
+                workflows.progress()
                 self._progress_until(workflows, lambda: workflows.workflowStatus(other) == ActionStatus.COMPLETED)
                 self.assertEqual(workflows.headActionStatus(workflow_id, return_api_status=True), (ActionStatus.ACTIVE, 'active'))
                 self.assertEqual(poll_questions, ['remote-1'])
@@ -621,7 +621,7 @@ class ActionWorkerTests(unittest.TestCase):
                  patch.object(manager, '_executeAction', wraps=manager._executeAction) as run, \
                  patch.object(manager, '_completeCancellation', wraps=manager._completeCancellation) as finish:
                 workflow_id = workflows.enqueueWorkflow(APIAction([WriteFile('local', str(self.root / 'never'), 'never')]))
-                workflows.startWorkflows()
+                workflows.progress()
                 self.assertTrue(self.entered.wait(1))
                 workflows.cancelWorkflow(workflow_id)
                 self._progress_until(workflows, lambda: workflows.workflowStatus(workflow_id) == ActionStatus.CANCELED)
@@ -674,7 +674,7 @@ class ActionWorkerTests(unittest.TestCase):
                         self.assertEqual(manager.getActionSummary(action_id).execution.next_operation, 1)
                         self.assertEqual(first.read_text(), 'done')
                         self.assertFalse(second.exists())
-                        workflows.progressActiveState()
+                        workflows.progress()
                         self.assertEqual(workflows.workflowStatus(workflow_id), ActionStatus.CANCELED)
                 finally:
                     self.answer.set()
@@ -823,7 +823,7 @@ with patch.object(logging, 'api_query_user_func', ask), patch.object(WriteFile, 
     workflows.enqueueWorkflow(action)
     deadline = time.monotonic() + 5
     try:
-        workflows.startWorkflows()
+        workflows.progress()
         if mode == 'lost-id':
             action_id = workflows.workflowState(1)['head_action_id']
             workflows.action_man[ActionClass.COMPUTE].waitForAction(action_id, check_freq=.005)
@@ -832,7 +832,7 @@ with patch.object(logging, 'api_query_user_func', ask), patch.object(WriteFile, 
                 os._exit(0)
             if (root / 'question').exists():
                 os._exit(0)
-            workflows.progressActiveState(force_poll=True)
+            workflows.progress(force_poll=True)
             time.sleep(.005)
     except SimulatedCrash:
         os._exit(0)

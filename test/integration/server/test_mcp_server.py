@@ -336,7 +336,7 @@ class MCPToolTests(unittest.IsolatedAsyncioTestCase):
         async with Client(server.mcp_server, cache=None) as client:
             response = await asyncio.wait_for(call_mcp(client, 'list_workflows', {}), timeout=3)
             self.assertEqual(response.structured_content['error']['code'], 'server_initializing')
-            with patch.object(manager.workflow_data, 'progressActiveState', side_effect=RuntimeError('injected manager crash')), \
+            with patch.object(manager.workflow_data, 'progress', side_effect=RuntimeError('injected manager crash')), \
                  patch('amscjobmanager.manager.wfmanLog') as log:
                 runtime.start()
                 await asyncio.to_thread(runtime._startup_worker.future.result, 3)
@@ -793,7 +793,7 @@ class MCPToolTests(unittest.IsolatedAsyncioTestCase):
                 broken_action = manager(lambda workflows: workflows.listWorkflowActions(broken_workflow)[0]['action_id'])
                 manager(lambda workflows: workflows.startWorkflows([broken_workflow]))
                 for _ in range(100):
-                    manager(lambda workflows: workflows.progressActiveState())
+                    manager(lambda workflows: workflows.progress())
                     if api_manager.getActionDetails(broken_action).execution.worker_recovery_suspended:
                         break
                     await asyncio.sleep(.01)

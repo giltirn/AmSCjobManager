@@ -84,7 +84,7 @@ class ComputeWalletTests(unittest.TestCase):
         self.now += 10
         self.status = 'failed'
         advanceWorkers(self.workflows)
-        self.workflows.progressActiveState(force_poll=True)
+        self.workflows.progress(force_poll=True)
         balance = self.computes.getWallets('local')['local']['available_node_hours']
         self.assertAlmostEqual(balance, 1 - 20 / 3600)
         # Crash after deleting settled execution/accounting records but before
@@ -124,7 +124,7 @@ class ComputeWalletTests(unittest.TestCase):
         self.computes._recordWorkerFailures(1, [WorkerFailure(phase='execution', timestamp=int(self.now),
             error='RuntimeError: unexpected supervisor failure') for _ in range(3)])
         advanceWorkers(self.workflows)
-        self.workflows.progressActiveState()
+        self.workflows.progress()
         before = self.computes.getWallets('local')
         with self.assertRaisesRegex(ValueError, 'Only FAILED or CANCELED'):
             self.workflows.restartWorkflow(workflow_id)
@@ -145,7 +145,7 @@ class ComputeWalletTests(unittest.TestCase):
         self.workflows.startWorkflows([workflow])
         for _ in range(3):
             advanceWorkers(self.workflows)
-            self.workflows.submitSchedulingActions()
+            self.workflows._submitSchedulingActions()
         self.assertEqual(self.workflows.headActionStatus(workflow, return_api_status=True),
                          (ActionStatus.SCHEDULING, 'INSUFFICIENT_WALLET_BALANCE'))
         with self.workflows.conn as conn:
@@ -158,7 +158,7 @@ class ComputeWalletTests(unittest.TestCase):
                          'INSUFFICIENT_WALLET_BALANCE')
         self.computes.rechargeWallet('local', 1)
         advanceWorkers(self.workflows)
-        self.workflows.submitSchedulingActions()
+        self.workflows._submitSchedulingActions()
         self.assertEqual(self.workflows.headActionStatus(workflow, return_api_status=True), (ActionStatus.ACTIVE, 'queued'))
         self.assertAlmostEqual(self.computes.getWallets('local')['local']['available_node_hours'], 3400 / 3600)
         self.assertEqual(self.submit.call_count, 1)
@@ -237,11 +237,11 @@ class ComputeWalletTests(unittest.TestCase):
         self.now += 2
         self.cancel.side_effect = None
         advanceWorkers(self.workflows)
-        self.workflows.performPendingCancellations()
+        self.workflows._performPendingCancellations()
         self.assertEqual(self.workflows.workflowStatus(workflow), ActionStatus.CANCELED)
         self.assertAlmostEqual(self.computes.getWallets('local')['local']['available_node_hours'], 3576 / 3600)
         advanceWorkers(self.workflows)
-        self.workflows.performPendingCancellations()
+        self.workflows._performPendingCancellations()
         self.assertAlmostEqual(self.computes.getWallets('local')['local']['available_node_hours'], 3576 / 3600)
 
     def test_disabled_wallet_and_later_enable_do_not_charge_existing_work(self):
@@ -286,7 +286,7 @@ class ComputeWalletTests(unittest.TestCase):
         self.computes.setWalletEnabled('local', True)
         self.submit.side_effect = self.submitJob
         advanceWorkers(self.workflows)
-        self.workflows.submitSchedulingActions()
+        self.workflows._submitSchedulingActions()
         advanceWorkers(self.workflows)
         self.workflows.startWorkflows([pending])
         for workflow in (retrying, pending):
@@ -295,7 +295,7 @@ class ComputeWalletTests(unittest.TestCase):
         self.assertEqual(self.submit.call_count, 1)
         self.computes.rechargeWallet('local', 1)
         advanceWorkers(self.workflows)
-        self.workflows.submitSchedulingActions()
+        self.workflows._submitSchedulingActions()
         self.assertEqual(self.submit.call_count, 3)
         self.assertAlmostEqual(self.computes.getWallets()['local']['available_node_hours'], 1 - 400 / 3600)
 
@@ -312,7 +312,7 @@ class ComputeWalletTests(unittest.TestCase):
         self.workflows.startWorkflows([workflow])
         self.computes.setWalletEnabled('local', True)
         advanceWorkers(self.workflows)
-        self.workflows.submitSchedulingActions()
+        self.workflows._submitSchedulingActions()
         self.assertEqual(self.workflows.headActionStatus(workflow), ActionStatus.ACTIVE)
         self.assertEqual(self.submit.call_count, 1)
         self.assertEqual(self.computes.getWallets()['local']['available_node_hours'], 0)
@@ -341,7 +341,7 @@ class ComputeWalletTests(unittest.TestCase):
         self.workflows.startWorkflows([second])
         self.assertAlmostEqual(self.computes.getWallets('local')['local']['available_node_hours'], 3400 / 3600)
         advanceWorkers(self.workflows)
-        self.workflows.submitSchedulingActions()
+        self.workflows._submitSchedulingActions()
         self.assertEqual(self.workflows.workflowStatus(second), ActionStatus.FAILED)
         self.assertAlmostEqual(self.computes.getWallets('local')['local']['available_node_hours'], 1)
 
@@ -365,7 +365,7 @@ class ComputeWalletTests(unittest.TestCase):
                 self.workflows.conn.close()
                 self.workflows = self.openDatabase()
                 advanceWorkers(self.workflows)
-                self.workflows.submitSchedulingActions()
+                self.workflows._submitSchedulingActions()
                 self.assertAlmostEqual(self.computes.getWallets('local')['local']['available_node_hours'], 3400 / 3600)
                 self.assertEqual(self.submit.call_count, 1)
                 self.assertEqual(len(self.remote), 1)
@@ -401,12 +401,12 @@ class ComputeWalletTests(unittest.TestCase):
                         self.workflows.cancelWorkflow(workflow)
                 self.workflows.conn.close()
                 self.workflows = self.openDatabase()
-                self.workflows.progressActiveActions(force_poll=True)
+                self.workflows._progressActiveActions(force_poll=True)
                 advanceWorkers(self.workflows)
-                self.workflows.progressActiveState()
+                self.workflows.progress()
                 self.assertAlmostEqual(self.computes.getWallets('local')['local']['available_node_hours'], 3580 / 3600)
                 advanceWorkers(self.workflows)
-                self.workflows.performPendingCancellations()
+                self.workflows._performPendingCancellations()
                 self.assertAlmostEqual(self.computes.getWallets('local')['local']['available_node_hours'], 3580 / 3600)
 
     def test_uncertain_submission_and_failed_polls_do_not_release_funds(self):
@@ -424,12 +424,12 @@ class ComputeWalletTests(unittest.TestCase):
         self.assertAlmostEqual(self.computes.getWallets('local')['local']['available_node_hours'], 3400 / 3600)
         self.poll.side_effect = RuntimeError('poll unavailable')
         advanceWorkers(self.workflows)
-        self.workflows.submitSchedulingActions()
+        self.workflows._submitSchedulingActions()
         self.assertAlmostEqual(self.computes.getWallets('local')['local']['available_node_hours'], 3400 / 3600)
         self.assertEqual(self.submit.call_count, 1)
         self.poll.side_effect = lambda *args: self.status
         advanceWorkers(self.workflows)
-        self.workflows.submitSchedulingActions()
+        self.workflows._submitSchedulingActions()
         self.assertEqual(self.workflows.headActionStatus(workflow), ActionStatus.ACTIVE)
 
     def test_usage_is_capped_and_local_worker_failure_does_not_refund(self):

@@ -153,7 +153,7 @@ class APIActionTests(unittest.TestCase):
                 recovered = WorkflowData(database)
                 try:
                     advanceWorkers(recovered)
-                    recovered.submitSchedulingActions()
+                    recovered._submitSchedulingActions()
                     self.assertEqual(first.read_text(), 'sentinel' if cursor >= 1 else 'first')
                     self.assertEqual(second.read_text(), 'sentinel' if cursor >= 2 else 'second')
                     self.assertEqual(recovered.headActionStatus(workflow_id), ActionStatus.COMPLETED)
@@ -174,7 +174,7 @@ class APIActionTests(unittest.TestCase):
             advanceWorkers(workflows)
             workflows.startWorkflows([workflow_id])
             advanceWorkers(workflows)
-            workflows.progressActiveState(force_poll=True)
+            workflows.progress(force_poll=True)
             self.assertEqual(workflows.workflowStatus(workflow_id), ActionStatus.FAILED)
             self.assertFalse((self.root / 'third').exists())
             self.assertFalse((self.root / 'next').exists())
@@ -212,7 +212,7 @@ class APIActionTests(unittest.TestCase):
                 recovered = WorkflowData(database)
                 try:
                     advanceWorkers(recovered)
-                    recovered.progressActiveState()
+                    recovered.progress()
                     self.assertEqual(recovered.workflowStatus(workflow_id), ActionStatus.CANCELED)
                     self.assertEqual(target.read_text() if target.exists() else None, 'first' if number else None)
                 finally:
@@ -240,7 +240,7 @@ class APIActionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 manager.cancelOrResumeCancelingAction(999)
             advanceWorkers(workflows)
-            workflows.progressActiveState()
+            workflows.progress()
             self.assertEqual(workflows.workflowStatus(workflow_id), ActionStatus.COMPLETED)
         finally:
             workflows.conn.close()
@@ -303,7 +303,7 @@ class APIActionTests(unittest.TestCase):
         advanceWorkers(workflows)
         workflows.startWorkflows([workflow_id])
         advanceWorkers(workflows)
-        workflows.progressActiveState()
+        workflows.progress()
         self.assertEqual(workflows.workflowStatus(workflow_id), ActionStatus.COMPLETED)
         workflows.conn.close()
         recovered = WorkflowData(self.database)
@@ -347,17 +347,17 @@ class APIActionTests(unittest.TestCase):
                     if time.monotonic() > deadline:
                         self.fail('Local compute did not complete')
                     advanceWorkers(workflows)
-                    workflows.progressActiveState(force_poll=True)
+                    workflows.progress(force_poll=True)
                     time.sleep(.01)
                 self.assertEqual(submit.call_count, 1)
                 self.assertFalse(result.exists())
                 self.assertEqual(workflows.headActionStatus(workflow_id), ActionStatus.ACTIVE)
                 poll.return_value = 'SUCCEEDED'
                 advanceWorkers(workflows)
-                workflows.progressActiveState(force_poll=True)
+                workflows.progress(force_poll=True)
                 self.assertEqual(result.read_text(), '42')
                 advanceWorkers(workflows)
-                workflows.progressActiveState()
+                workflows.progress()
                 self.assertEqual(workflows.workflowStatus(workflow_id), ActionStatus.COMPLETED)
         finally:
             # Reap worker threads before closing the temporary status database.

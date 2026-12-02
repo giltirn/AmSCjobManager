@@ -87,7 +87,7 @@ class WorkflowRestartTests(unittest.TestCase):
         self.workflows.startWorkflows([workflow_id])
         with patch.object(WriteFile, 'execute', side_effect=RuntimeError('temporary quota failure')):
             advanceWorkers(self.workflows)
-            self.workflows.progressActiveState()
+            self.workflows.progress()
         self.assertEqual(self.workflows.workflowStatus(workflow_id), ActionStatus.FAILED)
         prefix.write_text('preserve successful work')
         ids = [row['action_id'] for row in self.workflows.listWorkflowActions(workflow_id)]
@@ -99,7 +99,7 @@ class WorkflowRestartTests(unittest.TestCase):
             advanceWorkers(self.workflows)
             self.workflows.startWorkflows([workflow_id])
             advanceWorkers(self.workflows)
-            self.workflows.progressActiveState()
+            self.workflows.progress()
         self.assertEqual(self.workflows.workflowStatus(workflow_id), ActionStatus.COMPLETED)
         self.assertEqual((prefix.read_text(), output.read_text(), future.read_text()),
                          ('preserve successful work', 'retried', 'new'))
@@ -114,14 +114,14 @@ class WorkflowRestartTests(unittest.TestCase):
         self.workflows.startWorkflows([workflow_id])
         self.harness.status_by_api_key['transfer-1'] = 'FAILED'
         advanceWorkers(self.workflows)
-        self.workflows.progressActiveState(force_poll=True)
+        self.workflows.progress(force_poll=True)
         self.workflows.restartWorkflow(workflow_id, {1: APIAction(producer_key='done')})
         self.assertFalse(self.workflows.getManager(ActionClass.TRANSFER).hasAction(1))
         self.assertEqual(self.workflows.getActionDetails(1).action_class, 'API')
         advanceWorkers(self.workflows)
         self.workflows.startWorkflows([workflow_id])
         advanceWorkers(self.workflows)
-        self.workflows.progressActiveState()
+        self.workflows.progress()
         self.assertEqual(self.workflows.workflowStatus(workflow_id), ActionStatus.COMPLETED)
         self.assertEqual(self.harness.submission_count, 1)
 
@@ -134,7 +134,7 @@ class WorkflowRestartTests(unittest.TestCase):
         with patch.object(DirectAPIActions, '_executeAction', side_effect=RuntimeError('submission interrupted')):
             with self.assertRaises(RuntimeError):
                 advanceWorkers(self.workflows)
-                self.workflows.progressActiveState()
+                self.workflows.progress()
         # Resolve the interrupted fixture through normal workflow cancellation.
         self.workflows.cancelWorkflow(workflow_id)
         before = self.workflows.workflowState(workflow_id)
@@ -188,7 +188,7 @@ class WorkflowRestartTests(unittest.TestCase):
             advanceWorkers(self.workflows)
             self.workflows.startWorkflows([root, other, child, leaf, both, either])
             advanceWorkers(self.workflows)
-            self.workflows.progressActiveState()
+            self.workflows.progress()
         self.assertTrue(all(self.workflows.workflowStatus(wid) == ActionStatus.COMPLETED
                             for wid in (root, other, child, leaf, both, either)))
         self.assertEqual(self.workflows.workflowStatus(manual), ActionStatus.CANCELED)
@@ -201,7 +201,7 @@ class WorkflowRestartTests(unittest.TestCase):
         circular = self.workflows.enqueueWorkflow(APIAction(depends_on='root', producer_key='root'))
         self.workflows.cancelWorkflow(root)
         advanceWorkers(self.workflows)
-        self.workflows.progressActiveState()
+        self.workflows.progress()
         self.assertEqual(self.workflows.workflowStatus(consumer), ActionStatus.CANCELED)
         self.assertEqual(self.workflows.workflowStatus(circular), ActionStatus.CANCELED)
         with self.assertRaisesRegex(ValueError, 'restart its producers first'):
@@ -217,7 +217,7 @@ class WorkflowRestartTests(unittest.TestCase):
         self.workflows.startWorkflows([workflow_id])
         self.harness.status_by_api_key['transfer-1'] = 'FAILED'
         advanceWorkers(self.workflows)
-        self.workflows.progressActiveState(force_poll=True)
+        self.workflows.progress(force_poll=True)
         old_name = next(iter(self.harness.by_name))
         self.workflows.restartWorkflow(workflow_id)
         manager = self.workflows.getManager(ActionClass.TRANSFER)
@@ -235,7 +235,7 @@ class WorkflowRestartTests(unittest.TestCase):
         self.assertEqual(self.harness.submission_count, 2)
         self.harness.status_by_api_key['transfer-2'] = 'SUCCEEDED'
         advanceWorkers(recovered)
-        recovered.progressActiveState(force_poll=True)
+        recovered.progress(force_poll=True)
         self.assertEqual(recovered.workflowStatus(workflow_id), ActionStatus.COMPLETED)
 
     def test_restart_crash_boundaries_preserve_or_commit_the_entire_reset(self):
@@ -248,7 +248,7 @@ class WorkflowRestartTests(unittest.TestCase):
                 key = f'transfer-{self.harness.submission_count}'
                 self.harness.status_by_api_key[key] = 'FAILED'
                 advanceWorkers(self.workflows)
-                self.workflows.progressActiveState(force_poll=True)
+                self.workflows.progress(force_poll=True)
                 action_id = self.workflows.listWorkflowActions(workflow_id)[0]['action_id']
                 count = self.harness.submission_count
                 self.workflows._test_crash_at = boundary
@@ -297,7 +297,7 @@ class WorkflowRestartTests(unittest.TestCase):
                     advanceWorkers(self.workflows)
                     self.workflows.startWorkflows([workflow_id])
                     advanceWorkers(self.workflows)
-                    self.workflows.progressActiveState()
+                    self.workflows.progress()
                     self.assertEqual(output.read_text(), 'repaired')
                     self.assertEqual(self.workflows.workflowStatus(workflow_id), ActionStatus.COMPLETED)
 
@@ -314,7 +314,7 @@ class WorkflowRestartTests(unittest.TestCase):
         self.workflows.restartWorkflow(root)
         self.assertEqual(self.workflows.workflowStatus(child), ActionStatus.CANCELING)
         advanceWorkers(self.workflows)
-        self.workflows.progressActiveState()
+        self.workflows.progress()
         self.assertEqual(self.harness.cancellation_count, 1)
         self.assertEqual(self.workflows.workflowStatus(child), ActionStatus.PENDING)
         self.assertIsNone(self.workflows.workflowState(child)['cancellation_reason'])
@@ -342,7 +342,7 @@ class WorkflowRestartTests(unittest.TestCase):
         self.assertEqual(self.workflows.workflowStatus(root), ActionStatus.PENDING)
         self.assertTrue(all(self.workflows.workflowStatus(wid) == ActionStatus.CANCELED for wid in children))
         advanceWorkers(self.workflows)
-        self.workflows.progressActiveState()
+        self.workflows.progress()
         self.assertTrue(all(self.workflows.workflowStatus(wid) == ActionStatus.PENDING for wid in children))
 
     def test_restart_rejects_a_worker_still_finishing_without_deadlock(self):
@@ -367,7 +367,7 @@ class WorkflowRestartTests(unittest.TestCase):
             workflows.startWorkflows([workflow_id])
             self.assertTrue(recorded.wait(3))
             advanceWorkers(workflows)
-            workflows.progressActiveState()
+            workflows.progress()
             with self.assertRaisesRegex(RuntimeError, 'still running'):
                 workflows.restartWorkflow(workflow_id)
             self.assertEqual(workflows.workflowStatus(workflow_id), ActionStatus.FAILED)

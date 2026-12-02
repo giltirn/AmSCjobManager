@@ -75,7 +75,7 @@ class ActionInfoTests(unittest.TestCase):
                     rows = self.workflows.listWorkflows(workflow_id, statuses, cancellation_reason=reason)
                     self.assertEqual([row['workflow_id'] for row in rows], [expected])
             args = {'cancellation_reason': reason.value, 'statuses': ['CANCELED'], 'refresh': True}
-            with patch.object(self.workflows, 'progressActiveActions') as refresh:
+            with patch.object(self.workflows, '_progressActiveActions') as refresh:
                 result, _ = registry.invoke(self.workflows, 'mcp', 'list_workflows', args)
             refresh.assert_called_once_with(force_poll=True)
             self.assertEqual([row['workflow_id'] for row in result['result']], [expected])

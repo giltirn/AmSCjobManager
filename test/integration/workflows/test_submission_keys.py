@@ -92,10 +92,10 @@ class SubmissionKeyTests(unittest.TestCase):
         completed = self.workflows.enqueueWorkflow(APIAction([]), submission_key='complete')
         canceled = self.workflows.enqueueWorkflow(self.action, submission_key='cancel')
         self.workflows.cancelWorkflow(canceled)
-        self.workflows.startWorkflows()
+        self.workflows.progress()
         action_id = self.workflows.workflowState(completed)['head_action_id']
         self.workflows.action_man[ActionClass.API].waitForAction(action_id, .01)
-        self.workflows.progressActiveState()
+        self.workflows.progress()
         self.assertEqual(self.workflows.workflowStatus(completed), ActionStatus.COMPLETED)
         self.assertEqual(self.workflows.workflowStatus(canceled), ActionStatus.CANCELED)
         original = {workflow_id: self.workflows.workflowState(workflow_id) for workflow_id in (completed, canceled)}
@@ -195,10 +195,10 @@ class SubmissionKeyTests(unittest.TestCase):
                                          workflow_group='changed', submission_key='lost-response')
             self.assertEqual(retry, original[0]['workflow_id'])
             self.assertEqual(recovered.listWorkflows(), original)
-            recovered.startWorkflows()
+            recovered.progress()
             action_id = recovered.workflowState(retry)['head_action_id']
             recovered.action_man[ActionClass.API].waitForAction(action_id, .01)
-            recovered.progressActiveState()
+            recovered.progress()
             self.assertEqual(recovered.workflowStatus(retry), ActionStatus.COMPLETED)
             self.assertEqual(output.read_text(), 'original')
             self.assertFalse(changed.exists())

@@ -53,12 +53,12 @@ session-local. Running servers expose listing through MCP's
 | `WorkflowData.listWorkflowActions(workflow_id)` | Returns every action in stage order as dictionaries with `action_id` (global integer ID) and `action_status` (`ActionStatus` enum). Includes future and historical stages; prefers the manager's recorded status over the workflow copy. Unknown workflows raise `ValueError`. Does not poll or modify records. MCP/CLI exposes `list_workflow_actions`, returning status names as strings. |
 | `WorkflowData.getActionDetails(action_id)` | Returns an `ActionInfo` Pydantic model with the concrete action dataclass in `definition`, identity/status/stage metadata, and typed manager-owned `execution` details (or `None` before registration). Works for future, executing and historical stages. Uses a global action ID; unknown IDs raise `ValueError`. Reads recorded state without polling. MCP/CLI exposes this as `get_action_info` with `detailed=true` (CLI `--detailed`). |
 | `workflows.getManager(action_class).getLiveActions()` | Returns info dictionaries for ACTIVE or PROVIDER_HELD actions of the selected `ActionClass`. Entries include workflow ID, remote `api_key`, and raw `api_status`. `ActionClass.API` returns an empty list because unfinished API sequences retain `SCHEDULING`. |
-| `workflows.getManager(action_class).retryActionWorker(action_id)` | Resume recovery after unexpected worker errors, including suspended recovery. Clears the failure count and starts the existing execution/cancellation path without resetting provider identity, API cursor or wallet accounting. Rejects running/terminal actions and stopped managers. MCP/CLI: `retry_action_worker`. |
+| `workflows.getManager(action_class).retryActionWorker(action_id)` | Resume recovery after unexpected worker errors, including suspended recovery. Clears the suspended failure list and starts the existing execution/cancellation path without resetting provider identity, API cursor or wallet accounting. Rejects running/terminal actions and stopped managers. MCP/CLI: `retry_action_worker`. |
 | `workflows.getManager(action_class).getActionDetails(action_id)` | Returns `ManagedActionDetails`, a Pydantic model containing the complete action dataclass in `definition` and its manager-owned `execution` record, without polling. Unknown IDs raise `ValueError`. |
 | `WorkflowData.getActionSummary(action_id)` / `workflows.getManager(action_class).getActionSummary(action_id)` | Returns a Pydantic `ActionSummaryInfo` or `ManagedActionSummary` with a registered `summary` model and recorded `execution` model. WorkflowData also includes workflow/stage/status metadata. MCP `get_action_info` returns the workflow summary by default. |
 | `WorkflowData.countWorkflowsWithStatus(statuses)` | Accepts one `ActionStatus` or a list; counts matching persisted overall workflow statuses, including terminal workflows. Submission and intermediate action completion belong to ACTIVE workflows. |
 | `WorkflowData.startWorkflows(workflow_ids=None)` | Reconciles submissions, then starts selected eligible workflows or fills automatic slots. |
-| `WorkflowData.progressActiveState(force_poll=False)` | Restores missing supervision, observes recorded action states, and progresses successful workflows. Forced polling requests an early worker poll without waiting or changing its interval. Failed polls are logged and deferred per action while other workflows progress. Used by WorkflowManager or an application driving WorkflowData manually. |
+| `WorkflowData.progressActiveState(force_poll=False)` | Completes missing initial handoffs, observes recorded action states, and progresses successful workflows. Accepted action managers maintain their own workers. Forced polling requests an early worker poll without waiting or changing its interval. Failed polls are logged and deferred per action while other workflows progress. Used by WorkflowManager or an application driving WorkflowData manually. |
 
 When a manager thread runs, call these WorkflowData operations through its lock.
 See [operations](operations.md) for status semantics and recovery limits.
@@ -83,12 +83,17 @@ WorkflowData returns `ActionSummaryInfo` or `ActionInfo`; action managers return
 `ManagedActionSummary` or `ManagedActionDetails`. The summary forms contain
 `summary`, the detailed forms `definition`, and both contain `execution`.
 WorkflowData results also include `detailed` (false or true).
-Execution metadata includes `worker_error`/`last_worker_failure` (latest available
-exception and Unix timestamp, or None), `consecutive_worker_failures` (int),
-and `worker_recovery_suspended` (bool, true after three failures without a
-successful checkpoint). These diagnostics are session-local: a new manager
-starts with no errors and a fresh retry budget while recovering durable execution
-state. Recording diagnostics performs no database writes.
+Execution metadata includes `worker_failures`: immutable failure records exposed
+as a list snapshot. Each record contains `phase` (`execution`, `cancellation`, or
+`handoff`), `timestamp` (Unix seconds), and `error` (exception type/message).
+`worker_error`/`last_worker_failure` are derived from the final record (or None),
+`consecutive_worker_failures` is the list length, and
+`worker_recovery_suspended` is true when the list is nonempty. Only exhausted
+retry loops are retained; transient failures appear in logs. Execution and
+handoff failures are both preserved if both loops exhaust their budgets.
+Explicit retry or acceptance of a new cancellation phase clears the list. Lists
+are session-local and require no database writes; a new manager starts with no
+suspension while recovering durable execution state.
 Unexpected worker errors preserve execution status; they do not make a workflow
 eligible for `restartWorkflow`. Fatal shared-storage errors raise `DatabaseFailed`
 and make the manager unavailable; inspect `workflows.conn.failure` for the first

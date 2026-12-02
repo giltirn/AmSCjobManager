@@ -334,7 +334,7 @@ starts normal execution and retains the supplied cancellation callable for its
 handoff. `_startCancellationWorker(action_id, complete_cancellation=...)` starts
 cancellation recovery directly. Both callables take the global action ID and
 return None; they own persistence/recovery using the derived manager's schema.
-`_recordWorkerFailure` remains an internal abstract hook for unexpected errors. Shared `_startWorker`
+`_recordWorkerFailures` stores only exhausted-loop failure lists in the base manager. Shared `_startWorker`
 handles registration, failures and cleanup for either operation. When execution has
 finished running with a recorded CANCELING intent, its Future completion handoff starts
 cancellation on a separate worker. The handoff is serialized with new requests
@@ -515,35 +515,50 @@ Automatic dependency restoration uses a savepoint to defer finishing consumers
 without undoing the explicitly requested restart.
 
 
-Worker orchestration failures use `_recordWorkerFailure(action_id, error)` to
-store `worker_error`, `last_worker_failure` and an incremented
-`consecutive_worker_failures` in the base manager's memory, without changing
-execution status, provider progress or accounting. ActionExecutionDetails derives
-`worker_recovery_suspended` from the shared limit of three. `_startWorker`
-reuses a live worker and otherwise gates creation on this session-local count/time,
-with a fixed 30-second retry delay. No additional worker registry is needed.
-WorkflowData's existing scheduling/cancellation passes and `progressActiveActions`
-recreate workers for all recoverable states. Simulated crashes retain their
-special test behavior, and stop prevents further worker creation. Reconstructing
-a manager forgets diagnostics and suspension, giving unfinished executions a fresh
-retry budget. Execution intent, provider identity, API cursors and wallets remain
-durable. A separate short-lived metadata lock protects snapshots and updates;
-never acquire database or worker-lifecycle locks while holding that lock.
+Worker orchestration failures are handled inside the existing nested `run()`
+wrapper in ActionManager._startWorker. A fixed for-loop allows three failed
+invocations of the supplied execution/cancellation callable. Each invocation
+recovers from durable state. Both retry loops keep local lists of immutable
+`WorkerFailure` records (phase, Unix timestamp, exception type/message). Every
+failed attempt is logged; only exhaustion calls `_recordWorkerFailures` to append
+the list to `_suspended_worker_failures[action_id]`. Backoff
+waits on the thread-current worker's interrupt event, so forced provider polls
+cannot bypass the delay, while cancellation and shutdown end it promptly.
+Normal return discards the local list. Intermediate checkpoints do not replenish
+the fixed for-loop budget. Suspension is the presence of a stored nonempty list,
+not a separately tracked count. ActionExecutionDetails derives its failure count,
+latest message/time and suspension flag from a snapshot of that list.
 
-Each concrete manager records progress inside
-`with self._workerRecordProgress(action_id) as conn:`. The base context manager
-commits the complete checkpoint/accounting transaction, then resets the in-memory
-failure count if SQL changed rows. A body or commit failure preserves the count;
-read-only blocks and updates matching no rows do not reset it. Keep all writes in
-that block without nested transaction contexts or manual commit/rollback. Do not
-reset on thread launch, resource availability alone, a failed poll, or a no-op
-status read. The current checkpoints are successful scheduling
-reconciliation, remote-status observation, cancellation completion, and each API
-operation's cursor commit. Retain last-error diagnostics after progress.
-`retryActionWorker()` resets the in-memory count with `_resetWorkerFailureCount` before
-reentering the existing start-or-resume operation. WorkflowData registers the
-universal `retry_action_worker` tool, resolving the owning manager by global
-action ID; native callers use `getManager(...).retryActionWorker(...)`.
+The `finished()` callback has an independent three-attempt loop for cancellation
+handoff. It checks ownership/shutdown under the lifecycle lock, releases that
+lock before waiting on the completed worker's stop event, and never removes a
+newer replacement. A registration event keeps a fast worker from finishing
+before its callback is attached: completion retries run on the worker thread,
+rather than blocking the thread that starts it. A replacement or manager shutdown
+signals the completed worker so its waiting callback exits promptly. A recovered
+handoff discards its local errors and leaves any execution suspension intact.
+An exhausted handoff appends its failures, preserving both phases when necessary.
+
+WorkflowData starts newly eligible stages, explicitly resumes previous-session
+heads, and completes missing initial handoffs. Its ordinary polling paths only
+copy accepted managers' records; scheduling, provider polling, cancellation and
+bounded worker recovery continue independently inside those managers. Simulated
+crashes and fatal/closed storage bypass worker retries. Reconstructing a manager
+forgets diagnostics and suspension, granting unfinished work a fresh budget.
+Provider identities, API cursors and wallet accounting remain durable. Keep all
+checkpoint/accounting writes inside ordinary shared-connection transactions.
+
+`retryActionWorker()` removes the suspension list before starting a fresh loop for
+the same execution or cancellation, restoring the list if the launch fails.
+Cancellation dispatch passes `clear_suspension_at_start=True` for a new intent
+or execution handoff. The worker launcher removes old failures after registering
+the replacement and before letting it run. Synchronous API
+cancellation also removes suspension after recording its completed transition.
+There is no count-reset helper or per-checkpoint failure bookkeeping.
+WorkflowData registers the universal `retry_action_worker` tool, resolving the
+owning manager by global action ID; native callers use
+`getManager(...).retryActionWorker(...)`. The separate metadata lock guards only
+memory snapshots/updates; never acquire database or lifecycle locks while holding it.
 
 
 Fatal storage failures belong to `LockedConnection`, not individual action

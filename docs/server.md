@@ -632,15 +632,21 @@ for worker recovery, wallet settlement and crash recovery.
 ## Inspecting and retrying worker recovery
 
 Unexpected action-worker errors retain execution status rather than marking the
-remote task failed. `get_action_info` includes `worker_error`,
-`last_worker_failure` (Unix seconds), `consecutive_worker_failures`, and
-`worker_recovery_suspended` in its execution metadata. These fields are available
-in both summaries and detailed responses. Three consecutive worker failures
-without a successful checkpoint suspend automatic recovery; ordinary retries
-wait at least 30 seconds. These diagnostics and the retry budget live in memory
-for the current manager instance. Restarting the server clears them and resumes
-unfinished work with a fresh budget; provider identity and execution checkpoints
-remain durable. Previous diagnostics remain available in the logs.
+remote task failed. `get_action_info` includes `worker_failures`, a list of
+exhausted-loop failures with `phase`, `timestamp` (Unix seconds), and `error`.
+Its `worker_error`, `last_worker_failure`, `consecutive_worker_failures`, and
+`worker_recovery_suspended` fields are derived from that list in both summaries
+and detailed responses. A nonempty list means recovery is suspended.
+
+Each execution/cancellation or completion-handoff loop allows three failed
+invocations regardless of committed checkpoints. Transient failures are logged
+but do not appear in inspection unless the loop exhausts its budget. If both
+execution and handoff exhaust their budgets, both sets of failures are retained.
+Explicit retry or an accepted new cancellation phase clears suspension. A failed
+replacement launch preserves the old failure list. Retry delays are 30 seconds;
+cancellation and shutdown interrupt execution backoff, while shutdown interrupts
+handoff backoff. Lists live only in the current manager instance. Restarting the
+server clears them and recovers durable execution state with a fresh budget.
 Fatal workflow-database errors stop the whole manager instead of suspending one
 action. The listener stays available but manager operations return
 `manager_unavailable`. Repair storage and restart the server with the same database
@@ -655,7 +661,7 @@ python utilities/manager_client.py retry_action_worker --action-id 12
 
 MCP takes `{"action_id": 12}` for `retry_action_worker`. The response uses the
 same summary envelope as default `get_action_info`. The operation clears the
-failure count and resumes recovery immediately, preserving provider identity,
+failure list and resumes recovery immediately, preserving provider identity,
 operation cursor and wallet accounting. It returns
 `worker_recovery_retry_rejected` for unknown, terminal, already-running or
 otherwise ineligible actions. It does not restart the workflow or rerun checkpointed

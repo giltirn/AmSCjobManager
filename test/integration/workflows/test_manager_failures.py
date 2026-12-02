@@ -103,7 +103,7 @@ class ManagerFailureTests(unittest.TestCase):
                     raise RuntimeError('Test did not release the API operation')
                 write(operation, workflow_id)
 
-            with patch.object(WriteFile, 'execute', pause_operation), patch.object(owner, '_recordWorkerFailure', wraps=owner._recordWorkerFailure) as record, \
+            with patch.object(WriteFile, 'execute', pause_operation), patch.object(owner, '_recordWorkerFailures', wraps=owner._recordWorkerFailures) as record, \
                     patch.object(manager_logging, 'wfman_log_func', logs.append):
                 manager.start()
                 with manager as workflows:

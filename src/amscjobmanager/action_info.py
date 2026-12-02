@@ -2,15 +2,25 @@
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, computed_field
+from pydantic import BaseModel, ConfigDict, Field, computed_field
 
 from .actions_base import ActionDefinition
 from .action_summaries import ActionSummaryType
 from .schema_registry import RegisteredSchema
 
 
-MAX_CONSECUTIVE_WORKER_FAILURES = 3
-"""Suspend automatic recovery after this many worker failures without a successful checkpoint."""
+class WorkerFailure(BaseModel):
+    """Describe one failed attempt in an exhausted worker retry loop.
+
+    phase identifies execution, cancellation, or completion handoff. timestamp
+    is Unix time in whole seconds; error is the exception type and message.
+    Records are immutable and contain no exception objects or tracebacks.
+    """
+
+    model_config = ConfigDict(frozen=True)
+    phase: Literal['execution', 'cancellation', 'handoff']
+    timestamp: int
+    error: str
 
 
 class ActionExecutionDetails(BaseModel):
@@ -33,15 +43,32 @@ class ActionExecutionDetails(BaseModel):
     last_update: int
     api_key: str | None
     api_status: str | None
-    worker_error: str | None = Field(default=None, description='Most recent unexpected worker exception type and message; null before any worker failure in this manager instance. Independent of provider/operation errors.')
-    last_worker_failure: int | None = Field(default=None, description='Unix timestamp in whole seconds of the most recent unexpected worker failure in this manager instance, or null.')
-    consecutive_worker_failures: int = Field(default=0, ge=0, description='Worker failures in this manager instance since the last successful checkpoint or explicit recovery retry. Starting a thread does not reset this count.')
+    worker_failures: list[WorkerFailure] = Field(default_factory=list,
+        description='Failures from exhausted retry loops, in recording order. A nonempty list marks suspended recovery. Transient failures are logged but not retained here; explicit retry or an accepted cancellation phase clears the list.')
 
-    @computed_field(description='True after three consecutive worker failures in this manager instance without a successful checkpoint. Execution status and remote task remain unchanged; cancel or explicitly retry recovery.')
+    @computed_field(description='Last suspended-loop exception type and message, or null when no suspension is recorded.')
+    @property
+    def worker_error(self) -> str | None:
+        """Return the last recorded failure message (str | None); take no inputs."""
+        return self.worker_failures[-1].error if self.worker_failures else None
+
+    @computed_field(description='Unix timestamp in whole seconds of the last recorded suspended-loop failure, or null.')
+    @property
+    def last_worker_failure(self) -> int | None:
+        """Return the last suspended failure time (Unix seconds, int | None); take no inputs."""
+        return self.worker_failures[-1].timestamp if self.worker_failures else None
+
+    @computed_field(description='Number of retained failures from exhausted loops, derived from worker_failures. Includes both execution and handoff failures when both loops exhausted their budgets.')
+    @property
+    def consecutive_worker_failures(self) -> int:
+        """Return the retained failure-list length (nonnegative int); take no inputs."""
+        return len(self.worker_failures)
+
+    @computed_field(description='True when worker_failures is nonempty: a retry loop exhausted its budget. Execution status and remote task remain unchanged; cancel or explicitly retry recovery.')
     @property
     def worker_recovery_suspended(self) -> bool:
-        """Return bool indicating suspended automatic worker recovery; take no inputs."""
-        return self.consecutive_worker_failures >= MAX_CONSECUTIVE_WORKER_FAILURES
+        """Return whether a suspended-loop failure list exists (bool); take no inputs."""
+        return bool(self.worker_failures)
 
 
 _action_schema = RegisteredSchema(ActionDefinition, 'type', 'action')

@@ -11,6 +11,7 @@ os.environ["AMSC_JOB_MANAGER_API_IMPL"] = "SPOOF"
 import unittest
 from unittest.mock import call, patch
 
+from support.action_manager_helpers import advanceWorkers
 from support.action_manager_helpers import DirectAPIActions, DirectComputeActions, DirectGlobusActions
 from amscjobmanager import spoof_api
 from amscjobmanager.iri_api import state
@@ -107,11 +108,13 @@ class SpoofWorkflowTests(unittest.TestCase):
 
     def _run_workflow(self, workflow):
         workflow_id = self.workflow_data.enqueueWorkflow(workflow)
+        advanceWorkers(self.workflow_data)
         self.workflow_data.startWorkflows([workflow_id])
 
         for _ in range(len(workflow) + 1):
             if self.workflow_data.workflowStatus(workflow_id) == ActionStatus.COMPLETED:
                 break
+            advanceWorkers(self.workflow_data)
             self.workflow_data.progressActiveState(force_poll=True)
         else:
             self.fail("Workflow did not complete within one progression pass per action")
@@ -197,7 +200,9 @@ class SpoofWorkflowTests(unittest.TestCase):
         self.workflow_data.cancelWorkflow(workflow_id)
 
         self.assertEqual(self.workflow_data.workflowStatus(workflow_id), ActionStatus.CANCELED)
+        advanceWorkers(self.workflow_data)
         self.workflow_data.startWorkflows([workflow_id])
+        advanceWorkers(self.workflow_data)
         self.workflow_data.progressActiveState(force_poll=True)
         self.assertEqual(spoof_api.getSpoofActionHistory(), [])
 
@@ -206,6 +211,7 @@ class SpoofWorkflowTests(unittest.TestCase):
         workflow_id = self.workflow_data.enqueueWorkflow([
             self._compute_action("current"), self._compute_action("next"),
         ])
+        advanceWorkers(self.workflow_data)
         self.workflow_data.startWorkflows([workflow_id])
         action_id = self.workflow_data.workflowState(workflow_id)["head_action_id"]
 
@@ -217,6 +223,7 @@ class SpoofWorkflowTests(unittest.TestCase):
             )[0],
             ActionStatus.CANCELED,
         )
+        advanceWorkers(self.workflow_data)
         self.workflow_data.progressActiveState(force_poll=True)
         self.assertEqual(
             [event["event"] for event in spoof_api.getSpoofActionHistory()],

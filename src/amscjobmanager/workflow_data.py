@@ -849,8 +849,12 @@ class WorkflowData:
                 resolved_status = head_status
                 if executing:
                     manager = self.action_man[ActionClass[workflow['head_action_class']]]
-                    manager.cancelOrResumeCancelingAction(
-                        action_id, recovery=(_unser(workflow['action_details']), workflow['workflow_id']))
+                    # Issue cancellation once per accepted manager transition;
+                    # its own worker retries maintain that intent afterward.
+                    if (not manager.hasAction(action_id)
+                            or manager.queryRecordedStatus(action_id)[0] not in (ActionStatus.CANCELING, ActionStatus.CANCELED)):
+                        manager.cancelOrResumeCancelingAction(
+                            action_id, recovery=(_unser(workflow['action_details']), workflow['workflow_id']))
                     resolved_status, _ = manager.queryRecordedStatus(action_id)
                     if resolved_status in ActionStatusGroup.EXECUTING.value or resolved_status == ActionStatus.CANCELING:
                         # Copy observed progress only after the action manager
@@ -1100,7 +1104,7 @@ class WorkflowData:
         """
         state = self.workflowState(workflow_id)
         if force_poll:
-            self.progressActiveActions(force_poll=True)
+            self.progressActiveActions(force_poll=True) #TODO: do we really want this query to force a polling of every action?
             state = self.workflowState(workflow_id)
         action_status = state['head_action_status']
         if not return_api_status:
@@ -1283,12 +1287,13 @@ class WorkflowData:
         self.progressWorkflows(('COMPLETE', None))
 
     def submitSchedulingActions(self):
-        """Start or recover workers for SCHEDULING heads and copy their recorded status.
+        """Complete missing scheduling handoffs and copy accepted managers' recorded statuses.
 
-        Take no arguments; return None without waiting for API work. Workers
-        submit compute/transfer actions or execute API sequences. Reuse existing
-        workers or restore them after a crash using the action row's original ID
-        and definition; action managers recover previously accepted submissions.
+        Take no arguments; return None without waiting for API work. A missing
+        manager record requires the initial handoff using the original action ID
+        and definition. Accepted managers maintain their own execution retries;
+        this method only observes them. Constructor recovery explicitly resumes
+        previous-session actions, including accepted submissions.
         """
         with self.conn as conn:
             workflows = conn.execute('SELECT * FROM workflow_heads WHERE head_action_status = ? AND workflow_status = ?',
@@ -1297,8 +1302,11 @@ class WorkflowData:
         for workflow in workflows:
             manager = self.action_man[ActionClass[workflow['head_action_class']]]
             action_id = workflow['head_action_id']
-            try:
+            # A failed initial handoff is a command failure, not a benign
+            # status-read failure. Let it stop progression for explicit recovery.
+            if not manager.hasAction(action_id):
                 manager.startOrResumeAction(_unser(workflow['action_details']), workflow['workflow_id'], action_id)
+            try:
                 status, _ = manager.queryRecordedStatus(action_id)
             except SimulatedCrash:
                 raise
@@ -1309,7 +1317,7 @@ class WorkflowData:
         self._recordActionStatuses(updates, ActionStatus.SCHEDULING)
 
     def progressActiveActions(self, force_poll=False):
-        """Recover live-action workers and copy their recorded execution states.
+        """Copy live-action statuses recorded independently by their action managers.
 
         force_poll (bool, default False) requests earlier supervisor API polls
         without waiting. Return dict[int, ActionStatus] mapping changed workflow
@@ -1324,9 +1332,6 @@ class WorkflowData:
         for workflow in workflows:
             manager = self.action_man[ActionClass[workflow['head_action_class']]]
             try:
-                # Reuse a live supervisor or recover a failed/missing worker.
-                # The manager enforces its durable retry delay and failure cap.
-                manager.startOrResumeAction(_unser(workflow['action_details']), workflow['workflow_id'], workflow['head_action_id'])
                 status, _ = manager.queryRecordedStatus(workflow['head_action_id'], force_update=force_poll)
             except SimulatedCrash:
                 raise
@@ -1385,6 +1390,19 @@ class WorkflowData:
         never started or have completed. Restore workers only for unfinished ACTIVE
         workflows. Do not submit pending stages or restart terminal workflows.
         """
+        # Previous-session recovery is an explicit resume request. Normal
+        # cancellation polls only observe intents already accepted by a manager.
+        with self.conn as conn:
+            canceling = conn.execute('SELECT * FROM workflow_heads WHERE workflow_status = ?',
+                                     (ActionStatus.CANCELING.name,)).fetchall()
+        for workflow in canceling:
+            if workflow['head_action_id'] is None:
+                continue
+            manager = self.action_man[ActionClass[workflow['head_action_class']]]
+            action_id = workflow['head_action_id']
+            if manager.hasAction(action_id) and manager.queryRecordedStatus(action_id)[0] == ActionStatus.CANCELING:
+                manager.cancelOrResumeCancelingAction(action_id,
+                    recovery=(_unser(workflow['action_details']), workflow['workflow_id']))
         self.performPendingCancellations()
         with self.conn as conn:
             self._restoreDependencyCanceledWorkflows(conn)

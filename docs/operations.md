@@ -257,33 +257,42 @@ A worker error is separate from a failed compute job, failed submission, or
 failed API operation. Unexpected exceptions in worker orchestration preserve the
 action's recorded SCHEDULING, ACTIVE, PROVIDER_HELD or CANCELING state, together
 with its provider identifiers, submission name, operation cursor and wallet
-reservation. WorkflowData's normal reconciliation calls recreate missing workers
-for all these states; no separate supervision process is required.
+reservation. Each action manager's worker retries its recoverable operation
+inside the same thread, independently of WorkflowData polling. WorkflowData
+observes manager records and advances workflows; it does not maintain workers.
 
-Automatic recovery waits at least 30 seconds after an unexpected worker failure.
-After three consecutive failures without a successful checkpoint, automatic
-recovery is suspended. A successful scheduling reconciliation, provider-status
-poll, cancellation completion, or API-operation checkpoint resets the failure
-count in memory after its progress commits. Starting a replacement thread
-does not reset the count. Ordinary API polling outages continue using their
-existing delayed retries and do not consume this worker-failure budget.
+Each execution or cancellation loop allows at most three failed invocations,
+waiting 30 seconds between failures. An invocation resumes from durable state;
+intermediate checkpoints do not replenish this budget. A normal return ends the
+loop and discards its local failures. Every failed attempt is logged, but the
+manager receives a failure list only when a loop exhausts its budget. The
+completion callback has a separate three-attempt budget for cancellation handoff
+and releases the lifecycle lock during retry waits. Shutdown interrupts both
+waits, and a new worker supersedes an older callback. Ordinary API polling outages
+continue using their existing delayed retries and do not consume this
+worker-failure budget.
 
 Execution details expose:
 
-- `worker_error`: latest unexpected exception type/message, or null.
-- `last_worker_failure`: latest failure's Unix timestamp in seconds, or null.
-- `consecutive_worker_failures`: integer failure count since successful progress
-  or an explicit recovery retry.
-- `worker_recovery_suspended`: Boolean derived from the count, true at three
-  consecutive failures without a successful checkpoint.
+- `worker_failures`: failures from exhausted loops in recording order. Each has
+  `phase` (`execution`, `cancellation`, or `handoff`), `timestamp` (Unix seconds),
+  and `error` (exception type/message).
+- `worker_error` and `last_worker_failure`: the final list entry's error and
+  timestamp, or null when the list is empty.
+- `consecutive_worker_failures`: the list length. This includes both sets of
+  failures if execution and handoff each exhausted their three attempts.
+- `worker_recovery_suspended`: true when the list is nonempty. Its presence is
+  the suspension marker; no separate counter controls retries.
 
-Counts, timestamps and errors live only in the current action-manager instance;
-recording them requires no database writes. Successful progress retains the latest
-diagnostic for inspection while resetting the count. Opening a new manager clears
-the diagnostics and grants a fresh retry budget, automatically recovering unfinished
-executions from their durable state. Logs retain the previous failure messages.
-These retries assume healthy workflow storage. Fatal database errors instead stop
-the entire manager, as described below; worker diagnostics do not bypass that policy.
+The manager stores these lists only in memory, with no database writes. Transient
+failures recovered within a loop remain in the logs, not action inspection. A
+successful callback leaves any execution suspension intact; exhausted handoff
+failures append to it instead of overwriting it. Explicit retry clears the list;
+if launching the replacement fails, the old list is restored. A new cancellation
+phase clears previous failures only after its worker is accepted. Opening a new
+manager starts with no suspension lists and recovers unfinished executions from
+durable state. Fatal database failures still stop the entire manager as described
+below; suspension does not bypass that policy.
 
 Inspect the head action using `get_action_info`, investigate/fix the cause, then
 explicitly resume its recovery without replacing definitions or restarting work:
@@ -296,10 +305,10 @@ with manager as workflows:
 ```
 
 Use the owning manager category (COMPUTE, TRANSFER or API). The operation clears
-the consecutive-failure count and starts the existing recovery path immediately.
+the suspended failure list and starts the existing recovery path immediately.
 It preserves provider identity, submission retries, API cursor and accounting.
 It rejects running workers, terminal actions, stopped managers, and actions with
-no worker failures awaiting recovery. A new user cancellation also bypasses an
+no suspended worker failures awaiting recovery. A new user cancellation also bypasses an
 execution-worker suspension. If cancellation workers themselves repeatedly fail,
 CANCELING is retained and the same explicit retry operation resumes cancellation.
 

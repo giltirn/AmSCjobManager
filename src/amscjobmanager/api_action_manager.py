@@ -135,17 +135,17 @@ class APIActions(ActionManager):
             except Exception as exc:
                 error = f'{type(exc).__name__}: {exc}'
                 wfmanLog(f'API action {action_id} (workflow {row["workflow_id"]}), operation {index} failed: {error}')
-                with self._workerRecordProgress(action_id) as conn:
+                with self.conn as conn:
                     conn.execute('UPDATE api_actions SET action_status = ?, error = ?, last_update = ? '
                                  'WHERE action_id = ? AND action_status != ?',
                                  (ActionStatus.FAILED.name, error, int(time.time()), action_id, ActionStatus.CANCELING.name))
                 return
             self._maybeSimulateCrash(f'api_operation_{index}_completed')
 
-            # Reset the in-memory failure budget only after the cursor commits.
-            # A restarted thread alone never counts as successful progress.
+            # Persist the next operation before continuing. Recovery replays
+            # only effects whose checkpoint was not committed.
             status = ActionStatus.COMPLETED if index + 1 == len(action.operations) else ActionStatus.SCHEDULING
-            with self._workerRecordProgress(action_id) as conn:
+            with self.conn as conn:
                 conn.execute("UPDATE api_actions SET next_operation = ?, action_status = CASE WHEN action_status = 'CANCELING' THEN action_status ELSE ? END, "
                              'last_update = ? WHERE action_id = ?',
                              (index + 1, status.name, int(time.time()), action_id))
@@ -154,7 +154,7 @@ class APIActions(ActionManager):
 
         # Empty sequences also complete without leaving a scheduling record.
         if not action.operations or row['next_operation'] == len(action.operations):
-            with self._workerRecordProgress(action_id) as conn:
+            with self.conn as conn:
                 conn.execute('UPDATE api_actions SET action_status = ?, last_update = ? '
                              'WHERE action_id = ? AND action_status = ?',
                              (ActionStatus.COMPLETED.name, int(time.time()), action_id, ActionStatus.SCHEDULING.name))
@@ -180,15 +180,21 @@ class APIActions(ActionManager):
                 return
             worker = self._action_workers.get(action_id)
             running = worker is not None and not worker.future.done()
-            if status != ActionStatus.CANCELING:
+            new_intent = status != ActionStatus.CANCELING
+            if new_intent:
                 status = ActionStatus.CANCELING if running else ActionStatus.CANCELED
-                with self._workerRecordProgress(action_id) as conn:
+                with self.conn as conn:
                     conn.execute('UPDATE api_actions SET action_status = ?, last_update = ? WHERE action_id = ?',
                                  (status.name, int(time.time()), action_id))
+                if not running:
+                    # Cancellation finishes synchronously when there is no
+                    # operation left to interrupt or supervise.
+                    with self._worker_failure_lock:
+                        self._suspended_worker_failures.pop(action_id, None)
                 if running:
                     self.workers.interrupt(action_id)
         if status == ActionStatus.CANCELING:
-            self._startCancellationWorker(action_id, complete_cancellation=self._completeCancellation)
+            self._startCancellationWorker(action_id, complete_cancellation=self._completeCancellation, clear_suspension_at_start=new_intent)
 
     def _completeCancellation(self, action_id: int) -> None:
         """Acknowledge API-sequence cancellation after its operation has finished running.
@@ -197,7 +203,7 @@ class APIActions(ActionManager):
         CANCELING to CANCELED. Keep the operation cursor and previous file effects;
         no remote cancellation or replay of the sequence is needed.
         """
-        with self._workerRecordProgress(action_id) as conn:
+        with self.conn as conn:
             conn.execute('UPDATE api_actions SET action_status = ?, last_update = ? '
                          'WHERE action_id = ? AND action_status = ?',
                          (ActionStatus.CANCELED.name, int(time.time()), action_id, ActionStatus.CANCELING.name))
@@ -266,4 +272,4 @@ class APIActions(ActionManager):
             action = _unser(row['details'])
             return ManagedActionDetails(definition=action.getActionDetails(),
                 execution=APIActionExecutionDetails.model_validate(dict(row, action_type=type(action).__name__,
-                                                                         api_key=None, api_status=None, **self._getWorkerFailureDetails(action_id))))
+                                                                         api_key=None, api_status=None, worker_failures=self._getWorkerFailures(action_id))))

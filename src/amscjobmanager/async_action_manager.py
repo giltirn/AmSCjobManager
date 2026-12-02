@@ -248,7 +248,7 @@ class AsyncActionManager(ActionManager):
         CANCELED. Repeated calls must not interrupt the cancellation worker's
         own authentication queries. Raise ValueError for an unknown action.
         """
-        with self._workerRecordProgress(action_id) as conn:
+        with self.conn as conn:
             action = conn.execute(
                 f"SELECT action_status FROM {self.table_name} WHERE action_id = ?",
                 (action_id,),
@@ -328,7 +328,7 @@ class AsyncActionManager(ActionManager):
                 self._maybeSimulateCrash("remote_cancellation_completed")
 
         self._maybeSimulateCrash("before_cancellation_settlement")
-        with self._workerRecordProgress(action_id) as conn:
+        with self.conn as conn:
             self._recordStatusObservation(conn, action_id, api_status, finished=True,
                                           remote_work_submitted=api_key is not None)
             conn.execute(
@@ -373,7 +373,7 @@ class AsyncActionManager(ActionManager):
                 return
             if new_intent:
                 self.workers.interrupt(action_id)
-        self._startCancellationWorker(action_id, complete_cancellation=self._completeCancellation)
+        self._startCancellationWorker(action_id, complete_cancellation=self._completeCancellation, clear_suspension_at_start=new_intent)
 
     def _reconcileScheduledAction(self, action_id):
         """Submit or recover a SCHEDULING action from its durable intent.
@@ -450,7 +450,7 @@ class AsyncActionManager(ActionManager):
                     f"(workflow {action['workflow_id']}, machine {action['machine']!r}, "
                     f"{action['submission_attempts']} attempts); marking FAILED: {error}"
                 )
-                with self._workerRecordProgress(action_id) as conn:
+                with self.conn as conn:
                     self._recordStatusObservation(conn, action_id, None, finished=True)
                     conn.execute(
                         f"UPDATE {self.table_name} SET api_status = ?, action_status = ?, "
@@ -521,7 +521,7 @@ class AsyncActionManager(ActionManager):
             return action_id
         self._maybeSimulateCrash("remote_status_obtained")
         action_status = self.api_action_status_map[api_status]
-        with self._workerRecordProgress(action_id) as conn:
+        with self.conn as conn:
             self._recordStatusObservation(conn, action_id, api_status,
                                           finished=api_status in self.terminal_api_statuses,
                                           remote_work_submitted=True)
@@ -601,7 +601,7 @@ class AsyncActionManager(ActionManager):
         api_status = self._queryStatusInternal(action['machine'], action['api_key'])
         status = self.api_action_status_map[api_status]
         self._maybeSimulateCrash("before_status_settlement")
-        with self._workerRecordProgress(action_id) as conn:
+        with self.conn as conn:
             self._recordStatusObservation(conn, action_id, api_status,
                                           finished=api_status in self.terminal_api_statuses,
                                           remote_work_submitted=True)
@@ -701,4 +701,4 @@ class AsyncActionManager(ActionManager):
                 raise ValueError(f'Unknown action_id: {action_id}')
             action = _unser(entry['details'])
             return ManagedActionDetails(definition=action.getActionDetails(),
-                execution=AsyncActionExecutionDetails.model_validate(dict(entry, action_type=type(action).__name__, **self._getWorkerFailureDetails(action_id))))
+                execution=AsyncActionExecutionDetails.model_validate(dict(entry, action_type=type(action).__name__, worker_failures=self._getWorkerFailures(action_id))))

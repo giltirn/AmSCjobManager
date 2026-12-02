@@ -7,7 +7,8 @@ exercises the real asynchronous supervisors and process-restart recovery.
 
 import time
 
-from amscjobmanager.action_manager import ActionStatus, ActionStatusGroup
+from amscjobmanager.action_manager import ActionStatus, ActionStatusGroup, SimulatedCrash
+from amscjobmanager.logging import wfmanLog
 from amscjobmanager.api_action_manager import APIActions
 from amscjobmanager.compute_action_manager import ComputeActions
 from amscjobmanager.globus_transfer_action import GlobusDataTransfers
@@ -63,3 +64,31 @@ class DirectAPIActions(APIActions):
         if self._recordAction(action, workflow_id, action_id, ActionStatus.SCHEDULING):
             self._maybeSimulateCrash('action_intent_persisted')
         self._executeAction(action_id)
+
+
+def advanceWorkers(workflows) -> None:
+    """Advance deterministic manager fixtures before observing WorkflowData state.
+
+    workflows (WorkflowData) owns the test managers. Return None after one
+    scheduling/cancellation pass for each DirectAsyncActions record. Real worker
+    managers are untouched. This explicitly substitutes for background execution;
+    WorkflowData itself only polls the resulting records. Propagate simulated
+    crashes, while ordinary API errors retain durable intent for the next pass.
+    """
+    for manager in workflows.action_man.values():
+        if not isinstance(manager, DirectAsyncActions):
+            continue
+        with manager.conn as conn:
+            rows = conn.execute(f'SELECT action_id, action_status FROM {manager.table_name} '
+                                'WHERE action_status IN (?, ?) ORDER BY action_id',
+                                (ActionStatus.SCHEDULING.name, ActionStatus.CANCELING.name)).fetchall()
+        for row in rows:
+            try:
+                if row['action_status'] == ActionStatus.SCHEDULING.name:
+                    manager._reconcileScheduledAction(row['action_id'])
+                else:
+                    manager._reconcileCancelingAction(row['action_id'])
+            except SimulatedCrash:
+                raise
+            except Exception as exc:
+                wfmanLog(f'Deterministic worker action {row["action_id"]} deferred: {exc}')

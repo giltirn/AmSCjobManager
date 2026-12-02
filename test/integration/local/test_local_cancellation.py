@@ -13,7 +13,7 @@ from unittest.mock import patch
 from types import SimpleNamespace
 
 from amscjobmanager import api_general as api, local_api
-from support.action_manager_helpers import DirectComputeActions
+from support.action_manager_helpers import DirectComputeActions, advanceWorkers
 from amscjobmanager.action_manager import ActionStatus
 from amscjobmanager.compute_actions import ExecuteBatchScriptComputeAction
 from amscjobmanager.iri_api import compute
@@ -268,6 +268,7 @@ class LocalCancellationTests(unittest.TestCase):
                 script_body="echo ready > ready\nexec sleep 60\n", rundir=str(self.directory),
                 nodes=1, ranks_per_node=1, gpus_per_rank=0,
             ))
+            advanceWorkers(workflows)
             workflows.startWorkflows([workflow_id])
             with workflows.conn as conn:
                 jobid = conn.execute("SELECT api_key FROM computes").fetchone()[0]
@@ -285,7 +286,9 @@ class LocalCancellationTests(unittest.TestCase):
             with workflows.conn as conn:
                 self.assertEqual(conn.execute("SELECT action_status FROM computes").fetchone()[0], "CANCELING")
             self.assertEqual(local_api.getJobState(jobid), "active")
-            # The normal reconciliation path then finishes the same cancellation.
+            # Advance the deterministic cancellation worker, then let WorkflowData
+            # copy its recorded result without commanding another cancellation.
+            advanceWorkers(workflows)
             workflows.performPendingCancellations()
             self.assertEqual(workflows.workflowState(workflow_id)["head_action_status"], ActionStatus.CANCELED)
             self.assertEqual(local_api.getJobState(jobid), "canceled")

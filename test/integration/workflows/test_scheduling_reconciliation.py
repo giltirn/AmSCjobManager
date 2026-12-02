@@ -12,6 +12,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
+from support.action_manager_helpers import advanceWorkers
 from support.action_manager_helpers import DirectComputeActions
 from support.transfer_harness import (
     TransferHarness, HarnessGlobusTransfer, RaisingHarnessGlobusTransfer,
@@ -121,6 +122,7 @@ class SchedulingReconciliationTests(unittest.TestCase):
         workflow_id = workflow_data.enqueueWorkflow([HarnessGlobusTransfer(), HarnessGlobusTransfer()])
         self.assertEqual(workflow_data.headActionStatus(workflow_id, return_api_status=True),
                          (ActionStatus.PENDING, None))
+        advanceWorkers(workflow_data)
         workflow_data.startWorkflows([workflow_id])
         self.harness.status_by_api_key['transfer-1'] = 'SUCCEEDED'
         with patch.object(self.harness, 'status', wraps=self.harness.status) as poll:
@@ -147,6 +149,7 @@ class SchedulingReconciliationTests(unittest.TestCase):
         workflow_data = self._new_workflow_data()
         self.addCleanup(workflow_data.conn.close)
         workflow_id = workflow_data.enqueueWorkflow(HarnessGlobusTransfer())
+        advanceWorkers(workflow_data)
         workflow_data.startWorkflows([workflow_id])
         self.harness.failed_status_lookup_count = 1
         self.assertEqual(workflow_data.headActionStatus(workflow_id, force_poll=True, return_api_status=True),
@@ -194,6 +197,7 @@ class SchedulingReconciliationTests(unittest.TestCase):
         workflow_data = self._new_workflow_data(point)
         workflow_id = workflow_data.enqueueWorkflow(HarnessGlobusTransfer())
         with self.assertRaises(SimulatedCrash) as crash:
+            advanceWorkers(workflow_data)
             workflow_data.startWorkflows([workflow_id])
         self.assertEqual(crash.exception.point, point)
 
@@ -220,6 +224,7 @@ class SchedulingReconciliationTests(unittest.TestCase):
         # the remote action service before normal workflow progression can
         # continue.
         workflow_data = self._new_workflow_data(scheduling_retry_delay=scheduling_retry_delay)
+        advanceWorkers(workflow_data)
         workflow_data.submitSchedulingActions()
         return workflow_data
 
@@ -283,6 +288,7 @@ class SchedulingReconciliationTests(unittest.TestCase):
         # Construction performs the first attempt; the helper's observation
         # and this additional pass complete the three failed submissions.
         workflow_data = self._reopen_and_reconcile()
+        advanceWorkers(workflow_data)
         workflow_data.submitSchedulingActions()
 
         self.assertEqual(self.harness.submission_count, 0)
@@ -290,6 +296,7 @@ class SchedulingReconciliationTests(unittest.TestCase):
             workflow_data, workflow_id, ActionStatus.SCHEDULING, ActionStatus.SCHEDULING
         )
 
+        advanceWorkers(workflow_data)
         workflow_data.submitSchedulingActions()
         self.assertEqual(workflow_data.workflowStatus(workflow_id), ActionStatus.FAILED)
         self._assert_persisted_states(
@@ -301,11 +308,13 @@ class SchedulingReconciliationTests(unittest.TestCase):
         workflow_data.action_man[ActionClass.TRANSFER].max_submission_attempts = 1
         workflow_id = workflow_data.enqueueWorkflow(AcceptedThenRaisingHarnessGlobusTransfer())
 
+        advanceWorkers(workflow_data)
         workflow_data.startWorkflows([workflow_id])
         self._assert_persisted_states(
             workflow_data, workflow_id, ActionStatus.SCHEDULING, ActionStatus.SCHEDULING
         )
 
+        advanceWorkers(workflow_data)
         workflow_data.submitSchedulingActions()
         self.assertEqual(self.harness.submission_count, 1)
         self._assert_reconciled_active(workflow_data, workflow_id)
@@ -317,6 +326,7 @@ class SchedulingReconciliationTests(unittest.TestCase):
         workflow_data = self._new_workflow_data()
         workflow_id = workflow_data.enqueueWorkflow(HarnessGlobusTransfer())
 
+        advanceWorkers(workflow_data)
         workflow_data.startWorkflows([workflow_id])
 
         self.assertEqual(self.harness.submission_count, 0)
@@ -324,6 +334,7 @@ class SchedulingReconciliationTests(unittest.TestCase):
             workflow_data, workflow_id, ActionStatus.SCHEDULING, ActionStatus.SCHEDULING
         )
 
+        advanceWorkers(workflow_data)
         workflow_data.submitSchedulingActions()
         self.assertEqual(self.harness.submission_count, 1)
         self._assert_reconciled_active(workflow_data, workflow_id)
@@ -335,6 +346,7 @@ class SchedulingReconciliationTests(unittest.TestCase):
         workflow_data = self._new_workflow_data()
         workflow_id = workflow_data.enqueueWorkflow(HarnessGlobusTransfer())
 
+        advanceWorkers(workflow_data)
         workflow_data.startWorkflows([workflow_id])
 
         self.assertEqual(self.harness.submission_count, 1) #submission occurred
@@ -347,6 +359,7 @@ class SchedulingReconciliationTests(unittest.TestCase):
         workflow_data = self._new_workflow_data()
         workflow_id = workflow_data.enqueueWorkflow(RaisingHarnessGlobusTransfer())
 
+        advanceWorkers(workflow_data)
         workflow_data.startWorkflows([workflow_id])
 
         self._assert_persisted_states(
@@ -371,6 +384,7 @@ class SchedulingReconciliationTests(unittest.TestCase):
         workflow_data = self._new_workflow_data()
         workflow_id = workflow_data.enqueueWorkflow(HarnessGlobusTransfer())
 
+        advanceWorkers(workflow_data)
         workflow_data.startWorkflows([workflow_id])
 
         self._assert_persisted_states(
@@ -383,6 +397,7 @@ class SchedulingReconciliationTests(unittest.TestCase):
         self.assertIn("transfer-1", poll_log)
         self.assertIn("simulated remote status lookup failure", poll_log)
 
+        advanceWorkers(workflow_data)
         workflow_data.submitSchedulingActions()
         self.assertEqual(self.harness.submission_count, 1)
         self._assert_reconciled_active(workflow_data, workflow_id)
@@ -395,6 +410,7 @@ class SchedulingReconciliationTests(unittest.TestCase):
         self.harness.failed_remote_lookup_count = 2
         workflow_data = self._new_workflow_data()
 
+        advanceWorkers(workflow_data)
         workflow_data.submitSchedulingActions()
 
         self._assert_persisted_states(
@@ -405,6 +421,7 @@ class SchedulingReconciliationTests(unittest.TestCase):
         self.assertIn(str(workflow_id), lookup_log)
         self.assertIn("simulated remote action lookup failure", lookup_log)
 
+        advanceWorkers(workflow_data)
         workflow_data.submitSchedulingActions() #this one should succeed
         self.assertEqual(self.harness.submission_count, 1)
         self._assert_reconciled_active(workflow_data, workflow_id)
@@ -416,6 +433,7 @@ class SchedulingReconciliationTests(unittest.TestCase):
         self.harness.failed_submission_count = 1
         workflow_data = self._new_workflow_data()
         workflow_id = workflow_data.enqueueWorkflow(HarnessGlobusTransfer())
+        advanceWorkers(workflow_data)
         workflow_data.startWorkflows([workflow_id])
         action_id = workflow_data.workflowState(workflow_id)["head_action_id"]
         with workflow_data.conn as conn:
@@ -434,6 +452,7 @@ class SchedulingReconciliationTests(unittest.TestCase):
         self.addCleanup(workflow_data.conn.close)
         first = workflow_data.enqueueWorkflow([HarnessGlobusTransfer(), HarnessGlobusTransfer()])
         second = workflow_data.enqueueWorkflow(HarnessGlobusTransfer())
+        advanceWorkers(workflow_data)
         workflow_data.startWorkflows([first, second])
         first_state = workflow_data.workflowState(first)
         action_id = first_state["head_action_id"]
@@ -452,6 +471,7 @@ class SchedulingReconciliationTests(unittest.TestCase):
 
         with patch.object(self.harness, "status", side_effect=poll):
             for _ in range(3):
+                advanceWorkers(workflow_data)
                 workflow_data.progressActiveState(force_poll=True)
                 self.assertEqual(workflow_data.workflowState(first), first_state)
                 with workflow_data.conn as conn:
@@ -463,6 +483,7 @@ class SchedulingReconciliationTests(unittest.TestCase):
 
         # Once polling succeeds, the retained workflow advances exactly once.
         self.assertEqual(sum("temporary status outage" in line for line in self.logs), 3)
+        advanceWorkers(workflow_data)
         workflow_data.progressActiveState(force_poll=True)
         self.assertEqual(workflow_data.workflowState(first)["workflow_stage"], 1)
         self.assertEqual(self.harness.submission_count, 3)
@@ -475,11 +496,14 @@ class SchedulingReconciliationTests(unittest.TestCase):
         workflow_id = workflow_data.enqueueWorkflow(HarnessGlobusTransfer())
         manager = workflow_data.action_man[ActionClass.TRANSFER]
         with patch.object(manager, "queryRecordedStatus", side_effect=RuntimeError("status outage")):
+            advanceWorkers(workflow_data)
             workflow_data.startWorkflows([workflow_id])
+            advanceWorkers(workflow_data)
             workflow_data.submitSchedulingActions()
         self.assertEqual(workflow_data.workflowState(workflow_id)["head_action_status"], ActionStatus.SCHEDULING)
         self.assertEqual(self.harness.submission_count, 1)
 
+        advanceWorkers(workflow_data)
         workflow_data.submitSchedulingActions()
         self._assert_reconciled_active(workflow_data, workflow_id)
         self.assertEqual(self.harness.submission_count, 1)
@@ -494,6 +518,7 @@ class SchedulingReconciliationTests(unittest.TestCase):
         )
         first = workflow_data.enqueueWorkflow(HarnessGlobusTransfer())
         second = workflow_data.enqueueWorkflow(HarnessGlobusTransfer())
+        advanceWorkers(workflow_data)
         workflow_data.startWorkflows([first, second])
         with workflow_data.conn as conn:
             first_api_key = conn.execute(
@@ -532,9 +557,11 @@ class SchedulingReconciliationTests(unittest.TestCase):
         workflow_data = self._new_workflow_data()
         self.addCleanup(workflow_data.conn.close)
         workflow_id = workflow_data.enqueueWorkflow(HarnessGlobusTransfer())
+        advanceWorkers(workflow_data)
         workflow_data.startWorkflows([workflow_id])
         with patch.object(self.harness, "status", side_effect=SimulatedCrash("status_poll")):
             with self.assertRaises(SimulatedCrash):
+                advanceWorkers(workflow_data)
                 workflow_data.progressActiveState(force_poll=True)
 
     def test_reconciliation_waits_for_retry_backoff_after_a_submission_attempt(self):
@@ -557,6 +584,7 @@ class SchedulingReconciliationTests(unittest.TestCase):
         # The next reconciliation pass must now perform the deferred retry.
         with workflow_data.conn as conn:
             conn.execute("UPDATE transfers SET last_submission_attempt = 0")
+        advanceWorkers(workflow_data)
         workflow_data.submitSchedulingActions()
 
         self.assertEqual(self.harness.submission_count, 1)
@@ -611,6 +639,7 @@ class SchedulingReconciliationTests(unittest.TestCase):
         # remote task is touched. A restarted manager must finish the request.
         workflow_data = self._new_workflow_data()
         workflow_id = workflow_data.enqueueWorkflow(HarnessGlobusTransfer())
+        advanceWorkers(workflow_data)
         workflow_data.startWorkflows([workflow_id])
         workflow_data._test_crash_at = "workflow_head_canceling_persisted"
 
@@ -621,6 +650,7 @@ class SchedulingReconciliationTests(unittest.TestCase):
         workflow_data.conn.close()
 
         recovered = self._new_workflow_data()
+        advanceWorkers(recovered)
         recovered.progressActiveState()
         self.assertEqual(recovered.workflowStatus(workflow_id), ActionStatus.CANCELED)
         self.assertEqual(self.harness.cancellation_count, 1)
@@ -631,6 +661,7 @@ class SchedulingReconciliationTests(unittest.TestCase):
         # observe the manager's status. Recovery must cancel the task only once.
         workflow_data = self._new_workflow_data()
         workflow_id = workflow_data.enqueueWorkflow(HarnessGlobusTransfer())
+        advanceWorkers(workflow_data)
         workflow_data.startWorkflows([workflow_id])
         workflow_data.action_man[ActionClass.TRANSFER]._test_crash_at = (
             "action_canceling_persisted"
@@ -647,6 +678,7 @@ class SchedulingReconciliationTests(unittest.TestCase):
         workflow_data.conn.close()
 
         recovered = self._new_workflow_data()
+        advanceWorkers(recovered)
         recovered.progressActiveState()
         self._assert_persisted_states(
             recovered, workflow_id, ActionStatus.CANCELED, ActionStatus.CANCELED
@@ -659,6 +691,7 @@ class SchedulingReconciliationTests(unittest.TestCase):
         # let workflow polling update the job head.
         workflow_data = self._new_workflow_data()
         workflow_id = workflow_data.enqueueWorkflow(HarnessGlobusTransfer())
+        advanceWorkers(workflow_data)
         workflow_data.startWorkflows([workflow_id])
         action_id = workflow_data.workflowState(workflow_id)["head_action_id"]
         action_manager = workflow_data.action_man[ActionClass.TRANSFER]
@@ -674,6 +707,7 @@ class SchedulingReconciliationTests(unittest.TestCase):
         recovered = self._new_workflow_data()
         recovered.action_man[ActionClass.TRANSFER].cancelOrResumeCancelingAction(action_id)
         self.assertEqual(recovered.workflowStatus(workflow_id), ActionStatus.ACTIVE)
+        advanceWorkers(recovered)
         recovered.progressActiveState()
         self.assertEqual(recovered.workflowStatus(workflow_id), ActionStatus.CANCELED)
         self.assertEqual(self.harness.cancellation_count, 1)
@@ -683,6 +717,7 @@ class SchedulingReconciliationTests(unittest.TestCase):
         # is finalized. Recovery must not issue a second remote call.
         workflow_data = self._new_workflow_data()
         workflow_id = workflow_data.enqueueWorkflow(HarnessGlobusTransfer())
+        advanceWorkers(workflow_data)
         workflow_data.startWorkflows([workflow_id])
         workflow_data.action_man[ActionClass.TRANSFER]._test_crash_at = (
             "remote_cancellation_completed"
@@ -698,6 +733,7 @@ class SchedulingReconciliationTests(unittest.TestCase):
         workflow_data.conn.close()
 
         recovered = self._new_workflow_data()
+        advanceWorkers(recovered)
         recovered.progressActiveState()
         self.assertEqual(recovered.workflowStatus(workflow_id), ActionStatus.CANCELED)
         self.assertEqual(self.harness.cancellation_count, 1)
@@ -708,6 +744,7 @@ class SchedulingReconciliationTests(unittest.TestCase):
         # Recovery should finish the workflow without canceling again.
         workflow_data = self._new_workflow_data()
         workflow_id = workflow_data.enqueueWorkflow(HarnessGlobusTransfer())
+        advanceWorkers(workflow_data)
         workflow_data.startWorkflows([workflow_id])
         workflow_data._test_crash_at = "action_canceled_before_workflow_head_update"
 
@@ -721,6 +758,7 @@ class SchedulingReconciliationTests(unittest.TestCase):
         workflow_data.conn.close()
 
         recovered = self._new_workflow_data()
+        advanceWorkers(recovered)
         recovered.progressActiveState()
         self.assertEqual(recovered.workflowStatus(workflow_id), ActionStatus.CANCELED)
         self.assertEqual(self.harness.cancellation_count, 1)
@@ -730,6 +768,7 @@ class SchedulingReconciliationTests(unittest.TestCase):
         # next manager pass can retry the call.
         workflow_data = self._new_workflow_data()
         workflow_id = workflow_data.enqueueWorkflow(HarnessGlobusTransfer())
+        advanceWorkers(workflow_data)
         workflow_data.startWorkflows([workflow_id])
         self.harness.failed_cancellation_count = 1
 
@@ -741,6 +780,7 @@ class SchedulingReconciliationTests(unittest.TestCase):
         )
         self.assertEqual(self.harness.cancellation_count, 0)
 
+        advanceWorkers(workflow_data)
         workflow_data.progressActiveState()
         self.assertEqual(workflow_data.workflowStatus(workflow_id), ActionStatus.CANCELED)
         self.assertEqual(self.harness.cancellation_count, 1)
@@ -750,6 +790,7 @@ class SchedulingReconciliationTests(unittest.TestCase):
         # The persisted intents allow a restarted manager to retry.
         workflow_data = self._new_workflow_data()
         workflow_id = workflow_data.enqueueWorkflow(HarnessGlobusTransfer())
+        advanceWorkers(workflow_data)
         workflow_data.startWorkflows([workflow_id])
         self.harness.failed_status_lookup_count = 1
 
@@ -762,6 +803,7 @@ class SchedulingReconciliationTests(unittest.TestCase):
         workflow_data.conn.close()
 
         recovered = self._new_workflow_data()
+        advanceWorkers(recovered)
         recovered.progressActiveState()
         self.assertEqual(recovered.workflowStatus(workflow_id), ActionStatus.CANCELED)
         self.assertEqual(self.harness.cancellation_count, 1)
@@ -776,6 +818,7 @@ class SchedulingReconciliationTests(unittest.TestCase):
         workflow_data = self._new_workflow_data(crash_at='workflow_head_scheduling_persisted')
         workflow_id = workflow_data.enqueueWorkflow(HarnessGlobusTransfer())
         with self.assertRaises(SimulatedCrash):
+            advanceWorkers(workflow_data)
             workflow_data.startWorkflows([workflow_id])
         workflow_data._test_crash_at = None
         workflow_data.cancelWorkflow(workflow_id)
@@ -814,6 +857,7 @@ class SchedulingReconciliationTests(unittest.TestCase):
         workflow_data.conn.close()
 
         recovered = self._new_workflow_data(scheduling_retry_delay=60)
+        advanceWorkers(recovered)
         recovered.progressActiveState()
         self.assertEqual(recovered.workflowStatus(workflow_id), ActionStatus.CANCELED)
         self.assertEqual(self.harness.submission_count, 1)
@@ -836,6 +880,7 @@ class SchedulingReconciliationTests(unittest.TestCase):
                 "UPDATE transfers SET last_submission_attempt = 0 WHERE action_id = ?",
                 (workflow_data.workflowState(workflow_id)["head_action_id"],),
             )
+        advanceWorkers(workflow_data)
         workflow_data.progressActiveState()
         self.assertEqual(workflow_data.workflowStatus(workflow_id), ActionStatus.CANCELED)
         self.assertEqual(self.harness.submission_count, 0)

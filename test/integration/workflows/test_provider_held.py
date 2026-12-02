@@ -11,6 +11,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
+from support.action_manager_helpers import advanceWorkers
 from support.action_manager_helpers import DirectAPIActions, DirectComputeActions, DirectGlobusActions
 from amscjobmanager import actions_base, compute_action_manager, compute_actions, globus_transfer_action
 from amscjobmanager.action_manager import ActionStatus, SimulatedCrash
@@ -86,6 +87,7 @@ class ProviderHeldTests(unittest.TestCase):
                 workflows = self._newWorkflows()
                 output = self.root / action_class.name
                 workflow_id = workflows.enqueueWorkflow([action, APIAction([WriteFile('local', str(output), 'done')])])
+                advanceWorkers(workflows)
                 workflows.startWorkflows([workflow_id])
                 manager = workflows.getManager(action_class)
                 self.assertEqual(workflows.headActionStatus(workflow_id), ActionStatus.PROVIDER_HELD)
@@ -93,13 +95,17 @@ class ProviderHeldTests(unittest.TestCase):
                 self.assertEqual(len(workflows.listWorkflows(statuses=ActionStatus.ACTIVE)), 1)
                 self.assertEqual(len(manager.getLiveActions()), 1)
                 for _ in range(2):
+                    advanceWorkers(workflows)
                     workflows.progressActiveState(force_poll=True)
                 self.assertFalse(output.exists())
                 self.status[action_class].return_value = 'active' if action_class == ActionClass.COMPUTE else 'ACTIVE'
+                advanceWorkers(workflows)
                 workflows.progressActiveState(force_poll=True)
                 self.assertEqual(workflows.headActionStatus(workflow_id), ActionStatus.ACTIVE)
                 self.status[action_class].return_value = 'completed' if action_class == ActionClass.COMPUTE else 'SUCCEEDED'
+                advanceWorkers(workflows)
                 workflows.progressActiveState(force_poll=True)
+                advanceWorkers(workflows)
                 workflows.progressActiveState()
                 self.assertEqual(workflows.workflowStatus(workflow_id), ActionStatus.COMPLETED)
                 self.assertEqual(output.read_text(), 'done')
@@ -113,16 +119,20 @@ class ProviderHeldTests(unittest.TestCase):
                 self.status[action_class].return_value = 'active' if action_class == ActionClass.COMPUTE else 'ACTIVE'
                 workflows = self._newWorkflows()
                 workflow_id = workflows.enqueueWorkflow(action)
+                advanceWorkers(workflows)
                 workflows.startWorkflows([workflow_id])
                 self.status[action_class].return_value = 'held' if action_class == ActionClass.COMPUTE else 'INACTIVE'
+                advanceWorkers(workflows)
                 workflows.progressActiveState(force_poll=True)
                 self.assertEqual(workflows.headActionStatus(workflow_id), ActionStatus.PROVIDER_HELD)
                 self.status[action_class].side_effect = RuntimeError('temporary polling outage')
+                advanceWorkers(workflows)
                 workflows.progressActiveState(force_poll=True)
                 self.assertEqual(workflows.headActionStatus(workflow_id), ActionStatus.PROVIDER_HELD)
                 self.assertEqual(workflows.workflowStatus(workflow_id), ActionStatus.ACTIVE)
                 self.status[action_class].side_effect = None
                 self.status[action_class].return_value = 'failed' if action_class == ActionClass.COMPUTE else 'FAILED'
+                advanceWorkers(workflows)
                 workflows.progressActiveState(force_poll=True)
                 self.assertEqual(workflows.workflowStatus(workflow_id), ActionStatus.FAILED)
 
@@ -133,6 +143,7 @@ class ProviderHeldTests(unittest.TestCase):
             with self.subTest(action_class=action_class):
                 workflows = self._newWorkflows()
                 workflow_id = workflows.enqueueWorkflow(action)
+                advanceWorkers(workflows)
                 workflows.startWorkflows([workflow_id])
                 workflows.cancelWorkflow(workflow_id)
                 self.assertEqual(workflows.workflowStatus(workflow_id), ActionStatus.CANCELED)
@@ -141,6 +152,7 @@ class ProviderHeldTests(unittest.TestCase):
         self.status[ActionClass.TRANSFER].return_value = 'FAILED'
         workflows = self._newWorkflows()
         workflow_id = workflows.enqueueWorkflow(self.actions[1])
+        advanceWorkers(workflows)
         workflows.startWorkflows([workflow_id])
         self.assertEqual(workflows.workflowStatus(workflow_id), ActionStatus.FAILED)
         self.status[ActionClass.TRANSFER].reset_mock()
@@ -160,6 +172,7 @@ class ProviderHeldTests(unittest.TestCase):
                 with workflows.conn as conn:
                     filename = conn.execute('PRAGMA database_list').fetchone()['file']
                 workflow_id = workflows.enqueueWorkflow(action)
+                advanceWorkers(workflows)
                 workflows.startWorkflows([workflow_id])
                 workflows._test_crash_at = 'workflow_head_canceling_persisted'
                 with self.assertRaises(SimulatedCrash):
@@ -168,6 +181,7 @@ class ProviderHeldTests(unittest.TestCase):
                 self.cancel[action_class].assert_not_called()
                 workflows.conn.close()
                 recovered = self._newWorkflows(filename=filename)
+                advanceWorkers(recovered)
                 recovered.progressActiveState()
                 self.assertEqual(recovered.workflowStatus(workflow_id), ActionStatus.CANCELED)
                 self.cancel[action_class].assert_called_once()
@@ -186,6 +200,7 @@ class ProviderHeldTests(unittest.TestCase):
                 with workflows.conn as conn:
                     filename = conn.execute('PRAGMA database_list').fetchone()['file']
                 workflow_id = workflows.enqueueWorkflow(action)
+                advanceWorkers(workflows)
                 workflows.startWorkflows([workflow_id])
                 action_id = workflows.workflowState(workflow_id)['head_action_id']
                 workflows.conn.close()
@@ -198,6 +213,7 @@ class ProviderHeldTests(unittest.TestCase):
                 self.status[action_class].return_value = 'completed' if action_class == ActionClass.COMPUTE else 'SUCCEEDED'
                 manager.updateStatuses()
                 self._waitUntil(lambda: manager.queryRecordedStatus(action_id)[0] == ActionStatus.COMPLETED)
+                advanceWorkers(recovered)
                 recovered.progressActiveState()
                 self.assertEqual(recovered.workflowStatus(workflow_id), ActionStatus.COMPLETED)
                 self.submit[action_class].assert_called_once()
@@ -210,6 +226,7 @@ class ProviderHeldTests(unittest.TestCase):
         action_id = workflows.workflowState(workflow_id)['head_action_id']
         manager = workflows.action_man[ActionClass.COMPUTE]
         manager.poll_freq = .01
+        advanceWorkers(workflows)
         workflows.startWorkflows([workflow_id])
         self._waitUntil(lambda: manager.queryRecordedStatus(action_id)[0] == ActionStatus.PROVIDER_HELD)
         with ThreadPoolExecutor(max_workers=1) as executor:
@@ -224,6 +241,7 @@ class ProviderHeldTests(unittest.TestCase):
                 # A failed assertion must still release a held supervisor/waiter.
                 self.status[ActionClass.COMPUTE].return_value = 'completed'
                 manager.updateStatuses()
+        advanceWorkers(workflows)
         workflows.progressActiveState()
         self.assertEqual(workflows.workflowStatus(workflow_id), ActionStatus.COMPLETED)
         self.submit[ActionClass.COMPUTE].assert_called_once()

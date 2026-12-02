@@ -21,6 +21,7 @@ from amscjobmanager.api_actions import APIAction, APIActionStageBase, WriteFile,
 from amscjobmanager.workflow_data import WorkflowData
 from amscjobmanager.workflow import workflow_adapter
 from amscjobmanager.server.functions import FunctionRegistry
+from support.action_manager_helpers import advanceWorkers
 from support.action_manager_helpers import DirectAPIActions
 
 OBSERVED = []
@@ -237,9 +238,11 @@ class APIExtensionTests(unittest.TestCase):
             workflows = WorkflowData(Path(root) / 'workflows.sqlite')
             try:
                 workflow_id = workflows.enqueueWorkflow(APIAction([RecordOperation(str(Path(root) / 'result'), 'saved')]))
+                advanceWorkers(workflows)
                 workflows.startWorkflows([workflow_id])
                 deadline = time.monotonic() + 5
                 while workflows.headActionStatus(workflow_id) != ActionStatus.COMPLETED and time.monotonic() < deadline:
+                    advanceWorkers(workflows)
                     workflows.progressActiveState()
                     time.sleep(.01)
                 self.assertEqual(workflows.headActionStatus(workflow_id), ActionStatus.COMPLETED)
@@ -262,12 +265,14 @@ class APIExtensionTests(unittest.TestCase):
                 # Mutating the caller after enqueue must not change persisted inputs.
                 operation.text = 'changed after submission'
                 with self.assertRaises(SimulatedCrash):
+                    advanceWorkers(workflows)
                     workflows.startWorkflows([workflow_id])
                 workflows.conn.close()
                 first.write_text('checkpoint preserved')
                 second.write_text('partial')
                 recovered = WorkflowData(database, _test_action_manager_factories=factories)
                 try:
+                    advanceWorkers(recovered)
                     recovered.submitSchedulingActions()
                     self.assertEqual(first.read_text(), 'checkpoint preserved')
                     self.assertEqual(second.read_text(), 'captured')
@@ -285,12 +290,18 @@ class APIExtensionTests(unittest.TestCase):
                 output = str(Path(root) / 'never')
                 consumer = workflows.enqueueWorkflow(APIAction([RecordOperation(output, '', fail=True)],
                                                      depends_on=['run/first', 'AND', 'run/second']))
+                advanceWorkers(workflows)
                 workflows.startWorkflows([consumer, first])
+                advanceWorkers(workflows)
                 workflows.progressActiveState()
                 self.assertEqual(workflows.workflowStatus(consumer), ActionStatus.PENDING)
+                advanceWorkers(workflows)
                 workflows.startWorkflows([second])
+                advanceWorkers(workflows)
                 workflows.progressActiveState()
+                advanceWorkers(workflows)
                 workflows.startWorkflows([consumer])
+                advanceWorkers(workflows)
                 workflows.progressActiveState()
                 self.assertEqual(workflows.workflowStatus(consumer), ActionStatus.FAILED)
                 self.assertFalse(Path(output).exists())

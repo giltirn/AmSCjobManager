@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from pydantic import ValidationError
 
+from support.action_manager_helpers import advanceWorkers
 from support.action_manager_helpers import DirectAPIActions
 from amscjobmanager.action_manager import ActionStatus, SimulatedCrash, _unser
 from amscjobmanager.actions_base import ActionClass
@@ -108,6 +109,7 @@ class WorkflowStorageTests(unittest.TestCase):
         ])
         with self.workflows.conn as conn:
             ids = [row[0] for row in conn.execute('SELECT action_id FROM actions ORDER BY workflow_stage')]
+        advanceWorkers(self.workflows)
         self.workflows.startWorkflows([workflow_id])
         self.assertTrue(first.exists())
         self.assertFalse(second.exists())
@@ -117,7 +119,9 @@ class WorkflowStorageTests(unittest.TestCase):
         recovered = WorkflowData(self.database)
         self.addCleanup(recovered.conn.close)
         self.addCleanup(recovered.stopWorkers)
+        advanceWorkers(recovered)
         recovered.progressActiveState()
+        advanceWorkers(recovered)
         recovered.progressActiveState()
         self.assertEqual(recovered.workflowStatus(workflow_id), ActionStatus.COMPLETED)
         self.assertEqual(first.read_text(), 'preserve completed effect')
@@ -149,6 +153,7 @@ class WorkflowStorageTests(unittest.TestCase):
         output = self.root / 'must-not-exist'
         workflow_id = self.workflows.enqueueWorkflow([APIAction(producer_key='done'),
                                       APIAction([WriteFile('local', str(output), 'unexpected')])])
+        advanceWorkers(self.workflows)
         self.workflows.startWorkflows([workflow_id])
         self.workflows.cancelWorkflow(workflow_id)
         self.assertEqual(self.workflows.workflowStatus(workflow_id), ActionStatus.CANCELED)
@@ -164,13 +169,17 @@ class WorkflowStorageTests(unittest.TestCase):
         recovered = WorkflowData(self.database)
         self.addCleanup(recovered.conn.close)
         self.addCleanup(recovered.stopWorkers)
+        advanceWorkers(recovered)
         recovered.startWorkflows()
+        advanceWorkers(recovered)
         recovered.progressActiveState()
         self.assertFalse(output.exists())
         self.assertEqual(recovered.workflowStatus(workflow_id), ActionStatus.CANCELED)
         completed = recovered.enqueueWorkflow(APIAction())
         action_id = recovered.workflowState(completed)['head_action_id']
+        advanceWorkers(recovered)
         recovered.startWorkflows([completed])
+        advanceWorkers(recovered)
         recovered.progressActiveState()
         recovered.cancelWorkflow(completed)
         with recovered.conn as conn:
@@ -190,6 +199,7 @@ class WorkflowStorageTests(unittest.TestCase):
             ids = [row[0] for row in conn.execute('SELECT action_id FROM actions ORDER BY workflow_stage')]
         self.workflows._test_crash_at = 'workflow_head_scheduling_persisted'
         with self.assertRaises(SimulatedCrash):
+            advanceWorkers(self.workflows)
             self.workflows.startWorkflows([workflow_id])
         self.assertFalse(first.exists())
         self.workflows.conn.close()
@@ -201,7 +211,9 @@ class WorkflowStorageTests(unittest.TestCase):
         self.assertFalse(second.exists())
         self.assertEqual(recovered.workflowState(workflow_id)['head_action_id'], ids[0])
         self.assertFalse(recovered.action_man[ActionClass.API].hasAction(ids[1]))
+        advanceWorkers(recovered)
         recovered.progressActiveState()
+        advanceWorkers(recovered)
         recovered.progressActiveState()
         self.assertTrue(second.exists())
         self.assertEqual(recovered.workflowStatus(workflow_id), ActionStatus.COMPLETED)
@@ -228,6 +240,7 @@ class WorkflowStorageTests(unittest.TestCase):
                                        for path in outputs])
         self.workflows._test_crash_at = 'workflow_head_scheduling_persisted'
         with self.assertRaises(SimulatedCrash):
+            advanceWorkers(self.workflows)
             self.workflows.startWorkflows([workflow_id])
         self.workflows._test_crash_at = 'workflow_head_canceling_persisted'
         with self.assertRaises(SimulatedCrash):
@@ -238,7 +251,9 @@ class WorkflowStorageTests(unittest.TestCase):
         recovered = WorkflowData(self.database)
         self.addCleanup(recovered.conn.close)
         self.addCleanup(recovered.stopWorkers)
+        advanceWorkers(recovered)
         recovered.progressActiveState()
+        advanceWorkers(recovered)
         recovered.startWorkflows()
         self.assertEqual(recovered.workflowStatus(workflow_id), ActionStatus.CANCELED)
         with recovered.conn as conn:
@@ -271,6 +286,7 @@ class WorkflowStorageTests(unittest.TestCase):
         workflow_id = self.workflows.enqueueWorkflow([APIAction([WriteFile('local', str(path), 'done')]) for path in outputs])
         with patch('amscjobmanager.workflow_data._unser', side_effect=AssertionError('Unexpected definition read')):
             self.assertEqual(self.workflows.workflowStatus(workflow_id), ActionStatus.PENDING)
+        advanceWorkers(self.workflows)
         self.workflows.startWorkflows([workflow_id])
         self.assertEqual(self.workflows.headActionStatus(workflow_id), ActionStatus.COMPLETED)
         self.assertEqual(self.workflows.workflowState(workflow_id)['workflow_status'], ActionStatus.ACTIVE)
@@ -278,9 +294,11 @@ class WorkflowStorageTests(unittest.TestCase):
         self.assertEqual(self.workflows.countWorkflowsWithStatus(ActionStatus.COMPLETED), 0)
         self.assertEqual(self.workflows.listWorkflows(statuses=ActionStatus.COMPLETED), [])
         self.assertEqual([row['workflow_id'] for row in self.workflows.listWorkflows(statuses=ActionStatus.ACTIVE)], [workflow_id])
+        advanceWorkers(self.workflows)
         self.workflows.progressActiveState()
         self.assertEqual(self.workflows.headActionStatus(workflow_id), ActionStatus.COMPLETED)
         self.assertEqual(self.workflows.workflowStatus(workflow_id), ActionStatus.ACTIVE)
+        advanceWorkers(self.workflows)
         self.workflows.progressActiveState()
         self.assertTrue(all(path.read_text() == 'done' for path in outputs))
         self.assertEqual(self.workflows.countWorkflowsWithStatus(ActionStatus.ACTIVE), 0)
@@ -303,6 +321,7 @@ class WorkflowStorageTests(unittest.TestCase):
         # normal API; no provider or execution-state database is mocked.
         workflow_id = self.workflows.enqueueWorkflow([APIAction([WriteFile('local', str(self.root), 'invalid')]),
                                       APIAction([WriteFile('local', str(output), 'unexpected')])])
+        advanceWorkers(self.workflows)
         self.workflows.startWorkflows([workflow_id])
         self.assertEqual(self.workflows.workflowState(workflow_id)['workflow_status'], ActionStatus.FAILED)
         with self.workflows.conn as conn:
@@ -315,7 +334,9 @@ class WorkflowStorageTests(unittest.TestCase):
         recovered = WorkflowData(self.database)
         self.addCleanup(recovered.conn.close)
         self.addCleanup(recovered.stopWorkers)
+        advanceWorkers(recovered)
         recovered.startWorkflows()
+        advanceWorkers(recovered)
         recovered.progressActiveState()
         self.assertEqual(recovered.workflowStatus(workflow_id), ActionStatus.FAILED)
         self.assertEqual(len(recovered.listWorkflows(statuses=ActionStatus.FAILED)), 1)
@@ -345,8 +366,11 @@ class WorkflowStorageTests(unittest.TestCase):
             return result
 
         with patch.object(manager, 'queryRecordedStatus', side_effect=cancel_before_returning):
+            advanceWorkers(self.workflows)
             self.workflows.startWorkflows([workflow_id])
+        advanceWorkers(self.workflows)
         self.workflows.progressActiveState()
+        advanceWorkers(self.workflows)
         self.workflows.startWorkflows()
         self.assertEqual(self.workflows.workflowStatus(workflow_id), ActionStatus.CANCELED)
         self.assertFalse(output.exists())
@@ -368,6 +392,7 @@ class WorkflowStorageTests(unittest.TestCase):
                             WHEN OLD.workflow_status = 'ACTIVE' AND NEW.workflow_status = 'ACTIVE'
                             BEGIN SELECT RAISE(ABORT, 'simulated workflow status write failure'); END""")
         with self.assertRaisesRegex(sqlite3.IntegrityError, 'simulated workflow status write failure'):
+            advanceWorkers(self.workflows)
             self.workflows.startWorkflows([workflow_id])
         self.assertEqual(output.read_text(), 'original')
         self.assertEqual(self.workflows.workflowStatus(workflow_id), ActionStatus.ACTIVE)
@@ -380,6 +405,7 @@ class WorkflowStorageTests(unittest.TestCase):
         recovered = WorkflowData(self.database)
         self.addCleanup(recovered.conn.close)
         self.addCleanup(recovered.stopWorkers)
+        advanceWorkers(recovered)
         recovered.progressActiveState()
         self.assertEqual(recovered.workflowStatus(workflow_id), ActionStatus.COMPLETED)
         self.assertEqual(output.read_text(), 'preserve completed effect')
@@ -395,6 +421,7 @@ class WorkflowStorageTests(unittest.TestCase):
         manager.start()
         with manager as workflows:
             workflow_id = workflows.enqueueWorkflow([APIAction(), APIAction()])
+            advanceWorkers(workflows)
             workflows.startWorkflows([workflow_id])
             workflows.cancelWorkflow(workflow_id)
             self.assertEqual(workflows.headActionStatus(workflow_id), ActionStatus.COMPLETED)

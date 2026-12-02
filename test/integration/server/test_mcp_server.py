@@ -800,7 +800,7 @@ class MCPToolTests(unittest.IsolatedAsyncioTestCase):
                 else:
                     self.fail('Worker recovery did not suspend')
                 # Let its completion callback release the worker before the
-                # explicit retry, without changing the persisted failure count.
+                # explicit retry, without changing the in-memory suspension list.
                 for _ in range(100):
                     if broken_action not in api_manager._action_workers:
                         break
@@ -809,6 +809,10 @@ class MCPToolTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(inspected.structured_content['result']['action_status'], 'SCHEDULING')
             self.assertTrue(inspected.structured_content['result']['execution']['worker_recovery_suspended'])
             self.assertEqual(inspected.structured_content['result']['execution']['consecutive_worker_failures'], 3)
+            failures = inspected.structured_content['result']['execution']['worker_failures']
+            self.assertEqual(len(failures), 3)
+            self.assertEqual({failure['phase'] for failure in failures}, {'execution'})
+            self.assertTrue(all('persistent API worker defect' in failure['error'] for failure in failures))
             recovered = await call_mcp(client, 'retry_action_worker', {'action_id': broken_action})
             self.assertFalse(recovered.is_error)
             self.assertFalse(recovered.structured_content['result']['execution']['worker_recovery_suspended'])

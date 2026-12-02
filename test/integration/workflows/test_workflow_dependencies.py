@@ -14,6 +14,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+from support.action_manager_helpers import advanceWorkers
 from support.action_manager_helpers import DirectAPIActions
 from support.transfer_harness import HarnessGlobusTransfer, HarnessGlobusDataTransfers, TransferHarness
 from amscjobmanager.action_manager import ActionStatus, SimulatedCrash
@@ -33,10 +34,13 @@ def crash_after_dependent_scheduling(database: str, directory: str) -> None:
     workflows = WorkflowData(database, _test_action_manager_factories={ActionClass.API: DirectAPIActions})
     producer = workflows.enqueueWorkflow(APIAction([WriteFile('local', directory + '/producer', 'prepared')], producer_key='ready'))
     dependent = workflows.enqueueWorkflow(APIAction([WriteFile('local', directory + '/consumer', 'processed')], depends_on='ready'))
+    advanceWorkers(workflows)
     workflows.startWorkflows([producer])
+    advanceWorkers(workflows)
     workflows.progressActiveState()
     workflows._test_crash_at = 'workflow_head_scheduling_persisted'
     try:
+        advanceWorkers(workflows)
         workflows.startWorkflows([dependent])
     except SimulatedCrash:
         os._exit(29)
@@ -95,8 +99,11 @@ class WorkflowDependencyTests(unittest.TestCase):
                 # Failed validation must not reserve its submission key.
                 self.workflows.enqueueWorkflow(APIAction(depends_on='known'), submission_key=f'request-{index}')
         workflow_id = self.workflows.enqueueWorkflow([APIAction(producer_key='earlier'), APIAction(depends_on='earlier')])
+        advanceWorkers(self.workflows)
         self.workflows.startWorkflows([workflow_id])
+        advanceWorkers(self.workflows)
         self.workflows.progressActiveState()
+        advanceWorkers(self.workflows)
         self.workflows.progressActiveState()
         self.assertEqual(self.workflows.workflowStatus(workflow_id), ActionStatus.COMPLETED)
 
@@ -114,16 +121,20 @@ class WorkflowDependencyTests(unittest.TestCase):
             with self.subTest(condition=condition), self.assertRaisesRegex(ValueError, 'canceled dependency'):
                 self.workflows.enqueueWorkflow(APIAction(depends_on=condition))
         alternative = self.workflows.enqueueWorkflow(APIAction(depends_on=['canceled', 'OR', 'alternative']))
+        advanceWorkers(self.workflows)
         self.workflows.startWorkflows([alternative])
         self.assertEqual(self.workflows.workflowStatus(alternative), ActionStatus.PENDING)
         successful = self.workflows.enqueueWorkflow(APIAction(producer_key='successful'))
+        advanceWorkers(self.workflows)
         self.workflows.startWorkflows([successful])
         self.workflows.cancelWorkflow(successful)
         with self.workflows.conn as conn:
             self.assertEqual(self.workflows._dependencyKeyState(conn, 'successful'), {
                 'producer_is_known': True, 'producer_has_completed': True, 'depends_on_canceled_action': False})
         consumer = self.workflows.enqueueWorkflow(APIAction(depends_on='successful'))
+        advanceWorkers(self.workflows)
         self.workflows.startWorkflows([consumer])
+        advanceWorkers(self.workflows)
         self.workflows.progressActiveState()
         self.assertEqual(self.workflows.workflowStatus(consumer), ActionStatus.COMPLETED)
 
@@ -140,24 +151,33 @@ class WorkflowDependencyTests(unittest.TestCase):
         output = self.root / 'joined'
         join = self.workflows.enqueueWorkflow(APIAction([WriteFile('local', str(output), 'joined')],
                                               depends_on=['a', 'AND', ['b', 'OR', 'c']]))
+        advanceWorkers(self.workflows)
         self.workflows.startWorkflows(branches + [join])
         self.assertEqual(self.harness.submission_count, 0)
         self.assertTrue(all(self.workflows.workflowStatus(workflow) == ActionStatus.PENDING for workflow in branches + [join]))
         join_action = self.workflows.workflowState(join)['head_action_id']
         self.assertFalse(self.workflows.action_man[ActionClass.API].hasAction(join_action))
+        advanceWorkers(self.workflows)
         self.workflows.startWorkflows([producer])
+        advanceWorkers(self.workflows)
         self.workflows.progressActiveState()
+        advanceWorkers(self.workflows)
         self.workflows.startWorkflows()
         self.assertEqual(self.harness.submission_count, 3)
         self.assertTrue(all(self.workflows.workflowStatus(workflow) == ActionStatus.ACTIVE for workflow in branches))
         self.harness.status_by_api_key['transfer-2'] = 'SUCCEEDED'
+        advanceWorkers(self.workflows)
         self.workflows.progressActiveState(force_poll=True)
         with patch.object(self.harness, 'status', side_effect=AssertionError('Readiness queried provider')):
+            advanceWorkers(self.workflows)
             self.workflows.startWorkflows([join])
         self.assertFalse(output.exists())
         self.harness.status_by_api_key['transfer-1'] = 'SUCCEEDED'
+        advanceWorkers(self.workflows)
         self.workflows.progressActiveState(force_poll=True)
+        advanceWorkers(self.workflows)
         self.workflows.startWorkflows([join])
+        advanceWorkers(self.workflows)
         self.workflows.progressActiveState()
         self.assertEqual(output.read_text(), 'joined')
         self.assertEqual(self.workflows.workflowStatus(join), ActionStatus.COMPLETED)
@@ -177,19 +197,25 @@ class WorkflowDependencyTests(unittest.TestCase):
         dependent = self.workflows.enqueueWorkflow([APIAction([WriteFile('local', str(setup), 'setup')]),
                                          APIAction([WriteFile('local', str(output), 'output')], depends_on='ready')])
         independent = self.workflows.enqueueWorkflow(APIAction([WriteFile('local', str(unrelated), 'independent')]))
+        advanceWorkers(self.workflows)
         self.workflows.startWorkflows([producer, dependent])
+        advanceWorkers(self.workflows)
         self.workflows.progressActiveState(force_poll=True)
         self.assertEqual(self.workflows.workflowStatus(dependent), ActionStatus.PENDING)
         self.assertEqual(self.workflows.workflowState(dependent)['workflow_stage'], 1)
         blocked_id = self.workflows.workflowState(dependent)['head_action_id']
         self.assertFalse(self.workflows.action_man[ActionClass.API].hasAction(blocked_id))
         setup.write_text('preserve successful setup')
+        advanceWorkers(self.workflows)
         self.workflows.startWorkflows()
         self.assertTrue(unrelated.exists())
         self.assertFalse(output.exists())
         self.harness.status_by_api_key['transfer-1'] = 'SUCCEEDED'
+        advanceWorkers(self.workflows)
         self.workflows.progressActiveState(force_poll=True)
+        advanceWorkers(self.workflows)
         self.workflows.startWorkflows()
+        advanceWorkers(self.workflows)
         self.workflows.progressActiveState()
         self.assertEqual(self.workflows.workflowStatus(dependent), ActionStatus.COMPLETED)
         self.assertEqual(setup.read_text(), 'preserve successful setup')
@@ -218,6 +244,7 @@ class WorkflowDependencyTests(unittest.TestCase):
         active = self.workflows.enqueueWorkflow([HarnessGlobusTransfer(), APIAction(depends_on='required', producer_key='tail')])
         descendant = self.workflows.enqueueWorkflow(APIAction(depends_on='tail'))
         unrelated = self.workflows.enqueueWorkflow(HarnessGlobusTransfer())
+        advanceWorkers(self.workflows)
         self.workflows.startWorkflows([active, unrelated])
         self.assertEqual(self.harness.submission_count, 2)
         self.workflows.cancelWorkflow(root)
@@ -298,11 +325,15 @@ class WorkflowDependencyTests(unittest.TestCase):
         """Failure alone never satisfies a key or triggers cancellation propagation."""
         producer = self.workflows.enqueueWorkflow(HarnessGlobusTransfer(producer_key='failed'))
         consumer = self.workflows.enqueueWorkflow(APIAction(depends_on='failed'))
+        advanceWorkers(self.workflows)
         self.workflows.startWorkflows([producer])
         self.harness.status_by_api_key['transfer-1'] = 'FAILED'
+        advanceWorkers(self.workflows)
         self.workflows.progressActiveState(force_poll=True)
         for _ in range(2):
+            advanceWorkers(self.workflows)
             self.workflows.startWorkflows()
+            advanceWorkers(self.workflows)
             self.workflows.progressActiveState()
         self.assertEqual(self.workflows.workflowStatus(producer), ActionStatus.FAILED)
         self.assertEqual(self.workflows.workflowStatus(consumer), ActionStatus.PENDING)
@@ -318,9 +349,11 @@ class WorkflowDependencyTests(unittest.TestCase):
         producer = self.workflows.enqueueWorkflow([HarnessGlobusTransfer(producer_key='ready'),
                                          APIAction(producer_key='tail')])
         consumer = self.workflows.enqueueWorkflow(APIAction(depends_on=['ready', 'AND', 'tail']))
+        advanceWorkers(self.workflows)
         self.workflows.startWorkflows([producer])
         action_id = self.workflows.workflowState(producer)['head_action_id']
         self.workflows.action_man[ActionClass.TRANSFER].cancelOrResumeCancelingAction(action_id)
+        advanceWorkers(self.workflows)
         self.workflows.progressActiveState(force_poll=True)
         self.assertEqual(self.workflows.workflowStatus(producer), ActionStatus.CANCELED)
         self.assertEqual(self.workflows.workflowStatus(consumer), ActionStatus.CANCELED)
@@ -341,6 +374,7 @@ class WorkflowDependencyTests(unittest.TestCase):
         root = self.workflows.enqueueWorkflow(APIAction(producer_key='root'))
         active = self.workflows.enqueueWorkflow([HarnessGlobusTransfer(), APIAction(depends_on='root', producer_key='tail')])
         final = self.workflows.enqueueWorkflow(APIAction(depends_on='tail'))
+        advanceWorkers(self.workflows)
         self.workflows.startWorkflows([active])
         self.workflows._test_crash_at = 'workflow_cancellation_cascade_persisted'
         with self.assertRaises(SimulatedCrash):
@@ -360,6 +394,7 @@ class WorkflowDependencyTests(unittest.TestCase):
         expected_reasons[active] = CancellationReason.User
         self.workflows.conn.close()
         recovered = self._openWorkflows()
+        advanceWorkers(recovered)
         recovered.progressActiveState()
         self.assertTrue(all(recovered.workflowStatus(workflow) == ActionStatus.CANCELED for workflow in (root, active, final)))
         for workflow_id, reason in expected_reasons.items():
@@ -394,6 +429,7 @@ class WorkflowDependencyTests(unittest.TestCase):
         (self.root / 'producer').write_text('preserve completed effect')
         recovered = self._openWorkflows(database)
         self.assertEqual(recovered.workflowState(2)['head_action_id'], action_id)
+        advanceWorkers(recovered)
         recovered.progressActiveState()
         self.assertEqual(recovered.workflowStatus(2), ActionStatus.COMPLETED)
         self.assertEqual((self.root / 'consumer').read_text(), 'processed')
@@ -409,6 +445,7 @@ class WorkflowDependencyTests(unittest.TestCase):
         root = self.workflows.enqueueWorkflow(APIAction(producer_key='root'))
         descendants = [self.workflows.enqueueWorkflow([HarnessGlobusTransfer(), APIAction(depends_on='root')])
                        for _ in range(2)]
+        advanceWorkers(self.workflows)
         self.workflows.startWorkflows(descendants)
         self.harness.failed_cancellation_count = 1
         with self.assertRaisesRegex(RuntimeError, 'remote cancellation failure'):
@@ -418,6 +455,7 @@ class WorkflowDependencyTests(unittest.TestCase):
         self.assertEqual(self.harness.cancellation_count, 0)
         self.workflows.conn.close()
         recovered = self._openWorkflows()
+        advanceWorkers(recovered)
         recovered.progressActiveState()
         self.assertTrue(all(recovered.workflowStatus(workflow) == ActionStatus.CANCELED for workflow in descendants))
         self.assertEqual(self.harness.cancellation_count, 2)
@@ -441,8 +479,10 @@ class WorkflowDependencyTests(unittest.TestCase):
                 workflow = [initial] if state == 'completed' else [initial, APIAction([WriteFile('local', str(later), 'unexpected')])]
                 workflow_id = workflows.enqueueWorkflow(workflow)
                 if state != 'pending':
+                    advanceWorkers(workflows)
                     workflows.startWorkflows([workflow_id])
                 if state == 'completed':
+                    advanceWorkers(workflows)
                     workflows.progressActiveState()
                 with workflows.conn as conn:
                     recorded = conn.execute('SELECT action_id, action_status FROM actions ORDER BY workflow_stage').fetchall()
@@ -490,6 +530,7 @@ class WorkflowDependencyTests(unittest.TestCase):
         workflow_id = self.workflows.enqueueWorkflow([HarnessGlobusTransfer(), APIAction()])
         self.workflows._test_crash_at = 'workflow_head_scheduling_persisted'
         with self.assertRaises(SimulatedCrash):
+            advanceWorkers(self.workflows)
             self.workflows.startWorkflows([workflow_id])
         self.workflows._test_crash_at = 'workflow_cancellation_cascade_persisted'
         for _ in range(2):

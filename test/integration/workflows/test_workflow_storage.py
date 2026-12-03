@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from pydantic import ValidationError
 
+from support.action_manager_helpers import startWorkflows
 from support.action_manager_helpers import advanceWorkers
 from support.action_manager_helpers import DirectAPIActions
 from amscjobmanager.action_manager import ActionStatus, SimulatedCrash, _unser
@@ -52,26 +53,25 @@ class WorkflowStorageTests(unittest.TestCase):
                   GlobusTransfer('dest', '/output', 'source', '/input', depends_on='computed')]
         workflow_id = self.workflows.enqueueWorkflow(stages)
         with self.workflows.conn as conn:
-            rows = conn.execute('SELECT * FROM actions WHERE workflow_id = ? ORDER BY workflow_stage',
+            rows = conn.execute('SELECT * FROM workflow_action_records WHERE workflow_id = ? ORDER BY workflow_stage',
                                 (workflow_id,)).fetchall()
             columns = {row['name'] for row in conn.execute('PRAGMA table_info(workflows)')}
             tables = {row['name'] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
             action_columns = {row['name'] for row in conn.execute('PRAGMA table_info(actions)')}
-            foreign_keys = conn.execute('PRAGMA foreign_key_list(actions)').fetchall()
-        # Workflow identity uses one name in workflow storage and every owned
-        # action record; local compute-job storage is a separate API contract.
+            foreign_keys = conn.execute('PRAGMA foreign_key_list(workflow_actions)').fetchall()
+        # Membership lives outside the action records and references both owners.
         self.assertIn('workflows', tables)
         self.assertNotIn('jobs', tables)
         self.assertTrue({'workflow_id', 'workflow_group'} <= columns)
         self.assertTrue({'job_id', 'job_group'}.isdisjoint(columns))
-        self.assertIn('workflow_id', action_columns)
-        self.assertNotIn('job_id', action_columns)
-        self.assertTrue(any(row['table'] == 'workflows' and row['from'] == 'workflow_id'
-                            and row['to'] == 'workflow_id' for row in foreign_keys))
+        self.assertIn('workflow_actions', tables)
+        self.assertTrue({'workflow_id', 'workflow_stage', 'job_id'}.isdisjoint(action_columns))
+        self.assertEqual({(row['table'], row['from'], row['to']) for row in foreign_keys},
+                         {('workflows', 'workflow_id', 'workflow_id'), ('actions', 'action_id', 'action_id')})
         for table in ('computes', 'transfers', 'api_actions'):
             with self.subTest(table=table), self.workflows.conn as conn:
                 owned_columns = {row['name'] for row in conn.execute(f'PRAGMA table_info({table})')}
-                self.assertIn('workflow_id', owned_columns)
+                self.assertTrue({'workflow_id', 'details', 'action_status'}.isdisjoint(owned_columns))
                 self.assertNotIn('job_id', owned_columns)
         self.assertTrue({'workflow', 'head_action_id', 'head_action_type', 'head_action_class',
                          'head_action_status', 'cancellation_status'}.isdisjoint(columns))
@@ -88,7 +88,7 @@ class WorkflowStorageTests(unittest.TestCase):
         self.assertEqual(len({row['action_id'] for row in rows}), 3)
         # Status summaries must not deserialize or rebuild action definitions.
         with patch('amscjobmanager.workflow_data._unser', side_effect=AssertionError('Unexpected action read')), \
-             patch('amscjobmanager.workflow_data._ser', side_effect=AssertionError('Unexpected action serialization')):
+             patch('amscjobmanager.action_manager._ser', side_effect=AssertionError('Unexpected action serialization')):
             summary = self.workflows.workflowState(workflow_id)
             self.assertEqual(self.workflows.listWorkflows(), [summary])
         self.assertNotIn('workflow', summary)
@@ -108,9 +108,9 @@ class WorkflowStorageTests(unittest.TestCase):
             APIAction([WriteFile('local', str(second), 'second')], depends_on='same', producer_key='same'),
         ])
         with self.workflows.conn as conn:
-            ids = [row[0] for row in conn.execute('SELECT action_id FROM actions ORDER BY workflow_stage')]
+            ids = [row[0] for row in conn.execute('SELECT action_id FROM workflow_action_records ORDER BY workflow_stage')]
         advanceWorkers(self.workflows)
-        self.workflows.startWorkflows([workflow_id])
+        startWorkflows(self.workflows, [workflow_id])
         self.assertTrue(first.exists())
         self.assertFalse(second.exists())
         first.write_text('preserve completed effect')
@@ -127,7 +127,7 @@ class WorkflowStorageTests(unittest.TestCase):
         self.assertEqual(first.read_text(), 'preserve completed effect')
         self.assertEqual(second.read_text(), 'second')
         with recovered.conn as conn:
-            rows = conn.execute('SELECT action_id, action_status FROM actions ORDER BY workflow_stage').fetchall()
+            rows = conn.execute('SELECT action_id, action_status FROM workflow_action_records ORDER BY workflow_stage').fetchall()
         self.assertEqual([row['action_id'] for row in rows], ids)
         self.assertEqual([row['action_status'] for row in rows], ['COMPLETED', 'COMPLETED'])
 
@@ -135,13 +135,14 @@ class WorkflowStorageTests(unittest.TestCase):
         """Reuse a whole chain on retry and roll back partially inserted invalid chains."""
         workflow_id = self.workflows.enqueueWorkflow([APIAction(), APIAction()], submission_key='request')
         self.assertEqual(self.workflows.enqueueWorkflow([APIAction()] * 3, submission_key='request'), workflow_id)
-        # The first stage is inserted before classifying the invalid second one;
-        # failure must roll back its workflow, action row, and submission key.
-        with self.assertRaises(Exception):
-            self.workflows.enqueueWorkflow([APIAction(), object()], submission_key='invalid')
+        # The first stage and membership are inserted before the dependency
+        # check for stage two. A failed check must roll back both inserts.
+        with self.assertRaisesRegex(ValueError, 'Unknown dependency key'):
+            self.workflows.enqueueWorkflow([APIAction(), APIAction(depends_on='missing')], submission_key='invalid')
         with self.workflows.conn as conn:
             self.assertEqual(conn.execute('SELECT COUNT(*) FROM workflows').fetchone()[0], 1)
             self.assertEqual(conn.execute('SELECT COUNT(*) FROM actions').fetchone()[0], 2)
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM workflow_actions').fetchone()[0], 2)
             self.assertIsNone(conn.execute('SELECT workflow_id FROM workflows WHERE submission_key = ?', ('invalid',)).fetchone())
 
     def test_cancel_preserves_success_and_cancels_remaining_queued_stages(self):
@@ -154,7 +155,7 @@ class WorkflowStorageTests(unittest.TestCase):
         workflow_id = self.workflows.enqueueWorkflow([APIAction(producer_key='done'),
                                       APIAction([WriteFile('local', str(output), 'unexpected')])])
         advanceWorkers(self.workflows)
-        self.workflows.startWorkflows([workflow_id])
+        startWorkflows(self.workflows, [workflow_id])
         self.workflows.cancelWorkflow(workflow_id)
         self.assertEqual(self.workflows.workflowStatus(workflow_id), ActionStatus.CANCELED)
         self.assertEqual(self.workflows.headActionStatus(workflow_id), ActionStatus.COMPLETED)
@@ -163,7 +164,7 @@ class WorkflowStorageTests(unittest.TestCase):
         self.assertEqual(self.workflows.countWorkflowsWithStatus(ActionStatus.CANCELED), 1)
         with self.workflows.conn as conn:
             self.assertEqual([row[0] for row in conn.execute(
-                'SELECT action_status FROM actions ORDER BY workflow_stage')], ['COMPLETED', 'CANCELED'])
+                'SELECT action_status FROM workflow_action_records ORDER BY workflow_stage')], ['COMPLETED', 'CANCELED'])
         self.workflows.conn.close()
 
         recovered = WorkflowData(self.database)
@@ -178,7 +179,7 @@ class WorkflowStorageTests(unittest.TestCase):
         completed = recovered.enqueueWorkflow(APIAction())
         action_id = recovered.workflowState(completed)['head_action_id']
         advanceWorkers(recovered)
-        recovered.startWorkflows([completed])
+        startWorkflows(recovered, [completed])
         advanceWorkers(recovered)
         recovered.progress()
         recovered.cancelWorkflow(completed)
@@ -196,11 +197,11 @@ class WorkflowStorageTests(unittest.TestCase):
         workflow_id = self.workflows.enqueueWorkflow([APIAction([WriteFile('local', str(first), 'first')]),
                                       APIAction([WriteFile('local', str(second), 'second')])])
         with self.workflows.conn as conn:
-            ids = [row[0] for row in conn.execute('SELECT action_id FROM actions ORDER BY workflow_stage')]
+            ids = [row[0] for row in conn.execute('SELECT action_id FROM workflow_action_records ORDER BY workflow_stage')]
         self.workflows._test_crash_at = 'workflow_head_scheduling_persisted'
         with self.assertRaises(SimulatedCrash):
             advanceWorkers(self.workflows)
-            self.workflows.startWorkflows([workflow_id])
+            startWorkflows(self.workflows, [workflow_id])
         self.assertFalse(first.exists())
         self.workflows.conn.close()
 
@@ -218,16 +219,70 @@ class WorkflowStorageTests(unittest.TestCase):
         self.assertTrue(second.exists())
         self.assertEqual(recovered.workflowStatus(workflow_id), ActionStatus.COMPLETED)
 
-    def test_rows_enforce_stage_uniqueness_and_workflow_ownership(self):
-        """Use real SQL writes to reject duplicate stage positions and orphan actions."""
+    def test_releasing_head_rolls_back_on_action_write_failure(self):
+        """Keep both the workflow head and action pending when release cannot commit."""
         workflow_id = self.workflows.enqueueWorkflow(APIAction())
-        for replacement_workflow in (workflow_id, workflow_id + 99):
-            with self.subTest(workflow_id=replacement_workflow), self.assertRaises(sqlite3.IntegrityError):
+        with self.workflows.conn as conn:
+            conn.execute("""CREATE TRIGGER fail_release BEFORE UPDATE OF action_status ON actions
+                         WHEN NEW.action_status = 'WAITING'
+                         BEGIN SELECT RAISE(ABORT, 'test release failure'); END""")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'test release failure'):
+            self.workflows.startWorkflows([workflow_id])
+        self.assertEqual(self.workflows.workflowState(workflow_id)['workflow_stage'], -1)
+        self.assertEqual(self.workflows.headActionStatus(workflow_id), ActionStatus.PENDING)
+
+        # A manual release changes the head before the manager admits the action.
+        with self.workflows.conn as conn:
+            conn.execute('DROP TRIGGER fail_release')
+        self.workflows.startWorkflows([workflow_id])
+        state = self.workflows.workflowState(workflow_id)
+        self.assertEqual(state['workflow_stage'], 0)
+        self.assertEqual(state['head_action_status'], ActionStatus.WAITING)
+        self.assertEqual(state['workflow_status'], ActionStatus.PENDING)
+        self.assertFalse(self.workflows.getManager(ActionClass.API).hasAction(state['head_action_id']))
+
+    def test_membership_enforces_stage_uniqueness_and_workflow_ownership(self):
+        """Reject duplicate membership and links to missing workflows or actions."""
+        workflow_id = self.workflows.enqueueWorkflow(APIAction())
+        action_id = self.workflows.workflowState(workflow_id)['head_action_id']
+        with self.workflows.conn as conn:
+            unassigned = self.workflows.getManager(ActionClass.API).createAction(conn, APIAction())
+        # A stage has exactly one action, and each action can belong to one stage.
+        invalid = [(workflow_id, 0, unassigned), (workflow_id, 2, action_id),
+                   (workflow_id + 99, 0, unassigned), (workflow_id, 2, unassigned + 99)]
+        for membership in invalid:
+            with self.subTest(membership=membership), self.assertRaises(sqlite3.IntegrityError):
                 with self.workflows.conn as conn:
-                    conn.execute('INSERT INTO actions(workflow_id, workflow_stage, action_class, action_type, '
-                                 'action_status, details, last_status_change) '
-                                 'SELECT ?, workflow_stage, action_class, action_type, action_status, details, '
-                                 'last_status_change FROM actions WHERE workflow_id = ?', (replacement_workflow, workflow_id))
+                    conn.execute('INSERT INTO workflow_actions(workflow_id, workflow_stage, action_id) VALUES (?, ?, ?)',
+                                 membership)
+
+    def test_cancellation_uses_the_supplied_transaction_only_for_local_state_changes(self):
+        """Roll back queued cancellation and reject an admitted action in the caller transaction."""
+        workflow_id = self.workflows.enqueueWorkflow(APIAction())
+        action_id = self.workflows.workflowState(workflow_id)['head_action_id']
+        manager = self.workflows.getManager(ActionClass.API)
+
+        # Abort the outer transaction after cancellation to verify that the
+        # manager did not commit independently.
+        with self.assertRaisesRegex(RuntimeError, 'test rollback'):
+            with self.workflows.conn as conn:
+                self.assertEqual(manager.requestCancellation(action_id, conn=conn), ActionStatus.CANCELED)
+                self.assertEqual(manager.requestCancellation(action_id, conn=conn), ActionStatus.CANCELED)
+                raise RuntimeError('test rollback')
+        self.assertEqual(self.workflows.headActionStatus(workflow_id), ActionStatus.PENDING)
+
+        # Admit without launching a worker. An executing state still needs the
+        # manager-owned cancellation path even if no worker has launched yet.
+        self.workflows.startWorkflows([workflow_id])
+        manager._admitAction(action_id)
+        with patch.object(manager.workers, 'interrupt') as interrupt:
+            with self.workflows.conn as conn:
+                with self.assertRaisesRegex(ValueError, 'outside the caller transaction'):
+                    manager.requestCancellation(action_id, conn=conn)
+            self.assertEqual(self.workflows.headActionStatus(workflow_id), ActionStatus.SCHEDULING)
+            interrupt.assert_not_called()
+            self.assertEqual(manager.requestCancellation(action_id), ActionStatus.CANCELING)
+            interrupt.assert_called_once_with(action_id)
 
     def test_recover_cancellation_before_any_execution_record_exists(self):
         """Crash at scheduling and cancellation intents without running either stage.
@@ -241,7 +296,7 @@ class WorkflowStorageTests(unittest.TestCase):
         self.workflows._test_crash_at = 'workflow_head_scheduling_persisted'
         with self.assertRaises(SimulatedCrash):
             advanceWorkers(self.workflows)
-            self.workflows.startWorkflows([workflow_id])
+            startWorkflows(self.workflows, [workflow_id])
         self.workflows._test_crash_at = 'workflow_head_canceling_persisted'
         with self.assertRaises(SimulatedCrash):
             self.workflows.cancelWorkflow(workflow_id)
@@ -258,7 +313,7 @@ class WorkflowStorageTests(unittest.TestCase):
         self.assertEqual(recovered.workflowStatus(workflow_id), ActionStatus.CANCELED)
         with recovered.conn as conn:
             self.assertEqual([row[0] for row in conn.execute(
-                'SELECT action_status FROM actions ORDER BY workflow_stage')], ['CANCELED', 'CANCELED'])
+                'SELECT action_status FROM workflow_action_records ORDER BY workflow_stage')], ['CANCELED', 'CANCELED'])
         self.assertFalse(any(path.exists() for path in outputs))
 
     def test_dependency_metadata_roundtrips_json_and_rejects_invalid_shapes(self):
@@ -287,7 +342,7 @@ class WorkflowStorageTests(unittest.TestCase):
         with patch('amscjobmanager.workflow_data._unser', side_effect=AssertionError('Unexpected definition read')):
             self.assertEqual(self.workflows.workflowStatus(workflow_id), ActionStatus.PENDING)
         advanceWorkers(self.workflows)
-        self.workflows.startWorkflows([workflow_id])
+        startWorkflows(self.workflows, [workflow_id])
         self.assertEqual(self.workflows.headActionStatus(workflow_id), ActionStatus.COMPLETED)
         self.assertEqual(self.workflows.workflowState(workflow_id)['workflow_status'], ActionStatus.ACTIVE)
         self.assertEqual(self.workflows.countWorkflowsWithStatus(ActionStatus.ACTIVE), 1)
@@ -322,12 +377,12 @@ class WorkflowStorageTests(unittest.TestCase):
         workflow_id = self.workflows.enqueueWorkflow([APIAction([WriteFile('local', str(self.root), 'invalid')]),
                                       APIAction([WriteFile('local', str(output), 'unexpected')])])
         advanceWorkers(self.workflows)
-        self.workflows.startWorkflows([workflow_id])
+        startWorkflows(self.workflows, [workflow_id])
         self.assertEqual(self.workflows.workflowState(workflow_id)['workflow_status'], ActionStatus.FAILED)
         with self.workflows.conn as conn:
             self.assertEqual(conn.execute('SELECT workflow_status FROM workflows WHERE workflow_id = ?',
                                           (workflow_id,)).fetchone()[0], 'FAILED')
-            self.assertEqual([row[0] for row in conn.execute('SELECT action_status FROM actions ORDER BY workflow_stage')],
+            self.assertEqual([row[0] for row in conn.execute('SELECT action_status FROM workflow_action_records ORDER BY workflow_stage')],
                              ['FAILED', 'PENDING'])
         self.workflows.conn.close()
 
@@ -351,23 +406,16 @@ class WorkflowStorageTests(unittest.TestCase):
         """
         output = self.root / 'must-not-exist'
         workflow_id = self.workflows.enqueueWorkflow([APIAction(), APIAction([WriteFile('local', str(output), 'unexpected')])])
-        manager = self.workflows.action_man[ActionClass.API]
-        query = manager.queryRecordedStatus
+        crash_hook = self.workflows._maybeSimulateCrash
 
-        def cancel_before_returning(action_id, *, force_update=False):
-            """Read action_id (int), cancel its chain, and return the prior status tuple.
-
-            force_update (bool) is forwarded unchanged. Cancellation uses the
-            original query method to avoid recursively entering this hook.
-            """
-            result = query(action_id, force_update=force_update)
-            with patch.object(manager, 'queryRecordedStatus', query):
+        def cancel_after_execution(point):
+            """Cancel the workflow when reached point (str) precedes outcome projection."""
+            if point == 'action_state_persisted_before_workflow_head_update':
                 self.workflows.cancelWorkflow(workflow_id)
-            return result
+            crash_hook(point)
 
-        with patch.object(manager, 'queryRecordedStatus', side_effect=cancel_before_returning):
-            advanceWorkers(self.workflows)
-            self.workflows.startWorkflows([workflow_id])
+        with patch.object(self.workflows, '_maybeSimulateCrash', side_effect=cancel_after_execution):
+            startWorkflows(self.workflows, [workflow_id])
         advanceWorkers(self.workflows)
         self.workflows.progress()
         advanceWorkers(self.workflows)
@@ -378,25 +426,20 @@ class WorkflowStorageTests(unittest.TestCase):
             self.assertEqual(conn.execute('SELECT workflow_status FROM workflows WHERE workflow_id = ?',
                                           (workflow_id,)).fetchone()[0], 'CANCELED')
 
-    def test_action_and_workflow_status_updates_roll_back_together(self):
-        """Abort the workflow-status write after action projection and recover SQLite.
-
-        A temporary trigger simulates database failure in the shared transaction.
-        The action projection must roll back to SCHEDULING while workflow intent
-        stays ACTIVE. Reopening reconciles the completed execution without replay.
-        """
+    def test_failed_workflow_status_write_preserves_committed_action(self):
+        """Reopen after a failed workflow status write without replaying a completed action."""
         output = self.root / 'artifact'
         workflow_id = self.workflows.enqueueWorkflow(APIAction([WriteFile('local', str(output), 'original')]))
         with self.workflows.conn as conn:
             conn.execute("""CREATE TRIGGER fail_workflow_status BEFORE UPDATE OF workflow_status ON workflows
-                            WHEN OLD.workflow_status = 'ACTIVE' AND NEW.workflow_status = 'ACTIVE'
+                            WHEN OLD.workflow_status = 'PENDING' AND NEW.workflow_status = 'ACTIVE'
                             BEGIN SELECT RAISE(ABORT, 'simulated workflow status write failure'); END""")
         with self.assertRaisesRegex(sqlite3.IntegrityError, 'simulated workflow status write failure'):
             advanceWorkers(self.workflows)
-            self.workflows.startWorkflows([workflow_id])
+            startWorkflows(self.workflows, [workflow_id])
         self.assertEqual(output.read_text(), 'original')
-        self.assertEqual(self.workflows.workflowStatus(workflow_id), ActionStatus.ACTIVE)
-        self.assertEqual(self.workflows.headActionStatus(workflow_id), ActionStatus.SCHEDULING)
+        self.assertEqual(self.workflows.workflowStatus(workflow_id), ActionStatus.PENDING)
+        self.assertEqual(self.workflows.headActionStatus(workflow_id), ActionStatus.COMPLETED)
         output.write_text('preserve completed effect')
         with self.workflows.conn as conn:
             conn.execute('DROP TRIGGER fail_workflow_status')
@@ -422,7 +465,7 @@ class WorkflowStorageTests(unittest.TestCase):
         with manager as workflows:
             workflow_id = workflows.enqueueWorkflow([APIAction(), APIAction()])
             advanceWorkers(workflows)
-            workflows.startWorkflows([workflow_id])
+            startWorkflows(workflows, [workflow_id])
             workflows.cancelWorkflow(workflow_id)
             self.assertEqual(workflows.headActionStatus(workflow_id), ActionStatus.COMPLETED)
             self.assertEqual(workflows.workflowStatus(workflow_id), ActionStatus.CANCELED)

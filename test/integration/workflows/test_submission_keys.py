@@ -61,12 +61,12 @@ class SubmissionKeyTests(unittest.TestCase):
         first = self.workflows.enqueueWorkflow(self.action, workflow_group='original', submission_key='request')
         original = self.workflows.workflowState(first)
         with self.workflows.conn as conn:
-            actions = conn.execute('SELECT * FROM actions WHERE workflow_id = ? ORDER BY workflow_stage', (first,)).fetchall()
+            actions = conn.execute('SELECT * FROM workflow_action_records WHERE workflow_id = ? ORDER BY workflow_stage', (first,)).fetchall()
         retry = self.workflows.enqueueWorkflow([self.action, self.action], workflow_group='changed', submission_key='request')
         self.assertEqual(retry, first)
         self.assertEqual(self.workflows.workflowState(first), original)
         with self.workflows.conn as conn:
-            self.assertEqual(conn.execute('SELECT * FROM actions WHERE workflow_id = ? ORDER BY workflow_stage',
+            self.assertEqual(conn.execute('SELECT * FROM workflow_action_records WHERE workflow_id = ? ORDER BY workflow_stage',
                                           (first,)).fetchall(), actions)
         self.assertEqual(len(self.workflows.listWorkflows()), 1)
 

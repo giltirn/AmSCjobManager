@@ -17,12 +17,11 @@ import unittest
 from unittest.mock import patch
 
 from amscjobmanager import logging as manager_logging
-from amscjobmanager.action_manager import ActionStatus, SimulatedCrash, _ser
+from amscjobmanager.action_manager import ActionStatus, SimulatedCrash
 from amscjobmanager.actions_base import ActionClass
 from amscjobmanager.api_actions import APIAction, WriteFile
 from amscjobmanager.compute_actions import ExecuteJobComputeAction
 from amscjobmanager.compute_action_manager import ComputeActions
-from amscjobmanager.database import LockedConnection
 from amscjobmanager.workflow_data import WorkflowData
 from amscjobmanager.manager import WorkflowManager
 from amscjobmanager.workers import Workers, WorkerInterrupted, getThreadCurrentWorkerInterruptionEvent, clearThreadCurrentWorkerInterruptUnlessStopping
@@ -587,19 +586,16 @@ class ActionWorkerTests(unittest.TestCase):
         ignore an obsolete counter
         from the previous prototype, even if its value has no recognized meaning.
         """
-        raw_connection = sqlite3.connect(self.root / 'legacy.sqlite', check_same_thread=False)
-        raw_connection.row_factory = sqlite3.Row
-        connection = LockedConnection(raw_connection)
+        workflows = WorkflowData(self.root / 'recovery.sqlite')
+        connection = workflows.conn
         action = ExecuteJobComputeAction('local', '', '', '60', '/bin/true', [], 1, 0, rundir=str(self.root), nodes=1)
+        workflow_id = workflows.enqueueWorkflow(action)
+        action_id = workflows.workflowState(workflow_id)['head_action_id']
+        manager = workflows.getManager(ActionClass.COMPUTE)
         with connection as conn:
-            conn.execute('CREATE TABLE computes (action_id INTEGER PRIMARY KEY, machine TEXT, details BLOB, '
-                         'api_key TEXT, api_status TEXT, action_status TEXT, last_update INTEGER, workflow_id INTEGER, '
-                         'submission_attempts INTEGER NOT NULL DEFAULT 0, last_submission_attempt INTEGER, last_submission_error TEXT, '
-                         'submission_name TEXT NOT NULL)')
-            conn.execute('INSERT INTO computes(action_id, machine, details, api_key, action_status, last_update, workflow_id, submission_attempts, submission_name) '
-                         'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-                         (17, 'local', _ser(action), 'remote-1', 'SCHEDULING', 0, 1, 1, 'amscjm_fixture'))
-        manager = ComputeActions(connection)
+            conn.execute("UPDATE actions SET action_status = 'SCHEDULING' WHERE action_id = ?", (action_id,))
+            conn.execute('INSERT INTO computes(action_id, machine, api_key, last_update, submission_attempts, submission_name) '
+                         'VALUES (?, ?, ?, ?, ?, ?)', (action_id, 'local', 'remote-1', 0, 1, 'amscjm_fixture'))
         try:
             with connection as conn:
                 self.assertNotIn('next_step', {row[1] for row in conn.execute('PRAGMA table_info(computes)')})
@@ -607,28 +603,28 @@ class ActionWorkerTests(unittest.TestCase):
                  patch('amscjobmanager.compute_actions.executeJob', side_effect=AssertionError('duplicate submission')):
                 deadline = time.monotonic() + 2
                 manager.progress()
-                while manager.queryRecordedStatus(17)[0] != ActionStatus.ACTIVE:
+                while manager.queryRecordedStatus(action_id)[0] != ActionStatus.ACTIVE:
                     if time.monotonic() > deadline:
                         self.fail('Legacy action did not recover')
                     time.sleep(.005)
-            self.assertEqual(manager.queryRecordedStatus(17), (ActionStatus.ACTIVE, 'active'))
+            self.assertEqual(manager.queryRecordedStatus(action_id), (ActionStatus.ACTIVE, 'active'))
             manager.stopWorkers()
             for worker in list(manager._action_workers.values()):
                 worker.future.result(timeout=2)
             with connection as conn:
                 conn.execute('ALTER TABLE computes ADD COLUMN next_step INTEGER DEFAULT 99')
-                conn.execute("UPDATE computes SET action_status = 'SCHEDULING'")
+                conn.execute("UPDATE actions SET action_status = 'SCHEDULING'")
             recovered = ComputeActions(connection)
             try:
                 with patch('amscjobmanager.compute_action_manager.getJobState', return_value='active'), \
                      patch('amscjobmanager.compute_actions.executeJob', side_effect=AssertionError('duplicate submission')):
                     deadline = time.monotonic() + 2
                     recovered.progress()
-                    while recovered.queryRecordedStatus(17)[0] != ActionStatus.ACTIVE:
+                    while recovered.queryRecordedStatus(action_id)[0] != ActionStatus.ACTIVE:
                         if time.monotonic() > deadline:
                             self.fail('Obsolete counter prevented recovery')
                         time.sleep(.005)
-                self.assertEqual(recovered.queryRecordedStatus(17), (ActionStatus.ACTIVE, 'active'))
+                self.assertEqual(recovered.queryRecordedStatus(action_id), (ActionStatus.ACTIVE, 'active'))
             finally:
                 recovered.stopWorkers()
 

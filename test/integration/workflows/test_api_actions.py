@@ -16,6 +16,7 @@ import unittest
 from unittest.mock import patch
 
 from amscjobmanager import local_api
+from support.action_manager_helpers import startWorkflows
 from support.action_manager_helpers import advanceWorkers
 from support.action_manager_helpers import DirectAPIActions, DirectComputeActions, DirectGlobusActions
 from amscjobmanager.action_manager import ActionManager, ActionStatus, SimulatedCrash
@@ -143,7 +144,7 @@ class APIActionTests(unittest.TestCase):
                 with self.assertRaises(SimulatedCrash):
                     workflow_id = workflows.enqueueWorkflow(action)
                     advanceWorkers(workflows)
-                    workflows.startWorkflows([workflow_id])
+                    startWorkflows(workflows, [workflow_id])
                 manager = workflows.action_man[ActionClass.API]
                 action_id = workflows.workflowState(workflow_id)['head_action_id']
                 cursor = manager.getActionSummary(action_id).execution.next_operation if manager.hasAction(action_id) else 0
@@ -153,7 +154,7 @@ class APIActionTests(unittest.TestCase):
                 recovered = WorkflowData(database)
                 try:
                     advanceWorkers(recovered)
-                    recovered._submitSchedulingActions()
+                    recovered._syncWorkflowStatuses()
                     self.assertEqual(first.read_text(), 'sentinel' if cursor >= 1 else 'first')
                     self.assertEqual(second.read_text(), 'sentinel' if cursor >= 2 else 'second')
                     self.assertEqual(recovered.headActionStatus(workflow_id), ActionStatus.COMPLETED)
@@ -172,7 +173,7 @@ class APIActionTests(unittest.TestCase):
                                 WriteFile('local', str(self.root / 'third'), 'never')])
             workflow_id = workflows.enqueueWorkflow([action, APIAction([WriteFile('local', str(self.root / 'next'), 'never')])])
             advanceWorkers(workflows)
-            workflows.startWorkflows([workflow_id])
+            startWorkflows(workflows, [workflow_id])
             advanceWorkers(workflows)
             workflows.progress(force_poll=True)
             self.assertEqual(workflows.workflowStatus(workflow_id), ActionStatus.FAILED)
@@ -199,11 +200,13 @@ class APIActionTests(unittest.TestCase):
                 workflow_id = workflows.enqueueWorkflow(APIAction([WriteFile('local', str(target), 'first'), WriteFile('local', str(target), 'second')]))
                 with self.assertRaises(SimulatedCrash):
                     advanceWorkers(workflows)
-                    workflows.startWorkflows([workflow_id])
+                    startWorkflows(workflows, [workflow_id])
                 manager = workflows.action_man[ActionClass.API]
                 workflows._test_crash_at = 'action_canceled_before_workflow_head_update'
                 with self.assertRaises(SimulatedCrash):
                     workflows.cancelWorkflow(workflow_id)
+                    manager.progress()
+                    workflows._performPendingCancellations()
                 action_id = workflows.workflowState(workflow_id)['head_action_id']
                 self.assertEqual(manager.queryRecordedStatus(action_id)[0], ActionStatus.CANCELED)
                 self.assertEqual(workflows.workflowStatus(workflow_id), ActionStatus.CANCELING)
@@ -226,7 +229,7 @@ class APIActionTests(unittest.TestCase):
             self.assertIsInstance(manager, ActionManager)
             workflow_id = workflows.enqueueWorkflow(APIAction())
             advanceWorkers(workflows)
-            workflows.startWorkflows([workflow_id])
+            startWorkflows(workflows, [workflow_id])
             action_id = workflows.workflowState(workflow_id)['head_action_id']
             self.assertEqual(manager.queryRecordedStatus(action_id, force_update=True), (ActionStatus.COMPLETED, None))
             self.assertEqual(manager.waitForAction(action_id), ActionStatus.COMPLETED)
@@ -256,35 +259,33 @@ class APIActionTests(unittest.TestCase):
         workflow_id = workflows.enqueueWorkflow(APIAction([WriteFile('local', str(self.root / 'bad-cursor'), 'never')]))
         with self.assertRaises(SimulatedCrash):
             advanceWorkers(workflows)
-            workflows.startWorkflows([workflow_id])
+            startWorkflows(workflows, [workflow_id])
         with workflows.conn as conn:
             conn.execute('UPDATE api_actions SET next_operation = 2')
         workflows.conn.close()
         with self.assertRaisesRegex(ValueError, 'Invalid next_operation'):
             WorkflowData(self.database)
         with sqlite3.connect(self.database) as conn:
-            self.assertEqual(conn.execute('SELECT action_status, next_operation FROM api_actions').fetchone(), ('SCHEDULING', 2))
+            self.assertEqual(conn.execute('SELECT action_status, next_operation FROM api_actions JOIN actions USING (action_id)').fetchone(), ('SCHEDULING', 2))
         self.assertFalse((self.root / 'bad-cursor').exists())
 
-    def test_recovery_uses_stored_definition_and_status_reads_do_not_execute(self):
-        """Keep the original sequence when a recovery caller supplies amended inputs.
-
-        Stop after intent persistence, force status reads, then supply a different
-        definition to scheduleAction. Only the original persisted write may execute.
-        """
+    def test_recovery_uses_shared_definition_and_status_reads_do_not_execute(self):
+        """Recover the shared definition after a status query and repeated scheduling request."""
         workflows = WorkflowData(self.database, _test_crash_at='action_intent_persisted')
         original, amended = self.root / 'original', self.root / 'amended'
         workflow_id = workflows.enqueueWorkflow(APIAction([WriteFile('local', str(original), 'original')]))
         try:
             with self.assertRaises(SimulatedCrash):
                 advanceWorkers(workflows)
-                workflows.startWorkflows([workflow_id])
+                startWorkflows(workflows, [workflow_id])
             manager = workflows.action_man[ActionClass.API]
             action_id = workflows.workflowState(workflow_id)['head_action_id']
             self.assertEqual(manager.queryRecordedStatus(action_id, force_update=True), (ActionStatus.SCHEDULING, None))
             self.assertFalse(original.exists())
             manager._test_crash_at = None
-            self.assertIsNone(manager.scheduleAction(APIAction([WriteFile('local', str(amended), 'amended')]), workflow_id, action_id))
+            with workflows.conn as conn:
+                manager.scheduleAction(conn, action_id)
+            manager.progress()
             self.assertTrue(original.exists())
             self.assertFalse(amended.exists())
         finally:
@@ -301,7 +302,7 @@ class APIActionTests(unittest.TestCase):
         workflow_id = workflows.enqueueWorkflow(APIAction())
         action_id = workflows.workflowState(workflow_id)['head_action_id']
         advanceWorkers(workflows)
-        workflows.startWorkflows([workflow_id])
+        startWorkflows(workflows, [workflow_id])
         advanceWorkers(workflows)
         workflows.progress()
         self.assertEqual(workflows.workflowStatus(workflow_id), ActionStatus.COMPLETED)
@@ -310,7 +311,7 @@ class APIActionTests(unittest.TestCase):
         try:
             next_workflow = recovered.enqueueWorkflow([APIAction(), APIAction()])
             with recovered.conn as conn:
-                rows = conn.execute('SELECT action_id FROM actions WHERE workflow_id = ? ORDER BY workflow_stage',
+                rows = conn.execute('SELECT action_id FROM workflow_action_records WHERE workflow_id = ? ORDER BY workflow_stage',
                                     (next_workflow,)).fetchall()
                 self.assertEqual(conn.execute('SELECT action_status FROM actions WHERE action_id = ?',
                                               (action_id,)).fetchone()[0], 'COMPLETED')
@@ -341,7 +342,7 @@ class APIActionTests(unittest.TestCase):
                             APIAction([CopyFile(str(result), str(work / 'output'))])]
                 workflow_id = workflows.enqueueWorkflow(workflow)
                 advanceWorkers(workflows)
-                workflows.startWorkflows([workflow_id])
+                startWorkflows(workflows, [workflow_id])
                 deadline = time.monotonic() + 5
                 while workflows.workflowState(workflow_id)['workflow_stage'] < 2:
                     if time.monotonic() > deadline:

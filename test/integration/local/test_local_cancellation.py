@@ -13,6 +13,7 @@ from unittest.mock import patch
 from types import SimpleNamespace
 
 from amscjobmanager import api_general as api, local_api
+from support.action_manager_helpers import startWorkflows
 from support.action_manager_helpers import DirectComputeActions, advanceWorkers
 from amscjobmanager.action_manager import ActionStatus
 from amscjobmanager.compute_actions import ExecuteBatchScriptComputeAction
@@ -269,7 +270,7 @@ class LocalCancellationTests(unittest.TestCase):
                 nodes=1, ranks_per_node=1, gpus_per_rank=0,
             ))
             advanceWorkers(workflows)
-            workflows.startWorkflows([workflow_id])
+            startWorkflows(workflows, [workflow_id])
             with workflows.conn as conn:
                 jobid = conn.execute("SELECT api_key FROM computes").fetchone()[0]
             with local_api._local_jobs_lock:
@@ -279,21 +280,19 @@ class LocalCancellationTests(unittest.TestCase):
             with patch.object(local_api.os, "killpg", side_effect=PermissionError("denied")):
                 with self.assertRaises(PermissionError):
                     workflows.cancelWorkflow(workflow_id)
-            # The request raised before WorkflowData could copy the manager's status.
-            # Its workflow intent is durable while the head copy remains ACTIVE.
+            # Workflow and action cancellation are durable even if signaling fails.
             self.assertEqual(workflows.workflowStatus(workflow_id), ActionStatus.CANCELING)
-            self.assertEqual(workflows.workflowState(workflow_id)["head_action_status"], ActionStatus.ACTIVE)
+            self.assertEqual(workflows.workflowState(workflow_id)["head_action_status"], ActionStatus.CANCELING)
             with workflows.conn as conn:
-                self.assertEqual(conn.execute("SELECT action_status FROM computes").fetchone()[0], "CANCELING")
+                self.assertEqual(conn.execute("SELECT action_status FROM computes_execution").fetchone()[0], "CANCELING")
             self.assertEqual(local_api.getJobState(jobid), "active")
-            # Advance the deterministic cancellation worker, then let WorkflowData
-            # copy its recorded result without commanding another cancellation.
+            # Advance the deterministic cancellation worker, then finalize the workflow.
             advanceWorkers(workflows)
             workflows._performPendingCancellations()
             self.assertEqual(workflows.workflowState(workflow_id)["head_action_status"], ActionStatus.CANCELED)
             self.assertEqual(local_api.getJobState(jobid), "canceled")
             with workflows.conn as conn:
-                self.assertEqual(conn.execute("SELECT action_status FROM computes").fetchone()[0], "CANCELED")
+                self.assertEqual(conn.execute("SELECT action_status FROM computes_execution").fetchone()[0], "CANCELED")
             with workflows.conn as conn:
                 self.assertEqual(conn.execute("SELECT COUNT(*) FROM workflows").fetchone()[0], 1)
         finally:

@@ -58,21 +58,23 @@ Keep these identifiers distinct:
 - **Workflow `workflow_id`:** the integer returned by `WorkflowData.enqueueWorkflow()`.
 - **Workflow group `workflow_group`:** optional, nonunique metadata supplied at
   submission; it is separate from the unique `submission_key` used for retry safety.
-- **Action ID:** the `actions` table's integer primary key, assigned by WorkflowData
-  to every workflow step when the workflow is enqueued.
+- **Action ID:** the `actions` table's integer primary key, allocated when the
+  action manager inserts each step during enqueue.
 - **Remote API key:** the provider's compute job ID or Globus task ID, stored in
-  the action table's `api_key` column. Here “key” means an identifier, not a token.
+  the compute or transfer execution table. Here “key” means an identifier, not a token.
 - **Remote action name:** `amscjm_<action_id>`, used to recover a submitted action
   if the process stops before saving its remote ID.
 
-The manager database contains `workflows`, `actions`, `computes`, `transfers`, and
-`api_actions`. Each queued stage has an `actions` row with its workflow ID,
-zero-based stage index, concrete type, category, recorded status, and a pickled
-action definition. There is no workflow-level BLOB or separate ID allocator.
+The manager database stores workflow membership in `workflow_actions`, which
+maps each workflow and zero-based stage index to a unique action ID. The
+`actions` table stores each action's concrete type, category, recorded status,
+and pickled definition. The `computes`, `transfers`, and `api_actions` tables
+store execution metadata.
 `workflows` retains workflow metadata, the current stage, and a persisted
 `workflow_status`: PENDING, ACTIVE, COMPLETED, FAILED, CANCELING, or CANCELED.
-ACTIVE includes submission, provider-held work, and intermediate action
-completion; SCHEDULING and PROVIDER_HELD are only action statuses. CANCELING
+A workflow stays PENDING until its first action is admitted. ACTIVE persists
+across intermediate stage completions and dependency waits. WAITING,
+SCHEDULING, and PROVIDER_HELD apply to individual actions. CANCELING
 records workflow-wide cancellation intent; executing heads are always canceled.
 Globus INACTIVE and IRI compute held
 map to PROVIDER_HELD, preserving polling and cancellation of accepted work.
@@ -82,27 +84,32 @@ Workflow terminology applies to the Python interface, persisted records, and
 MCP fields. Individual compute jobs retain provider-oriented names such as
 `executeJob` and `cancelJob`; their provider IDs are distinct from workflow IDs.
 The package name and `AMSC_JOB_MANAGER_API_IMPL` environment variable are unchanged.
-This alpha schema does not migrate databases using the previous workflow field
-names; create a new workflow database for this version.
+Use a fresh workflow database when upgrading from the previous table format.
 
 Two additional read-only views centralize status rules:
 
 - `action_status_groups(group_name, action_status)` defines LIVE (ACTIVE and
   PROVIDER_HELD) and EXECUTING (SCHEDULING plus LIVE).
 - `action_status_mapping(action_status, workflow_status)` maps each head status
-  to its corresponding overall status. EXECUTING and COMPLETED map to ACTIVE;
-  other statuses map to themselves.
+  to its corresponding overall status. EXECUTING and COMPLETED map to ACTIVE,
+  WAITING maps to PENDING, and other statuses map to themselves.
 
 The views are generated from the shared `ActionStatus`/`ActionStatusGroup`
 definitions used by Python checks. Polling and `getLiveActions()` select LIVE
 members; execution supervision selects EXECUTING. Waiting for completion also
 includes CANCELING explicitly, rather than defining another group.
 
-Action managers own their execution records. WorkflowData copies their recorded
-statuses into `actions`, retaining completed stages after the head advances.
-The action projection and corresponding overall workflow status update commit
-together. Advancing past the final stage records workflow completion, while
-cancellation remains authoritative over late execution-status results.
+Action managers own writes to the shared `actions` table and their execution
+tables. The execution tables store provider IDs and statuses, submission
+diagnostics, or API operation checkpoints. WorkflowData owns the membership
+table and uses it to select heads and determine which action IDs to cancel.
+Managers can read the workflow ID through a view for execution context and
+inspection results. A scheduling request
+changes the selected action from PENDING to WAITING in the same transaction as
+head selection. Its manager then records SCHEDULING and creates the execution
+record in a single transaction. Advancing past the final stage records workflow
+completion, and a recorded cancellation takes precedence over late provider
+results.
 An externally canceled head first places its workflow in CANCELING so that
 reconciliation can finish cancellation of its remaining queued stages.
 `workflowStatus()` reads the persisted workflow status, and workflow listing filters

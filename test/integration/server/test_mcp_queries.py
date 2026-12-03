@@ -121,10 +121,10 @@ class MCPQueryTests(unittest.IsolatedAsyncioTestCase):
     async def _workflow(self, client, workflow_id, status):
         """Wait for workflow_id (int) to reach workflow status (str); return its record.
 
-        client (mcp.Client) is connected. Bound waiting to five seconds, keeping
-        reads independent of provider polling and response delivery.
+        client (mcp.Client) is connected. Allow eight seconds for separate manager
+        ticks to dispatch the worker and observe its committed result.
         """
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 8
         while time.monotonic() < deadline:
             response = await asyncio.wait_for(client.call_tool('list_workflows', {'workflow_id': workflow_id}), timeout=2)
             self.assertFalse(response.is_error)

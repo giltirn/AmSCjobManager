@@ -444,7 +444,7 @@ class WorkerRecoveryTests(unittest.TestCase):
         self.workflows.conn.close()
         with closing(sqlite3.connect(self.path)) as conn:
             self.assertEqual(conn.execute('SELECT action_status, api_key, submission_attempts '
-                                          'FROM computes').fetchone(), ('SCHEDULING', None, 1))
+                                          'FROM computes_execution').fetchone(), ('SCHEDULING', None, 1))
             self.assertEqual(conn.execute('SELECT settled FROM compute_wallet_actions').fetchone()[0], 0)
         self.workflows = self.openDatabase()
         owner = self.workflows.getManager(ActionClass.COMPUTE)
@@ -487,7 +487,7 @@ class WorkerRecoveryTests(unittest.TestCase):
                 self.workflows.conn.close()
                 with closing(sqlite3.connect(self.path)) as conn:
                     self.assertEqual(conn.execute('SELECT workflow_status FROM workflows').fetchone()[0], 'CANCELING')
-                    self.assertEqual(conn.execute('SELECT action_status FROM computes').fetchone()[0], 'CANCELING')
+                    self.assertEqual(conn.execute('SELECT action_status FROM computes_execution').fetchone()[0], 'CANCELING')
                     self.assertEqual(conn.execute('SELECT settled FROM compute_wallet_actions').fetchone()[0], 0)
                 self.workflows = self.openDatabase()
                 owner = self.workflows.getManager(ActionClass.COMPUTE)

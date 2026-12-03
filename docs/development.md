@@ -290,7 +290,7 @@ The public registration decorators remain owned by their domain modules.
 
 `ActionManager` is the abstract workflow-facing interface in `action_manager.py`.
 Implementations own their database schemas and transitions. Its public methods
-are `validateAction`, `scheduleAction`, `requestCancellation`, `progress`, `hasAction`, `getMaxActionId`, `queryRecordedStatus`,
+include `validateAction`, `createAction`, `scheduleAction`, `requestCancellation`, `progress`, `hasAction`, `getMaxActionId`, `queryRecordedStatus`,
 `updateStatuses`, `waitForAction`, `getLiveActions`, `getActionSummary`, `getActionDetails`, and
 `stopWorkers`.
 `getLiveActions` selects the LIVE group (ACTIVE and PROVIDER_HELD). EXECUTING
@@ -313,16 +313,23 @@ excludes scripts/arguments. WorkflowData's `getActionDetails()` also
 handles queued actions without manager records and is exposed as `get_action_info`
 with `detailed=true`; its summary form is the default.
 Keep stored remote paths unchanged rather than resolving them locally.
-WorkflowData allocates global action IDs and hands off durable workflow intents.
-`scheduleAction` records execution intent and returns None. `requestCancellation`
-returns the recorded status and signals a running execution worker after
-committing intent. A lookup callback supplies the workflow ID and definition
-when the manager has no record yet. `queryRecordedStatus` reads the manager's
-state and can optionally wake an existing worker for an early provider poll.
+`ActionManager.createAction` allocates global IDs in the shared `actions` table.
+WorkflowData writes the workflow ID, stage index, and new action ID to
+`workflow_actions` in the same transaction. During workflow cancellation,
+it identifies the pending action IDs and passes its transaction to
+`requestCancellation` for each.
+`scheduleAction` changes PENDING to WAITING in the same transaction as head
+selection. The action manager also owns changes to status and definitions
+during cancellation and restart. An executing action requires a
+`requestCancellation` call without a caller transaction. The manager commits
+the intent before signaling its worker.
+`queryRecordedStatus` reads recorded state and can wake an existing worker for
+an early provider poll.
 
 `ActionManager.progress()` reaps finished workers and starts missing workers
-from that manager's own unfinished records. The concrete managers supply the
-record scan and the execution and cancellation operations. A recorded
+from the shared records for its action category. It admits WAITING actions by
+recording SCHEDULING and initializing execution metadata in the same transaction.
+Concrete managers supply the execution and cancellation operations. A recorded
 CANCELING action waits for its execution worker to finish before the next
 eligible tick starts cancellation. If a thread fails to start, a later tick
 tries again. A new cancellation can supersede suspended execution, while
@@ -340,8 +347,8 @@ leaving the block. It yields a normal SQLite connection; neither connections
 nor cursors require SQL-method wrappers. Never hold its lock across API I/O or
 user input. At construction and during normal progression, WorkflowData
 delivers workflow cancellation intents before calling the managers' progress
-methods. Startup resumes existing records and missing handoffs before
-admitting pending workflows. WorkflowManager is single-use.
+methods. Startup recovers records already released to managers. The normal
+progression pass selects additional heads. WorkflowManager is single-use.
 
 
 `AsyncActionManager` in `async_action_manager.py` supplies the existing compute
@@ -521,10 +528,10 @@ registrations and handles cancellation using the recorded intent. Worker waits
 hold neither the database lock nor the lifecycle lock. Simulated crashes remain
 inspectable through their futures.
 
-WorkflowData starts newly eligible stages, explicitly resumes previous-session
-heads, and completes missing initial handoffs. Its ordinary polling paths only
-copy accepted managers' records; scheduling, provider polling, cancellation and
-bounded worker recovery continue independently inside those managers. Simulated
+WorkflowData selects newly eligible stages and reads authoritative action
+states to advance workflows. Managers handle admission and resume unfinished
+actions after startup. Workers handle scheduling, provider polling,
+cancellation and bounded retries. Simulated
 crashes and fatal/closed storage bypass worker retries. Reconstructing a manager
 forgets diagnostics and suspension, granting unfinished work a fresh budget.
 Provider identities, API cursors and wallet accounting remain durable. Keep all

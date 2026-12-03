@@ -79,7 +79,7 @@ read can authorize the next workflow step. Direct status API calls can still
 raise errors to their callers.
 
 For manual starts, use `workflows.startWorkflows([workflow_id, ...])` under the lock.
-An explicit list records scheduling intent for eligible heads without applying
+An explicit list releases eligible heads to WAITING without applying
 the automatic concurrency cap. The next progress pass can dispatch their workers.
 When using WorkflowData directly, call `progress()` to run each pass.
 
@@ -88,7 +88,8 @@ When using WorkflowData directly, call `progress()` to run each pass.
 | Head-action state | Meaning |
 | --- | --- |
 | `PENDING` | Action is queued, including dependency waits before the first stage or between stages. Its workflow consumes no active slot. |
-| `SCHEDULING` | Scheduling intent is durable; submission, deferred resource checks, or submission reconciliation is in progress. |
+| `WAITING` | The workflow has released the action and the action manager can admit it on the next tick. |
+| `SCHEDULING` | The action manager has admitted the action; submission, deferred resource checks, or submission reconciliation is in progress. |
 | `ACTIVE` | Remote action is live, including jobs queued by the remote scheduler. |
 | `PROVIDER_HELD` | Provider accepted the action but suspended execution. It remains live, polled, and cancellable. |
 | `COMPLETED` | Head action succeeded. There may be another workflow step to start. |
@@ -102,17 +103,17 @@ status. Serialized action definitions are not loaded or returned.
 The stage is `-1` before the first action and increases as steps are selected.
 
 `workflowStatus(workflow_id)` reads the persisted overall workflow status: PENDING,
-ACTIVE, COMPLETED, FAILED, CANCELING, or CANCELED. Workflows remain ACTIVE while
-their head is SCHEDULING, ACTIVE, PROVIDER_HELD, or an intermediate COMPLETED
-stage. COMPLETED is recorded after progression advances past the final stage.
+ACTIVE, COMPLETED, FAILED, CANCELING, or CANCELED. A workflow stays PENDING until
+the manager admits its first action. It then stays ACTIVE through intermediate
+stages, including dependency waits. COMPLETED is recorded after progression
+advances past the final stage.
 Inspect `head_action_status` for the separate execution state.
 
 Use `headActionStatus(workflow_id)` for the recorded head action status, including
 `SCHEDULING` and intermediate `COMPLETED`. With `return_api_status=True` it
 returns `(action_status, api_status)`, where the latter is the provider status
 string or `None` when unavailable. Set `force_poll=True` to wake supervisors
-for all active or provider-held heads and copy their currently recorded status without advancing
-workflow steps. The requested polls may finish after this call returns; read
+for all active or provider-held heads without advancing workflow steps. The requested polls may finish after this call returns; read
 again to observe their results. Failed polls retain the last known state and
 are logged.
 Call under the `WorkflowManager` lock while its background thread is running.
@@ -412,9 +413,9 @@ Each action has one worker thread. For compute and transfer actions,
 `AsyncActionManager` runs submission, status polling and cancellation sequentially
 through separate execution and cancellation-completion hooks. API actions run
 their complete remaining sequence directly on their worker, without periodic
-polling or a retry delay. `scheduleAction` persists
-intent and starts or reuses execution without waiting; `WorkflowData` observes recorded
-action states and advances workflow stages.
+polling or a retry delay. `scheduleAction` records that the action is WAITING.
+The action manager admits and dispatches it on a progress tick. `WorkflowData`
+reads recorded action states from the shared table and advances workflow stages.
 Nested calls can wait for shared authentication without occupying the workflow
 manager. Independent implementations initialize under separate client locks.
 
@@ -456,7 +457,8 @@ provider polling interval configured at manager construction. Its optional
 without waiting. Likewise, `force_poll=True` wakes an existing supervisor
 without waiting; its eventual successful poll updates the action record without
 another query or workflow pass. Poll failures retain existing state and are logged.
-`WorkflowData` copies the latest recorded state into the workflow on its next pass.
+The head action status is visible as soon as the manager records it.
+`WorkflowData` updates the overall workflow status on its next pass.
 
 Worker interruption and action cancellation are separate. `Workers.interrupt`
 asks the current Python call to finish running by raising `WorkerInterrupted`.

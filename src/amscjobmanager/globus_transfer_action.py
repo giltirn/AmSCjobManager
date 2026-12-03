@@ -3,7 +3,7 @@ from pydantic import ConfigDict, StrictStr
 from pydantic.dataclasses import dataclass
 from typing import Literal
 from .action_summaries import ActionSummary, registerActionSummarySchema
-from .actions_base import replaceWorkflowIdSubstring, TransferActionBase
+from .actions_base import ActionClass, replaceWorkflowIdSubstring, TransferActionBase
 from .action_info import registerActionSchema
 from .api_general import (
     cancelGlobusTransfer, findGlobusTransferByLabel, globusCopy,
@@ -79,6 +79,7 @@ class GlobusDataTransfers(AsyncActionManager):
         #"SUCCEEDED"  The task completed successfully.
         #"FAILED"  The task or one of its subtasks failed, expired, or was canceled.
         smap = { "ACTIVE" : ActionStatus.ACTIVE, "INACTIVE" : ActionStatus.PROVIDER_HELD, "SUCCEEDED" : ActionStatus.COMPLETED, "FAILED" : ActionStatus.FAILED }
+        kwargs.setdefault("action_class", ActionClass.TRANSFER)
         super().__init__(connection, "transfers", smap, **kwargs)
     def _queryStatusInternal(self, machine, api_key):
         return globusTransferStatus(api_key)

@@ -41,7 +41,7 @@ class WorkflowDependencyGroupTests(unittest.TestCase):
         # IDs belong to distinct tables: the second stage of the first workflow
         # means the next workflow's first action ID differs from its workflow ID.
         with self.workflows.conn as conn:
-            action_id = conn.execute('SELECT action_id FROM actions WHERE workflow_id = ?', (second,)).fetchone()[0]
+            action_id = conn.execute('SELECT action_id FROM workflow_action_records WHERE workflow_id = ?', (second,)).fetchone()[0]
         self.assertNotEqual(action_id, second)
 
     def test_split_join_and_nested_alternatives_include_both_directions(self):
@@ -72,7 +72,7 @@ class WorkflowDependencyGroupTests(unittest.TestCase):
         ])
         with self.workflows.conn as conn:
             action_ids = [row[0] for row in conn.execute(
-                'SELECT action_id FROM actions WHERE workflow_id = ? ORDER BY workflow_stage', (child,))]
+                'SELECT action_id FROM workflow_action_records WHERE workflow_id = ? ORDER BY workflow_stage', (child,))]
         with patch('amscjobmanager.workflow_data._unser', side_effect=AssertionError('Definitions unpickled')):
             group = self.workflows.listWorkflowDependencyGroups(child)[0]
         self.assertEqual([row['workflow_id'] for row in group], [parent, child])

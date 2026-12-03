@@ -14,6 +14,7 @@ from pydantic import TypeAdapter, ValidationError
 from pydantic.dataclasses import dataclass
 
 from support.action_manager_helpers import DirectComputeActions
+from support.action_manager_helpers import admitAction
 from amscjobmanager.action_manager import ActionStatus
 from amscjobmanager.action_summaries import registerActionSummarySchema
 from amscjobmanager.action_info import registerActionSchema
@@ -70,12 +71,13 @@ class ComputeActionQueryTests(unittest.TestCase):
         """
         workflow_id = self.workflows.enqueueWorkflow([action, action])
         action_id = self.workflows.workflowState(workflow_id)['head_action_id']
-        self.computes._recordSchedulingIntentIfNew(action, workflow_id, action_id)
+        admitAction(self.computes, action_id)
         with self.computes.conn as conn:
-            conn.execute('''UPDATE computes SET action_status = ?, api_status = ?,
+            conn.execute('UPDATE actions SET action_status = ? WHERE action_id = ?', (status.name, action_id))
+            conn.execute('''UPDATE computes SET api_status = ?,
                 api_key = ?, submission_attempts = ?, last_submission_attempt = ?,
                 last_submission_error = ? WHERE action_id = ?''',
-                         (status.name, api_status, None if status == ActionStatus.SCHEDULING else 'provider-id',
+                         (api_status, None if status == ActionStatus.SCHEDULING else 'provider-id',
                           0 if status == ActionStatus.SCHEDULING else 1,
                           None if status == ActionStatus.SCHEDULING else 1234,
                           'server diagnostic' if status == ActionStatus.FAILED else None, action_id))
@@ -178,7 +180,7 @@ class ComputeActionQueryTests(unittest.TestCase):
         workflow_id = self.workflows.enqueueWorkflow(action)
         action_id = self.workflows.workflowState(workflow_id)['head_action_id']
         transfers = self.workflows.getManager(ActionClass.TRANSFER)
-        transfers._recordSchedulingIntentIfNew(action, workflow_id, action_id)
+        admitAction(transfers, action_id)
         info = transfers.getActionSummary(action_id)
         self.assertEqual(info.summary.origin, 'source:/in/<WORKFLOWID>')
         self.assertEqual(info.summary.destination, 'destination:/out/<WORKFLOWID>')

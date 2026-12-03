@@ -1,6 +1,8 @@
 import sqlite3
 import pickle
+import json
 from abc import ABC, abstractmethod
+from contextlib import nullcontext
 from enum import Enum
 from threading import RLock
 from typing import Callable, Literal
@@ -8,7 +10,7 @@ import time
 from pydantic import TypeAdapter
 
 from .action_summaries import ActionSummaryType
-from .actions_base import ActionDefinition
+from .actions_base import ActionClass, ActionDefinition, actionClass
 from .database import DatabaseClosed, DatabaseFailed, LockedConnection
 from .action_info import ManagedActionDetails, ManagedActionSummary, hasActionSchema, WorkerFailure
 from .manager_functions import FunctionDefinition
@@ -43,6 +45,7 @@ class ActionStatus(Enum):
     CANCELED = 5 #cancellation was requested or the action was removed before submission
     CANCELING = 6 #cancellation intent is persisted but not yet reconciled
     PROVIDER_HELD = 7 #accepted work suspended by its provider; still live and cancellable
+    WAITING = 8 #eligible for admission, before execution intent
 
 
 class ActionStatusGroup(Enum):
@@ -64,9 +67,8 @@ def initializeActionStatusViews(connection: LockedConnection) -> None:
     None. action_status_groups has group_name/action_status (str enum names),
     one row per membership. action_status_mapping has action_status/workflow_status
     (str enum names), one row per ActionStatus. EXECUTING and COMPLETED heads
-    map to ACTIVE workflows; other statuses map to themselves. Final workflow
+    map to ACTIVE workflows and WAITING maps to PENDING. Final workflow
     completion and cancellation intent remain explicit WorkflowData transitions.
-    Existing views are retained; no action or workflow records are changed.
     """
     # Generate SQL literals exclusively from library enum names. The same group
     # definitions drive in-memory checks and database conditions without drift.
@@ -75,7 +77,8 @@ def initializeActionStatusViews(connection: LockedConnection) -> None:
     mapping = []
     for status in ActionStatus:
         workflow_status = ActionStatus.ACTIVE if (
-            status in ActionStatusGroup.EXECUTING.value or status == ActionStatus.COMPLETED) else status
+            status in ActionStatusGroup.EXECUTING.value or status == ActionStatus.COMPLETED) else (
+                ActionStatus.PENDING if status == ActionStatus.WAITING else status)
         mapping.append(f"('{status.name}', '{workflow_status.name}')")
     with connection as conn:
         conn.execute('CREATE VIEW IF NOT EXISTS action_status_groups(group_name, action_status) AS VALUES ' + memberships)
@@ -101,31 +104,78 @@ class ActionManager(ABC):
     recorded state. It allocates every action ID and supplies the same ID during
     recovery; action managers never allocate or replace IDs.
 
-    The base supplies worker lifecycle handling. Subclasses own storage and
-    explicitly pass execution/cancellation callables to the worker starters.
+    The base owns shared action storage and worker lifecycle handling.
+    Subclasses own execution metadata and perform the execution and cancellation.
     Each worker owns its local retry budget; the manager retains failure lists
     only for exhausted loops. Execution progress is durable, while suspension
     lists last for this manager instance. WorkflowData uses the public interface.
     """
 
-    def __init__(self, *, workers: Workers | None = None, lookup_action: Callable[[int], tuple[ActionDefinition, int]] | None = None):
-        """Initialize worker tracking and synchronization for an action manager.
+    def __init__(self, connection: LockedConnection, action_class: ActionClass, *,
+                 workers: Workers | None = None, _test_crash_at: str | None = None):
+        """Initialize shared action storage and worker tracking.
 
-        workers (Workers | None) is the registry used to launch and signal
-        execution threads; None creates a registry for this manager. lookup_action
-        optionally resolves a global action ID to (definition, workflow ID) for
-        cancellation of a missing record. Return None.
-        Subclass constructors must also open/create their own action records.
-        This constructor neither starts actions nor defines a polling policy."""
-        self._lookup_action = lookup_action
+        connection is the workflow database's locked SQLite connection.
+        action_class identifies the category this manager owns. workers is an
+        optional registry for launching threads. _test_crash_at selects an
+        injected crash boundary, or None to disable injection. Return None.
+        """
+        self.conn = connection
+        self.action_class = action_class
+        self._test_crash_at = _test_crash_at
+        initializeActionStatusViews(connection)
+        with self.conn as conn:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS actions (
+                    action_id INTEGER PRIMARY KEY,
+                    action_class TEXT NOT NULL,
+                    action_type TEXT NOT NULL,
+                    action_status TEXT NOT NULL,
+                    depends_on TEXT,
+                    producer_key TEXT,
+                    details BLOB NOT NULL,
+                    last_status_change INTEGER NOT NULL
+                )
+            """)
+            conn.execute('CREATE INDEX IF NOT EXISTS actions_by_producer_key ON actions(producer_key)')
+            conn.execute('CREATE INDEX IF NOT EXISTS actions_by_class_and_status ON actions(action_class, action_status)')
+
         self.workers = workers if workers is not None else Workers()
         self._action_workers = {}
         self._worker_lock = RLock()
         self._suspended_worker_failures: dict[int, list[WorkerFailure]] = {}
-        # Metadata reads can happen under the database lock. This separate lock
-        # guards memory only and never acquires the lifecycle or database lock.
+        # Details may be read under the database lock.
         self._worker_failure_lock = RLock()
         self._stopping = False
+
+    def _maybeSimulateCrash(self, point: str) -> None:
+        """Raise SimulatedCrash at the configured point (str), or return None."""
+        if point == self._test_crash_at:
+            raise SimulatedCrash(point)
+
+    def createAction(self, conn: sqlite3.Connection, action: ActionDefinition) -> int:
+        """Insert a validated action as PENDING and return its new global ID.
+
+        conn is the caller's locked SQLite transaction. action is the validated
+        definition to store. Commit belongs to the caller.
+        """
+        condition = action.depends_on
+        return conn.execute(
+            'INSERT INTO actions(action_class, action_type, action_status, '
+            'depends_on, producer_key, details, last_status_change) VALUES (?, ?, ?, ?, ?, ?, ?)',
+            (self.action_class.name, type(action).__name__, ActionStatus.PENDING.name,
+             None if condition is None else json.dumps(condition), action.producer_key, _ser(action), int(time.time())),
+        ).lastrowid
+
+    def scheduleAction(self, conn: sqlite3.Connection, action_id: int) -> None:
+        """Release the positive action_id for admission in the caller's transaction.
+
+        conn is the locked SQLite connection that commits the workflow head.
+        Set PENDING to WAITING and return None. The manager admits it on progress().
+        """
+        conn.execute('UPDATE actions SET action_status = ?, last_status_change = ? '
+                     'WHERE action_id = ? AND action_class = ? AND action_status = ?',
+                     (ActionStatus.WAITING.name, int(time.time()), action_id, self.action_class.name, ActionStatus.PENDING.name))
 
     worker_retry_delay = 30
     """Internal delay in seconds between unexpected worker failures and automatic retries."""
@@ -168,6 +218,8 @@ class ActionManager(ABC):
             for action_id, status in self._unfinishedActions():
                 if action_id in self._action_workers:
                     continue
+                if status == ActionStatus.WAITING and not self._admitAction(action_id):
+                    continue
                 # An execution suspension must not prevent an accepted
                 # cancellation. Keep those errors until the new thread starts.
                 canceling = status == ActionStatus.CANCELING
@@ -182,9 +234,41 @@ class ActionManager(ABC):
                 except RuntimeError as exc:
                     wfmanLog(f'Could not launch worker for action {action_id}: {exc}. Will retry on the next pass.')
 
-    @abstractmethod
     def _unfinishedActions(self) -> list[tuple[int, ActionStatus]]:
-        """Read this manager's unfinished records as (global action ID, status) pairs."""
+        """Return (global action ID, ActionStatus) pairs for this manager's released work."""
+        with self.conn as conn:
+            rows = conn.execute("SELECT action_id, action_status FROM actions WHERE action_class = ? "
+                                "AND action_status IN ('WAITING', 'SCHEDULING', 'ACTIVE', 'PROVIDER_HELD', 'CANCELING') "
+                                'ORDER BY action_id', (self.action_class.name,)).fetchall()
+        return [(row['action_id'], ActionStatus[row['action_status']]) for row in rows]
+
+    def _admitAction(self, action_id: int) -> bool:
+        """Admit a WAITING action by recording execution details and SCHEDULING atomically.
+
+        action_id is its positive global ID. Return True if admitted, False if
+        it is no longer waiting. A later progress pass can recover a committed
+        admission even if this worker never starts.
+        """
+        with self.conn as conn:
+            row = conn.execute("SELECT details FROM actions "
+                               "WHERE action_id = ? AND action_class = ? AND action_status = 'WAITING'",
+                               (action_id, self.action_class.name)).fetchone()
+            if row is None:
+                return False
+            self._initializeExecution(conn, action_id, _unser(row['details']))
+            conn.execute("UPDATE actions SET action_status = 'SCHEDULING', last_status_change = ? WHERE action_id = ?",
+                         (int(time.time()), action_id))
+        self._maybeSimulateCrash('action_intent_persisted')
+        wfmanLog(f'Initiating action of type {self.action_class.name} (action {action_id})')
+        return True
+
+    @abstractmethod
+    def _initializeExecution(self, conn: sqlite3.Connection, action_id: int, action: ActionDefinition) -> None:
+        """Create execution details for action (definition) and its positive action_id.
+
+        Use the manager's admission transaction conn (SQLite connection).
+        Return None without committing.
+        """
         raise NotImplementedError
 
     @abstractmethod
@@ -280,32 +364,46 @@ class ActionManager(ABC):
         with self._worker_failure_lock:
             return self._suspended_worker_failures.get(action_id, []).copy()
 
-    @abstractmethod
-    def scheduleAction(self, action: ActionDefinition, workflow_id: int, action_id: int) -> None:
-        """Record execution intent for progress() to dispatch.
+    def requestCancellation(self, action_id: int, *, conn: sqlite3.Connection | None = None) -> ActionStatus:
+        """Record cancellation for the positive global action ID and return its status.
 
-        action supplies the definition for a missing record. workflow_id and
-        action_id are positive workflow and global action database IDs. Return
-        None. An existing record retains its definition and status.
+        conn is an optional open transaction on the shared SQLite connection.
+        PENDING and WAITING actions become CANCELED within that transaction,
+        and already-canceling and terminal actions return their recorded status.
+        An executing action requires conn=None so the manager can commit
+        CANCELING before interrupting its worker. Supplying conn in that case
+        raises ValueError without changing the action.
         """
-        raise NotImplementedError
-
-    @abstractmethod
-    def requestCancellation(self, action_id: int) -> ActionStatus:
-        """Record cancellation for the positive global action ID and return its recorded status.
-
-        Signal any execution worker after committing intent. A subsequent
-        progress() pass dispatches cancellation once execution stops. Repeated
-        requests preserve an existing intent, terminal outcome or suspension.
-        """
-        raise NotImplementedError
+        # A caller already holding the database lock must never acquire the
+        # worker lock. Only the manager-owned transaction can signal a worker.
+        with self._worker_lock if conn is None else nullcontext():
+            with self.conn if conn is None else nullcontext(conn) as transaction:
+                row = transaction.execute('SELECT action_status FROM actions WHERE action_id = ? AND action_class = ?',
+                                          (action_id, self.action_class.name)).fetchone()
+                if row is None:
+                    raise ValueError(f'Unknown action_id: {action_id}')
+                status = ActionStatus[row['action_status']]
+                if status in (ActionStatus.PENDING, ActionStatus.WAITING):
+                    status = ActionStatus.CANCELED
+                elif status in ActionStatusGroup.EXECUTING.value:
+                    if conn is not None:
+                        raise ValueError(f'Action {action_id} is executing and requires cancellation outside the caller transaction')
+                    status = ActionStatus.CANCELING
+                else:
+                    return status
+                transaction.execute('UPDATE actions SET action_status = ?, last_status_change = ? WHERE action_id = ?',
+                                    (status.name, int(time.time()), action_id))
+            if status == ActionStatus.CANCELING:
+                self._maybeSimulateCrash('action_canceling_persisted')
+                self.workers.interrupt(action_id)
+            return status
 
     @abstractmethod
     def hasAction(self, action_id: int) -> bool:
-        """Check whether an action is recorded by this manager.
+        """Check whether an action has execution metadata in this manager.
 
         action_id (int) is the positive global action ID, not a stage index.
-        Return bool: True if its record exists, including a terminal record;
+        Return bool: True if execution metadata exists, including terminal records;
         False otherwise. Do not start execution or contact a provider."""
         raise NotImplementedError
 
@@ -315,7 +413,7 @@ class ActionManager(ABC):
 
         Take no arguments. Return int for the highest global action ID in this
         manager's records, including terminal actions, or None if there are no
-        records. Queued stages may have higher IDs in WorkflowData's actions table;
+        records. Queued stages may have higher IDs in the shared actions table;
         execution-manager records are only created when a stage is started.
         Do not allocate a new ID or change any record."""
         raise NotImplementedError
@@ -324,8 +422,7 @@ class ActionManager(ABC):
     def queryRecordedStatus(self, action_id: int, *, force_update=False) -> tuple[ActionStatus, str | None]:
         """Read an action's recorded status and optionally request a provider poll.
 
-        Used by WorkflowData to copy action state into its workflow head and by
-        callers inspecting progress. action_id (int) is the positive global
+        Used to request early polls and inspect progress. action_id (int) is the positive global
         action ID. force_update (bool, default False) requests an earlier API
         poll from an existing worker without waiting for its result. Managers
         without provider polling ignore this option. This method neither
@@ -353,7 +450,7 @@ class ActionManager(ABC):
         action_id (int) is the positive global action ID; check_freq (float,
         default 30) is the delay in seconds between reading its recorded state.
         Return ActionStatus, normally COMPLETED, FAILED or CANCELED, once it is
-        no longer SCHEDULING, ACTIVE, PROVIDER_HELD or CANCELING. This convenience method does
+        no longer WAITING, SCHEDULING, ACTIVE, PROVIDER_HELD or CANCELING. This convenience method does
         not start workers, perform provider polls or advance workflow stages.
         Exceptions retained by a worker, including simulated crashes, propagate
         to the caller. Call outside locks needed by the worker."""
@@ -363,7 +460,7 @@ class ActionManager(ABC):
                 worker = self._action_workers.get(action_id)
             if worker is not None and worker.future.done():
                 worker.future.result()
-            if status not in ActionStatusGroup.EXECUTING.value and status != ActionStatus.CANCELING:
+            if status not in ActionStatusGroup.EXECUTING.value and status not in (ActionStatus.CANCELING, ActionStatus.WAITING):
                 if worker is not None:
                     worker.future.result()
                 return status
@@ -426,31 +523,42 @@ class ActionManager(ABC):
                               phase='cancellation' if canceling else 'execution',
                               clear_suspension_at_start=True)
 
-    def resetActionForRestart(self, action_id: int, conn: sqlite3.Connection) -> None:
+    def resetActionForRestart(self, action_id: int, conn: sqlite3.Connection, replacement: ActionDefinition | None = None) -> None:
         """Forget a finished execution so the same action ID can execute afresh.
 
-        action_id (positive int) is a global action ID; a missing record is a
-        no-op. conn is this manager's shared SQLite connection inside its
-        caller's transaction. Return None. Subclasses validate terminal state
-        and remove owned execution/accounting records without committing.
+        action_id (positive int) identifies a pending, canceled, or failed
+        action owned by this manager. conn is its SQLite connection inside the
+        caller's transaction. replacement optionally supplies a validated
+        definition while preserving dependencies and position. Return None after
+        resetting to PENDING and deleting execution details without committing.
         Retain aggregate charges for prior executions. Reject live workers or
         nonterminal execution; never poll providers or cancel tasks here.
         """
-        # Never wait for the worker lock while holding the database lock: a
-        # finishing callback may hold that lock while waiting for the database.
+        # Manager progression can hold the worker lock while opening a database
+        # transaction. Fail promptly here to avoid reversing that lock order.
         if not self._worker_lock.acquire(blocking=False):
             raise RuntimeError(f'Action {action_id} worker is still finishing; retry restart shortly')
         try:
             worker = self._action_workers.get(action_id)
             if worker is not None and not worker.future.done():
                 raise RuntimeError(f'Action {action_id} worker is still running; retry restart shortly')
+            row = conn.execute('SELECT action_status FROM actions WHERE action_id = ? AND action_class = ?',
+                               (action_id, self.action_class.name)).fetchone()
+            if row is None or row['action_status'] not in ('PENDING', 'CANCELED', 'FAILED'):
+                raise ValueError(f'Action {action_id} cannot be reset from its recorded state')
             self._resetActionRecordForRestart(action_id, conn)
+            if replacement is None:
+                conn.execute("UPDATE actions SET action_status = 'PENDING', last_status_change = ? WHERE action_id = ?",
+                             (int(time.time()), action_id))
+            else:
+                conn.execute("UPDATE actions SET action_status = 'PENDING', last_status_change = ?, "
+                             'action_class = ?, action_type = ?, details = ? WHERE action_id = ?',
+                             (int(time.time()), actionClass(replacement).name, type(replacement).__name__, _ser(replacement), action_id))
             if worker is not None:
                 worker.stop.set()
             with self._worker_failure_lock:
                 self._suspended_worker_failures.pop(action_id, None)
-            # A completed callback must not inspect a discarded execution or
-            # interfere with a new worker using the same action ID.
+            # Drop the old registration so the next admission can use this ID.
             self._action_workers.pop(action_id, None)
             self.workers.discard(action_id)
         finally:

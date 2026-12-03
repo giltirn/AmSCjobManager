@@ -11,6 +11,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
+from support.action_manager_helpers import startWorkflows
 from support.action_manager_helpers import advanceWorkers
 from support.action_manager_helpers import DirectAPIActions, DirectComputeActions, DirectGlobusActions
 from amscjobmanager import actions_base, compute_action_manager, compute_actions, globus_transfer_action
@@ -88,7 +89,7 @@ class ProviderHeldTests(unittest.TestCase):
                 output = self.root / action_class.name
                 workflow_id = workflows.enqueueWorkflow([action, APIAction([WriteFile('local', str(output), 'done')])])
                 advanceWorkers(workflows)
-                workflows.startWorkflows([workflow_id])
+                startWorkflows(workflows, [workflow_id])
                 manager = workflows.getManager(action_class)
                 self.assertEqual(workflows.headActionStatus(workflow_id), ActionStatus.PROVIDER_HELD)
                 self.assertEqual(workflows.workflowStatus(workflow_id), ActionStatus.ACTIVE)
@@ -120,7 +121,7 @@ class ProviderHeldTests(unittest.TestCase):
                 workflows = self._newWorkflows()
                 workflow_id = workflows.enqueueWorkflow(action)
                 advanceWorkers(workflows)
-                workflows.startWorkflows([workflow_id])
+                startWorkflows(workflows, [workflow_id])
                 self.status[action_class].return_value = 'held' if action_class == ActionClass.COMPUTE else 'INACTIVE'
                 advanceWorkers(workflows)
                 workflows.progress(force_poll=True)
@@ -144,7 +145,7 @@ class ProviderHeldTests(unittest.TestCase):
                 workflows = self._newWorkflows()
                 workflow_id = workflows.enqueueWorkflow(action)
                 advanceWorkers(workflows)
-                workflows.startWorkflows([workflow_id])
+                startWorkflows(workflows, [workflow_id])
                 workflows.cancelWorkflow(workflow_id)
                 self.assertEqual(workflows.workflowStatus(workflow_id), ActionStatus.CANCELED)
                 self.assertEqual(workflows.headActionStatus(workflow_id), ActionStatus.CANCELED)
@@ -153,7 +154,7 @@ class ProviderHeldTests(unittest.TestCase):
         workflows = self._newWorkflows()
         workflow_id = workflows.enqueueWorkflow(self.actions[1])
         advanceWorkers(workflows)
-        workflows.startWorkflows([workflow_id])
+        startWorkflows(workflows, [workflow_id])
         self.assertEqual(workflows.workflowStatus(workflow_id), ActionStatus.FAILED)
         self.status[ActionClass.TRANSFER].reset_mock()
         self.cancel[ActionClass.TRANSFER].reset_mock()
@@ -173,7 +174,7 @@ class ProviderHeldTests(unittest.TestCase):
                     filename = conn.execute('PRAGMA database_list').fetchone()['file']
                 workflow_id = workflows.enqueueWorkflow(action)
                 advanceWorkers(workflows)
-                workflows.startWorkflows([workflow_id])
+                startWorkflows(workflows, [workflow_id])
                 workflows._test_crash_at = 'workflow_head_canceling_persisted'
                 with self.assertRaises(SimulatedCrash):
                     workflows.cancelWorkflow(workflow_id)
@@ -201,7 +202,7 @@ class ProviderHeldTests(unittest.TestCase):
                     filename = conn.execute('PRAGMA database_list').fetchone()['file']
                 workflow_id = workflows.enqueueWorkflow(action)
                 advanceWorkers(workflows)
-                workflows.startWorkflows([workflow_id])
+                startWorkflows(workflows, [workflow_id])
                 action_id = workflows.workflowState(workflow_id)['head_action_id']
                 workflows.conn.close()
                 recovered = self._newWorkflows(filename=filename, workers=True)
@@ -227,7 +228,7 @@ class ProviderHeldTests(unittest.TestCase):
         manager = workflows.action_man[ActionClass.COMPUTE]
         manager.poll_freq = .01
         advanceWorkers(workflows)
-        workflows.startWorkflows([workflow_id])
+        startWorkflows(workflows, [workflow_id])
         manager.progress()
         self._waitUntil(lambda: manager.queryRecordedStatus(action_id)[0] == ActionStatus.PROVIDER_HELD)
         with ThreadPoolExecutor(max_workers=1) as executor:

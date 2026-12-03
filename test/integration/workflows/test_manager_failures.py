@@ -110,6 +110,7 @@ class ManagerFailureTests(unittest.TestCase):
                     for owner in workflows.action_man.values():
                         owner.progress()
                     self.assertTrue(entered.wait(2))
+                    workflows._syncWorkflowStatuses()
                     with workflows.conn as conn:
                         conn.execute('PRAGMA query_only = ON')
                     release.set()
@@ -136,7 +137,7 @@ class ManagerFailureTests(unittest.TestCase):
             with closing(sqlite3.connect(database)) as conn:
                 self.assertEqual(conn.execute('SELECT workflow_status FROM workflows').fetchone()[0], 'ACTIVE')
                 self.assertEqual(conn.execute('SELECT action_status, next_operation '
-                                              'FROM api_actions').fetchone(), ('SCHEDULING', 0))
+                                              'FROM api_actions JOIN actions USING (action_id)').fetchone(), ('SCHEDULING', 0))
             self.assertTrue(output.exists())
 
             # query_only is connection-local: a fresh manager models

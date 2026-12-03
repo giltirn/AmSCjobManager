@@ -77,7 +77,7 @@ class DatabaseTests(unittest.TestCase):
             mapping = dict(conn.execute('SELECT action_status, workflow_status FROM action_status_mapping'))
             groups = conn.execute('SELECT group_name, action_status FROM action_status_groups').fetchall()
         self.assertEqual(mapping, {
-            'PENDING': 'PENDING', 'SCHEDULING': 'ACTIVE', 'ACTIVE': 'ACTIVE',
+            'PENDING': 'PENDING', 'WAITING': 'PENDING', 'SCHEDULING': 'ACTIVE', 'ACTIVE': 'ACTIVE',
             'PROVIDER_HELD': 'ACTIVE', 'COMPLETED': 'ACTIVE', 'FAILED': 'FAILED',
             'CANCELING': 'CANCELING', 'CANCELED': 'CANCELED',
         })

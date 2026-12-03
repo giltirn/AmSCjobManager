@@ -3,9 +3,9 @@ import uuid
 
 import math
 import time
-from typing import Callable, Literal
-from .actions_base import ActionDefinition
-from .action_manager import ActionManager, ActionStatus, ActionStatusGroup, SimulatedCrash, initializeActionStatusViews, _ser, _unser
+from typing import Literal
+from .actions_base import ActionClass, ActionDefinition
+from .action_manager import ActionManager, ActionStatus, ActionStatusGroup, SimulatedCrash, _unser
 from .action_info import ActionExecutionDetails, ManagedActionDetails, registerActionExecutionSchema
 from .logging import wfmanLog
 from .database import DatabaseClosed, DatabaseFailed, LockedConnection
@@ -50,7 +50,7 @@ class AsyncActionManager(ActionManager):
     def __init__(self, connection: LockedConnection, table_name, api_action_status_map : dict,
                  *, _test_crash_at: str | None = None,
                  scheduling_retry_delay=30, max_submission_attempts=3, workers: Workers | None = None, poll_freq=30,
-                 lookup_action: Callable[[int], tuple[ActionDefinition, int]] | None = None):
+                 action_class: ActionClass = ActionClass.COMPUTE):
         """Initialize remote-action storage, shared status views, and supervision settings.
 
         connection (LockedConnection) is WorkflowData's shared locking context manager.
@@ -60,35 +60,36 @@ class AsyncActionManager(ActionManager):
         (int, default 3) limits submissions. workers (Workers | None) supplies
         supervisor execution; poll_freq (float, default 30) is seconds between
         polls/recovery attempts. _test_crash_at (str | None) selects a test crash
-        boundary. lookup_action optionally resolves a missing global action ID to
-        (definition, workflow ID). Return None; existing records remain unchanged.
+        boundary. action_class is the owned action category. Return None; existing records remain unchanged.
         """
-        super().__init__(workers=workers, lookup_action=lookup_action)
+        super().__init__(connection, action_class, workers=workers, _test_crash_at=_test_crash_at)
         self.poll_freq = poll_freq
-        self.conn = connection
         self.table_name = table_name
         self.api_action_status_map = api_action_status_map #
-        self._test_crash_at = _test_crash_at
         self.scheduling_retry_delay = scheduling_retry_delay
         self.max_submission_attempts = max_submission_attempts
-        initializeActionStatusViews(self.conn)
         
         with self.conn as conn:        
             conn.execute(f"""
             CREATE TABLE IF NOT EXISTS {table_name} (
-            action_id INTEGER PRIMARY KEY,
+            action_id INTEGER PRIMARY KEY REFERENCES actions(action_id),
             machine TEXT,
-            details BLOB,
             api_key TEXT,
             api_status TEXT,
-            action_status TEXT,
             last_update INTEGER,
-            workflow_id INTEGER,
             submission_name TEXT NOT NULL,
             submission_attempts INTEGER NOT NULL DEFAULT 0,
             last_submission_attempt INTEGER,
             last_submission_error TEXT
             )
+            """)
+
+        self._execution_view = f'{table_name}_execution'
+        with self.conn as conn:
+            conn.execute(f"""
+                CREATE VIEW IF NOT EXISTS {self._execution_view} AS
+                SELECT e.*, a.workflow_id, a.action_status, a.details
+                FROM {self.table_name} e JOIN workflow_action_records a USING (action_id)
             """)
 
     def _authorizeSubmission(self, action_id, action) -> bool:
@@ -115,11 +116,6 @@ class AsyncActionManager(ActionManager):
         and perform no API calls so settlement and terminal state remain atomic.
         """
         return None
-
-    def _maybeSimulateCrash(self, point):
-        """Raise SimulatedCrash for matching point (str), otherwise return None."""
-        if point == self._test_crash_at:
-            raise SimulatedCrash(point)
 
     def _callApiOperation(self, action_id: int, operation, *args, failure_message: str,
                           record_error=False, update_timestamp=True, **kwargs):
@@ -163,64 +159,14 @@ class AsyncActionManager(ActionManager):
                         )
             return False, None
 
-    def _recordSchedulingIntentIfNew(self, action, workflow_id, action_id):
-        """Create a SCHEDULING record only for a previously unseen action ID.
+    def _initializeExecution(self, conn, action_id: int, action: ActionDefinition) -> None:
+        """Record a unique submission name for positive action_id and its definition.
 
-        Args:
-            action (object): Serializable action definition from the workflow.
-            workflow_id (int): Positive workflow ID owning the action.
-            action_id (int): Positive, WorkflowData-issued action ID.
-
-        Returns:
-            int: The action ID, whether its record was created or already
-                existed. Existing definitions and execution state are retained.
+        conn is the current admission transaction. Return None without committing.
         """
-        with self.conn as conn:
-            existing = conn.execute(
-                f"SELECT action_id FROM {self.table_name} WHERE action_id = ?",
-                (action_id,),
-            ).fetchone()
-            if existing is not None:
-                return existing["action_id"]
-
-            action = self.validateAction(action)
-            # Bind a fresh remote identity to this execution before submission.
-            # Crash recovery reuses it; explicit workflow restart removes the
-            # record so an old provider task cannot be mistaken for new work.
-            conn.execute(
-                f"INSERT INTO {self.table_name}(action_id, machine, details, api_key, api_status, action_status, last_update, workflow_id, submission_name) VALUES (?,?,?,?,?,?,?,?,?)",
-                (
-                    action_id,
-                    getattr(action, "machine", None),
-                    _ser(action),
-                    None,
-                    None,
-                    ActionStatus.SCHEDULING.name,
-                    int(time.time()),
-                    workflow_id,
-                    f"amscjm_{action_id}_{uuid.uuid4().hex}",
-                ),
-            )
-        self._maybeSimulateCrash("action_intent_persisted")
-        return action_id
-
-    def scheduleAction(self, action: ActionDefinition, workflow_id: int, action_id: int) -> None:
-        """Record action under the positive workflow and global action IDs. Return None.
-
-        action supplies the action definition for a missing record.
-        The next progress() pass can dispatch the recorded intent.
-        """
-        self._recordSchedulingIntentIfNew(action, workflow_id, action_id)
-
-    def _unfinishedActions(self) -> list[tuple[int, ActionStatus]]:
-        """Return (global action ID, ActionStatus) pairs for records needing supervision."""
-        statuses = (*ActionStatusGroup.EXECUTING.value, ActionStatus.CANCELING)
-        placeholders = ', '.join('?' for _ in statuses)
-        with self.conn as conn:
-            rows = conn.execute(f'SELECT action_id, action_status FROM {self.table_name} '
-                                f'WHERE action_status IN ({placeholders}) ORDER BY action_id',
-                                tuple(status.name for status in statuses)).fetchall()
-        return [(row['action_id'], ActionStatus[row['action_status']]) for row in rows]
+        conn.execute(f'INSERT INTO {self.table_name}(action_id, machine, last_update, submission_name) '
+                     'VALUES (?, ?, ?, ?)',
+                     (action_id, getattr(action, 'machine', None), int(time.time()), f'amscjm_{action_id}_{uuid.uuid4().hex}'))
 
     def hasAction(self, action_id):
         """Return whether this manager has persisted the supplied action ID."""
@@ -253,7 +199,7 @@ class AsyncActionManager(ActionManager):
         with self.conn as conn:
             action = conn.execute(
                 f"SELECT machine, api_key, action_status, submission_attempts, "
-                f"last_submission_attempt, submission_name FROM {self.table_name} "
+                f"last_submission_attempt, submission_name FROM {self._execution_view} "
                 "WHERE action_id = ?", (action_id,),
             ).fetchone()
         if action is None:
@@ -308,45 +254,13 @@ class AsyncActionManager(ActionManager):
         with self.conn as conn:
             self._recordStatusObservation(conn, action_id, api_status, finished=True,
                                           remote_work_submitted=api_key is not None)
-            conn.execute(
-                f"UPDATE {self.table_name} SET api_status = ?, action_status = ?, "
-                "last_update = ? WHERE action_id = ?",
-                (api_status, action_status.name, int(time.time()), action_id),
-            )
+            now = int(time.time())
+            conn.execute(f'UPDATE {self.table_name} SET api_status = ?, last_update = ? WHERE action_id = ?',
+                         (api_status, now, action_id))
+            conn.execute('UPDATE actions SET action_status = ?, last_status_change = ? WHERE action_id = ?',
+                         (action_status.name, now, action_id))
         self._maybeSimulateCrash("cancellation_settled")
         return action_id
-
-    def requestCancellation(self, action_id: int) -> ActionStatus:
-        """Record cancellation for the positive global action ID and return its status.
-
-        Look up a missing action definition through WorkflowData. Preserve
-        terminal states and previously recorded cancellation intent on repeat
-        requests. Interrupt execution only after the cancellation commits.
-        """
-        missing = None
-        if not self.hasAction(action_id):
-            if self._lookup_action is None:
-                raise ValueError(f'Unknown action_id: {action_id}')
-            missing = self._lookup_action(action_id)
-        with self._worker_lock:
-            if missing is not None:
-                action, workflow_id = missing
-                self._recordSchedulingIntentIfNew(action, workflow_id, action_id)
-            # Only a new intent interrupts execution. A repeat must leave
-            # any cancellation worker and its authentication waits alone.
-            with self.conn as conn:
-                row = conn.execute(f'SELECT action_status FROM {self.table_name} WHERE action_id = ?',
-                                   (action_id,)).fetchone()
-                if row is None:
-                    raise ValueError(f'Unknown action_id: {action_id}')
-                status = ActionStatus[row['action_status']]
-                if status not in ActionStatusGroup.EXECUTING.value:
-                    return status
-                conn.execute(f'UPDATE {self.table_name} SET action_status = ?, last_update = ? WHERE action_id = ?',
-                             (ActionStatus.CANCELING.name, int(time.time()), action_id))
-            self._maybeSimulateCrash('action_canceling_persisted')
-            self.workers.interrupt(action_id)
-            return ActionStatus.CANCELING
 
     def _reconcileScheduledAction(self, action_id):
         """Submit or recover a SCHEDULING action from its durable intent.
@@ -359,7 +273,7 @@ class AsyncActionManager(ActionManager):
         with self.conn as conn:
             action = conn.execute(
                 f"SELECT machine, details, workflow_id, api_key, action_status, submission_attempts, "
-                f"last_submission_attempt, submission_name FROM {self.table_name} WHERE action_id = ?",
+                f"last_submission_attempt, submission_name FROM {self._execution_view} WHERE action_id = ?",
                 (action_id,),
             ).fetchone()
         if action is None:
@@ -425,11 +339,12 @@ class AsyncActionManager(ActionManager):
                 )
                 with self.conn as conn:
                     self._recordStatusObservation(conn, action_id, None, finished=True)
-                    conn.execute(
-                        f"UPDATE {self.table_name} SET api_status = ?, action_status = ?, "
-                        "last_submission_error = ?, last_update = ? WHERE action_id = ? AND action_status = ?",
-                        (error, ActionStatus.FAILED.name, error, int(time.time()), action_id, ActionStatus.SCHEDULING.name),
-                    )
+                    now = int(time.time())
+                    changed = conn.execute("UPDATE actions SET action_status = 'FAILED', last_status_change = ? "
+                                           "WHERE action_id = ? AND action_status = 'SCHEDULING'", (now, action_id))
+                    if changed.rowcount:
+                        conn.execute(f'UPDATE {self.table_name} SET api_status = ?, last_submission_error = ?, last_update = ? '
+                                     'WHERE action_id = ?', (error, error, now, action_id))
                 return action_id
 
             # Reserve backend resources before recording a submission attempt.
@@ -477,7 +392,7 @@ class AsyncActionManager(ActionManager):
         # then let this supervisor process the recorded cancellation intent.
         with self.conn as conn:
             current_status = conn.execute(
-                f"SELECT action_status FROM {self.table_name} WHERE action_id = ?", (action_id,)
+                f"SELECT action_status FROM {self._execution_view} WHERE action_id = ?", (action_id,)
             ).fetchone()[0]
         if current_status != ActionStatus.SCHEDULING.name:
             return action_id
@@ -498,10 +413,12 @@ class AsyncActionManager(ActionManager):
             self._recordStatusObservation(conn, action_id, api_status,
                                           finished=api_status in self.terminal_api_statuses,
                                           remote_work_submitted=True)
-            conn.execute(
-                f"UPDATE {self.table_name} SET api_key = ?, api_status = ?, action_status = ?, last_update = ? WHERE action_id = ? AND action_status = ?",
-                (api_key, api_status, action_status.name, int(time.time()), action_id, ActionStatus.SCHEDULING.name),
-            )
+            now = int(time.time())
+            changed = conn.execute("UPDATE actions SET action_status = ?, last_status_change = ? "
+                                   "WHERE action_id = ? AND action_status = 'SCHEDULING'", (action_status.name, now, action_id))
+            if changed.rowcount:
+                conn.execute(f'UPDATE {self.table_name} SET api_status = ?, last_update = ? WHERE action_id = ?',
+                             (api_status, now, action_id))
         self._maybeSimulateCrash("action_state_persisted")
         return action_id
 
@@ -567,7 +484,7 @@ class AsyncActionManager(ActionManager):
         intent wins over the returned poll result.
         """
         with self.conn as conn:
-            action = conn.execute(f'SELECT machine, api_key, action_status FROM {self.table_name} WHERE action_id = ?',
+            action = conn.execute(f'SELECT machine, api_key, action_status FROM {self._execution_view} WHERE action_id = ?',
                                   (action_id,)).fetchone()
         if ActionStatus[action['action_status']] not in ActionStatusGroup.LIVE.value:
             return
@@ -578,9 +495,14 @@ class AsyncActionManager(ActionManager):
             self._recordStatusObservation(conn, action_id, api_status,
                                           finished=api_status in self.terminal_api_statuses,
                                           remote_work_submitted=True)
-            conn.execute(f'UPDATE {self.table_name} SET api_status = ?, action_status = ?, last_update = ? '
-                         'WHERE action_id = ? AND action_status = ?',
-                         (api_status, status.name, int(time.time()), action_id, action['action_status']))
+            now = int(time.time())
+            changed = conn.execute('UPDATE actions SET action_status = ?, last_status_change = '
+                                   'CASE WHEN action_status != ? THEN ? ELSE last_status_change END '
+                                   'WHERE action_id = ? AND action_status = ?',
+                                   (status.name, status.name, now, action_id, action['action_status']))
+            if changed.rowcount:
+                conn.execute(f'UPDATE {self.table_name} SET api_status = ?, last_update = ? WHERE action_id = ?',
+                             (api_status, now, action_id))
         self._maybeSimulateCrash("status_settled")
 
     def _resetActionRecordForRestart(self, action_id, conn) -> None:
@@ -591,24 +513,19 @@ class AsyncActionManager(ActionManager):
         worker failures preserve nonterminal state and cannot reach this reset.
         New scheduling generates a fresh provider name.
         """
-        row = conn.execute(f'SELECT action_status FROM {self.table_name} WHERE action_id = ?', (action_id,)).fetchone()
-        if row is None:
-            return
-        if row['action_status'] not in ('COMPLETED', 'FAILED', 'CANCELED'):
-            raise ValueError(f'Action {action_id} has not finished running')
         conn.execute(f'DELETE FROM {self.table_name} WHERE action_id = ?', (action_id,))
 
     def updateStatuses(self):
         """Take no arguments; wake ACTIVE and PROVIDER_HELD supervisors to poll, returning None."""
         with self.conn as conn:
-            actions = conn.execute(f'SELECT action_id FROM {self.table_name} WHERE action_status IN '
+            actions = conn.execute(f'SELECT action_id FROM {self._execution_view} WHERE action_status IN '
                                    "(SELECT action_status FROM action_status_groups WHERE group_name = 'LIVE')").fetchall()
         for action in actions:
             self.queryRecordedStatus(action['action_id'], force_update=True)
 
     def __str__(self):
         with self.conn as conn:
-            actions = conn.execute(f"SELECT api_key, action_status, api_status, last_update FROM {self.table_name}").fetchall()
+            actions = conn.execute(f"SELECT api_key, action_status, api_status, last_update FROM {self._execution_view}").fetchall()
             out = ""
             for t in actions:
                 out = out + f"({t['api_key']},{t['action_status']}[ {t['api_status']} ],{t['last_update']})\n"
@@ -632,8 +549,9 @@ class AsyncActionManager(ActionManager):
                 if worker is not None:
                     worker.wake.set()
         with self.conn as conn:
-            action = conn.execute(f'SELECT action_status, api_status FROM {self.table_name} WHERE action_id = ?',
-                                  (action_id,)).fetchone()
+            action = conn.execute(f'SELECT a.action_status, e.api_status FROM actions a '
+                                  f'LEFT JOIN {self.table_name} e USING (action_id) WHERE action_id = ? AND action_class = ?',
+                                  (action_id, self.action_class.name)).fetchone()
         if action is None:
             raise ValueError(f'Unknown action_id: {action_id}')
         return ActionStatus[action['action_status']], action['api_status']
@@ -647,7 +565,7 @@ class AsyncActionManager(ActionManager):
         """
         out = []
         with self.conn as conn:
-            entries = conn.execute(f'SELECT workflow_id, api_key, api_status, details FROM {self.table_name} WHERE action_status IN '
+            entries = conn.execute(f'SELECT workflow_id, api_key, api_status, details FROM {self._execution_view} WHERE action_status IN '
                                    "(SELECT action_status FROM action_status_groups WHERE group_name = 'LIVE')").fetchall()
             for entry in entries:
                 action = _unser(entry['details'])
@@ -669,7 +587,7 @@ class AsyncActionManager(ActionManager):
         occur; use the WorkflowManager lock while it runs.
         """
         with self.conn as conn:
-            entry = conn.execute(f'SELECT * FROM {self.table_name} WHERE action_id = ?', (action_id,)).fetchone()
+            entry = conn.execute(f'SELECT * FROM {self._execution_view} WHERE action_id = ?', (action_id,)).fetchone()
             if entry is None:
                 raise ValueError(f'Unknown action_id: {action_id}')
             action = _unser(entry['details'])

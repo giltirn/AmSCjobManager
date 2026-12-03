@@ -211,7 +211,7 @@ class ComputeActions(AsyncActionManager):
         if filters.statuses is not None:
             conditions.append('action_status IN (' + ','.join('?' for _ in filters.statuses) + ')')
             parameters.extend(filters.statuses)
-        query = 'SELECT action_id FROM computes'
+        query = 'SELECT action_id FROM computes_execution'
         if conditions:
             query += ' WHERE ' + ' AND '.join(conditions)
         query += ' ORDER BY action_id'
@@ -375,7 +375,7 @@ class ComputeActions(AsyncActionManager):
             existing = conn.execute('SELECT 1 FROM compute_wallet_actions WHERE action_id = ?', (action_id,)).fetchone()
 
             #Sanity check that the action is in SCHEDULING state
-            state = conn.execute('SELECT action_status FROM computes WHERE action_id = ?', (action_id,)).fetchone()
+            state = conn.execute('SELECT action_status FROM actions WHERE action_id = ?', (action_id,)).fetchone()
             if state[0] != ActionStatus.SCHEDULING.name:
                 return False
 

@@ -1,4 +1,3 @@
-from functools import partial
 from pathlib import Path
 import sqlite3
 from pydantic import BaseModel, Field, StrictBool, ValidationError
@@ -7,8 +6,8 @@ from .actions_base import ActionDefinition, ActionClass, actionClass, evaluateDe
 from .globus_transfer_action import GlobusDataTransfers
 from .compute_action_manager import ComputeActions
 from .api_action_manager import APIActions
-from .database import LockedConnection
-from .action_manager import ActionManager, ActionStatus, ActionStatusGroup, SimulatedCrash, initializeActionStatusViews, _ser, _unser
+from .database import DatabaseClosed, DatabaseFailed, LockedConnection
+from .action_manager import ActionManager, ActionStatus, ActionStatusGroup, SimulatedCrash, _unser
 from .logging import wfmanLog
 from .globals import addSandboxDirs, getSandboxDirs, removeSandboxDirs
 from .manager_functions import EmptyFunctionResult, FunctionArguments, FunctionDefinition, FunctionError
@@ -77,7 +76,6 @@ class WorkflowData:
         connection.row_factory = sqlite3.Row
         connection.execute('PRAGMA foreign_keys = ON')
         self.conn = LockedConnection(connection)
-        initializeActionStatusViews(self.conn)
         
         self._test_crash_at = _test_crash_at
         manager_factories = {
@@ -87,13 +85,6 @@ class WorkflowData:
         }
         if _test_action_manager_factories:
             manager_factories.update(_test_action_manager_factories)
-        self.action_man: dict[ActionClass, ActionManager] = {
-            action_class: factory(self.conn, _test_crash_at=self._test_crash_at,
-                                  lookup_action=partial(self._lookupActionForManager, action_class),
-                                  **({} if action_class == ActionClass.API else {"poll_freq": poll_freq}))
-            for action_class, factory in manager_factories.items()
-        }
-
         with self.conn as conn:
             # Workflow records identify the sequential head and retain durable
             # overall workflow status independently of action history.
@@ -109,23 +100,24 @@ class WorkflowData:
                     last_status_change INTEGER NOT NULL
                 )
             """)
+            conn.execute('CREATE INDEX IF NOT EXISTS workflows_by_workflow_status ON workflows(workflow_status)')
+
+            # Membership and order belong to the workflow. Actions retain a
+            # single owner so execution can resolve workflow-specific arguments.
             conn.execute("""
-                CREATE TABLE IF NOT EXISTS actions (
-                    action_id INTEGER PRIMARY KEY,
+                CREATE TABLE IF NOT EXISTS workflow_actions (
                     workflow_id INTEGER NOT NULL REFERENCES workflows(workflow_id),
                     workflow_stage INTEGER NOT NULL CHECK (workflow_stage >= 0),
-                    action_class TEXT NOT NULL,
-                    action_type TEXT NOT NULL,
-                    action_status TEXT NOT NULL,
-                    depends_on TEXT,
-                    producer_key TEXT,
-                    details BLOB NOT NULL,
-                    last_status_change INTEGER NOT NULL,
-                    UNIQUE (workflow_id, workflow_stage)
+                    action_id INTEGER NOT NULL UNIQUE REFERENCES actions(action_id),
+                    PRIMARY KEY (workflow_id, workflow_stage)
                 )
             """)
-            conn.execute('CREATE INDEX IF NOT EXISTS actions_by_producer_key ON actions(producer_key)')
-            conn.execute('CREATE INDEX IF NOT EXISTS workflows_by_workflow_status ON workflows(workflow_status)')
+            # Managers can read workflow context through this projection.
+            conn.execute("""
+                CREATE VIEW IF NOT EXISTS workflow_action_records AS
+                SELECT m.workflow_id, m.workflow_stage, a.*
+                FROM workflow_actions m JOIN actions a USING (action_id)
+            """)
 
             # This read-only projection keeps all head lookups consistent without
             # duplicating action metadata or execution status in the workflows table.
@@ -140,17 +132,25 @@ class WorkflowData:
                        COALESCE(a.action_type, 'NoneType') AS head_action_type,
                        COALESCE(a.action_status, 'COMPLETED') AS head_action_status,
                        a.details AS action_details
-                FROM workflows j LEFT JOIN actions a ON a.workflow_id = j.workflow_id
+                FROM workflows j LEFT JOIN workflow_action_records a ON a.workflow_id = j.workflow_id
                     AND a.workflow_stage = CASE WHEN j.workflow_stage = -1 THEN 0 ELSE j.workflow_stage END
             """)
+
+        self.action_man: dict[ActionClass, ActionManager] = {
+            action_class: factory(self.conn, _test_crash_at=self._test_crash_at,
+                                  action_class=action_class,
+                                  **({} if action_class == ActionClass.API else {"poll_freq": poll_freq}))
+            for action_class, factory in manager_factories.items()
+        }
 
         # Deliver persisted cancellations before managers recover workers.
         # Queued workflows wait for the normal progression pass.
         try:
-            self._submitSchedulingActions()
+            self._syncWorkflowStatuses()
             self._performPendingCancellations(raise_errors=True)
             for manager in self.action_man.values():
                 manager.progress()
+            self._syncWorkflowStatuses()
             with self.conn as conn:
                 self._restoreDependencyCanceledWorkflows(conn)
         except BaseException:
@@ -333,8 +333,8 @@ class WorkflowData:
         workflow_id (positive int) is a workflow database ID. Return list[dict]
         in workflow-stage order, each with action_id (positive global action ID,
         int) and action_status (ActionStatus enum). List positions are zero-based
-        workflow stages, not IDs. Include pending and historical stages; prefer
-        manager status when a manager record exists, otherwise use queued status.
+        workflow stages, not IDs. Include pending and historical stages and read
+        their statuses from the shared action records.
         Unknown workflows raise ValueError. Does not change records, start workers
         or poll providers; callers supply any running WorkflowManager lock.
         """
@@ -343,19 +343,10 @@ class WorkflowData:
             if conn.execute('SELECT 1 FROM workflows WHERE workflow_id = ?', (workflow_id,)).fetchone() is None:
                 raise ValueError(f'Workflow {workflow_id} does not exist')
             rows = conn.execute(
-                'SELECT action_id, action_class, action_status FROM actions '
+                'SELECT action_id, action_status FROM workflow_action_records '
                 'WHERE workflow_id = ? ORDER BY workflow_stage', (workflow_id,)).fetchall()
 
-            # Workers update manager records between workflow progression passes.
-            # Read through each manager to avoid reporting a stale copied status.
-            actions = []
-            for row in rows:
-                manager = self.getManager(ActionClass[row['action_class']])
-                status = ActionStatus[row['action_status']]
-                if manager.hasAction(row['action_id']):
-                    status, _ = manager.queryRecordedStatus(row['action_id'])
-                actions.append(dict(action_id=row['action_id'], action_status=status))
-            return actions
+            return [dict(action_id=row['action_id'], action_status=ActionStatus[row['action_status']]) for row in rows]
 
     def getActionSummary(self, action_id: int) -> ActionSummaryInfo:
         """Read curated action fields alongside recorded workflow and execution metadata.
@@ -379,15 +370,14 @@ class WorkflowData:
         workflow_stage (zero-based int), action_class/action_type (str),
         action_status (ActionStatus name), definition (concrete Pydantic action
         dataclass), detailed (always True), and execution (manager-owned Pydantic model, or None before
-        registration). Stored paths remain unexpanded. Manager status takes
-        precedence over the workflow's copied status. Unknown IDs raise
+        admission). Stored paths remain unexpanded. Unknown IDs raise
         ValueError. Do not poll or change records; callers supply any running
         WorkflowManager lock. Returned models are detached from stored state.
         """
         with self.conn as conn:
             # All queued stages have definitions, even before an execution
             # manager has created its own record for the action.
-            row = conn.execute('SELECT * FROM actions WHERE action_id = ?', (action_id,)).fetchone()
+            row = conn.execute('SELECT * FROM workflow_action_records WHERE action_id = ?', (action_id,)).fetchone()
             if row is None:
                 raise ValueError(f'Unknown action_id: {action_id}')
             action = _unser(row['details']).getActionDetails()
@@ -399,7 +389,6 @@ class WorkflowData:
             status = row['action_status']
             if manager.hasAction(action_id):
                 execution = manager.getActionDetails(action_id).execution
-                status = execution.action_status
             return ActionInfo(action_id=row['action_id'], workflow_id=row['workflow_id'],
                               workflow_stage=row['workflow_stage'], action_class=row['action_class'],
                               action_type=row['action_type'], action_status=status,
@@ -526,13 +515,9 @@ class WorkflowData:
                 depends_on_canceled_action = not evaluateDependencies(condition, knownProducerNotCanceled)
                 if depends_on_canceled_action:
                     raise ValueError(f'Workflow stage {stage} requires canceled dependency producers')
-                conn.execute(
-                    'INSERT INTO actions(workflow_id, workflow_stage, action_class, action_type, action_status, '
-                    'depends_on, producer_key, details, last_status_change) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-                    (workflow_id, stage, actionClass(action).name, type(action).__name__, ActionStatus.PENDING.name,
-                     None if condition is None else json.dumps(condition), getattr(action, 'producer_key', None),
-                     _ser(action), now),
-                )
+                action_id = self.getManager(actionClass(action)).createAction(conn, action)
+                conn.execute('INSERT INTO workflow_actions(workflow_id, workflow_stage, action_id) VALUES (?, ?, ?)',
+                             (workflow_id, stage, action_id))
             return workflow_id
 
     def _dependencyKeyState(self, conn: sqlite3.Connection, key: str) -> dict[str, bool]:
@@ -554,7 +539,7 @@ class WorkflowData:
                    COUNT(*) > 0 AND NOT COALESCE(MAX(a.action_status = 'COMPLETED' OR (
                        a.action_status NOT IN ('CANCELING', 'CANCELED') AND
                        j.workflow_status NOT IN ('CANCELING', 'CANCELED'))), 0) AS depends_on_canceled_action
-            FROM actions a JOIN workflows j ON j.workflow_id = a.workflow_id
+            FROM workflow_action_records a JOIN workflows j ON j.workflow_id = a.workflow_id
             WHERE a.producer_key = ?
         """, (key,)).fetchone()
         return {field: bool(row[field]) for field in
@@ -571,7 +556,7 @@ class WorkflowData:
         """
         restoring = set() if restoring is None else restoring
         rows = conn.execute('SELECT a.workflow_id, a.workflow_stage, a.action_status, a.depends_on, a.producer_key, '
-                            'w.workflow_status FROM actions a JOIN workflows w ON w.workflow_id = a.workflow_id '
+                            'w.workflow_status FROM workflow_action_records a JOIN workflows w ON w.workflow_id = a.workflow_id '
                             'ORDER BY a.action_id').fetchall()
         actions = [row for row in rows if row['action_status'] == 'COMPLETED' or row['workflow_id'] in restoring or (
             row['action_status'] not in ('CANCELING', 'CANCELED') and row['workflow_status'] not in ('CANCELING', 'CANCELED'))]
@@ -607,7 +592,7 @@ class WorkflowData:
         clear the cancellation reason and mark the workflow/stages PENDING.
         Manager reset operations must use conn without committing or polling.
         """
-        rows = conn.execute('SELECT * FROM actions WHERE workflow_id = ? ORDER BY workflow_stage', (workflow_id,)).fetchall()
+        rows = conn.execute('SELECT * FROM workflow_action_records WHERE workflow_id = ? ORDER BY workflow_stage', (workflow_id,)).fetchall()
         unfinished = [row for row in rows if row['action_status'] != 'COMPLETED']
         if not unfinished:
             raise ValueError(f'Workflow {workflow_id} has no unfinished actions')
@@ -616,17 +601,13 @@ class WorkflowData:
             raise ValueError(f'Workflow {workflow_id} has completed actions after unfinished stages')
         now = int(time.time())
         for row in unfinished:
-            self.getManager(ActionClass[row['action_class']]).resetActionForRestart(row['action_id'], conn)
-            self._maybeSimulateCrash('restart_action_record_reset')
-            action = replacements.get(row['action_id'])
-            if action is None:
-                conn.execute('UPDATE actions SET action_status = ?, last_status_change = ? WHERE action_id = ?',
-                             (ActionStatus.PENDING.name, now, row['action_id']))
+            manager = self.getManager(ActionClass[row['action_class']])
+            replacement = replacements.get(row['action_id'])
+            if replacement is None:
+                manager.resetActionForRestart(row['action_id'], conn)
             else:
-                conn.execute('UPDATE actions SET action_class = ?, action_type = ?, details = ?, action_status = ?, '
-                             'last_status_change = ? WHERE action_id = ?',
-                             (actionClass(action).name, type(action).__name__, _ser(action), ActionStatus.PENDING.name,
-                              now, row['action_id']))
+                manager.resetActionForRestart(row['action_id'], conn, replacement)
+            self._maybeSimulateCrash('restart_action_record_reset')
         conn.execute('UPDATE workflows SET workflow_stage = ?, workflow_status = ?, cancellation_reason = NULL, '
                      'last_status_change = ? WHERE workflow_id = ?', (first_stage, ActionStatus.PENDING.name, now, workflow_id))
 
@@ -644,7 +625,7 @@ class WorkflowData:
                       'AND cancellation_reason = ?', (ActionStatus.CANCELED.name, CancellationReason.UnsatisfiableDependency.name))}
         if not candidates:
             return
-        actions = conn.execute('SELECT workflow_id, workflow_stage FROM actions WHERE action_status != ?',
+        actions = conn.execute('SELECT workflow_id, workflow_stage FROM workflow_action_records WHERE action_status != ?',
                                (ActionStatus.COMPLETED.name,)).fetchall()
         candidates.intersection_update(row['workflow_id'] for row in actions)
 
@@ -702,7 +683,7 @@ class WorkflowData:
                 raise ValueError(f'Workflow {workflow_id} does not exist')
             if workflow['workflow_status'] not in ('FAILED', 'CANCELED'):
                 raise ValueError('Only FAILED or CANCELED workflows can be restarted')
-            rows = {row['action_id']: row for row in conn.execute('SELECT * FROM actions WHERE workflow_id = ?', (workflow_id,))}
+            rows = {row['action_id']: row for row in conn.execute('SELECT * FROM workflow_action_records WHERE workflow_id = ?', (workflow_id,))}
 
             # Validate every replacement before mutating manager/workflow state.
             validated = {}
@@ -773,14 +754,14 @@ class WorkflowData:
 
             # Ordinary passes without canceled producers need no graph scan.
             conditions = conn.execute("""
-                SELECT a.workflow_id, a.depends_on FROM actions a JOIN workflows j ON j.workflow_id = a.workflow_id
+                SELECT a.workflow_id, a.depends_on FROM workflow_action_records a JOIN workflows j ON j.workflow_id = a.workflow_id
                 WHERE j.workflow_status IN ('PENDING', 'ACTIVE')
                   AND a.action_status != 'COMPLETED' AND a.depends_on IS NOT NULL
             """).fetchall()
             if not conditions:
                 return sorted(canceling)
             canceled_producer = conn.execute("""
-                SELECT 1 FROM actions a JOIN workflows j ON j.workflow_id = a.workflow_id
+                SELECT 1 FROM workflow_action_records a JOIN workflows j ON j.workflow_id = a.workflow_id
                 WHERE a.producer_key IS NOT NULL AND a.action_status != 'COMPLETED'
                   AND (a.action_status IN ('CANCELING', 'CANCELED') OR
                        j.workflow_status IN ('CANCELING', 'CANCELED')) LIMIT 1
@@ -847,39 +828,21 @@ class WorkflowData:
 
         for workflow in workflows:
             try:
-                # Only executing heads need an action-manager request. PENDING
-                # means no scheduling intent was issued. Confirmed completed/failed
-                # history retains its actual outcome.
                 action_id = workflow['head_action_id']
-                head_status = ActionStatus[workflow['head_action_status']]
-                executing = head_status in ActionStatusGroup.EXECUTING.value or head_status == ActionStatus.CANCELING
-                resolved_status = head_status
-                if executing:
-                    manager = self.action_man[ActionClass[workflow['head_action_class']]]
-                    if head_status == ActionStatus.CANCELING:
-                        resolved_status, _ = manager.queryRecordedStatus(action_id)
-                    else:
-                        resolved_status = manager.requestCancellation(action_id)
-                    if resolved_status in ActionStatusGroup.EXECUTING.value or resolved_status == ActionStatus.CANCELING:
-                        # Copy observed progress only after the action manager
-                        # has recorded it. Workflow intent already makes a crash
-                        # before this copy safe to recover.
-                        if resolved_status != head_status:
-                            with self.conn as conn:
-                                conn.execute('UPDATE actions SET action_status = ?, last_status_change = ? WHERE action_id = ?',
-                                             (resolved_status.name, int(time.time()), action_id))
-                        continue
+                status = ActionStatus[workflow['head_action_status']]
+                if status in (*ActionStatusGroup.EXECUTING.value, ActionStatus.WAITING):
+                    manager = self.getManager(ActionClass[workflow['head_action_class']])
+                    status = manager.requestCancellation(action_id)
+                if status == ActionStatus.CANCELING:
+                    continue
 
                 self._maybeSimulateCrash('action_canceled_before_workflow_head_update')
                 with self.conn as conn:
-                    # Finish local bookkeeping atomically after the remote request
-                    # resolves (or immediately when no provider work is required).
-                    if resolved_status != head_status:
-                        conn.execute('UPDATE actions SET action_status = ?, last_status_change = ? WHERE action_id = ?',
-                                     (resolved_status.name, int(time.time()), action_id))
-                    conn.execute('UPDATE actions SET action_status = ?, last_status_change = ? '
-                                 'WHERE workflow_id = ? AND action_status = ?',
-                                 (ActionStatus.CANCELED.name, int(time.time()), workflow['workflow_id'], ActionStatus.PENDING.name))
+                    pending = conn.execute(
+                        "SELECT action_id, action_class FROM workflow_action_records WHERE workflow_id = ? AND action_status = 'PENDING'",
+                        (workflow['workflow_id'],)).fetchall()
+                    for action in pending:
+                        self.getManager(ActionClass[action['action_class']]).requestCancellation(action['action_id'], conn=conn)
                     conn.execute('UPDATE workflows SET workflow_status = ?, last_status_change = ? WHERE workflow_id = ?',
                                  (ActionStatus.CANCELED.name, int(time.time()), workflow['workflow_id']))
             except SimulatedCrash:
@@ -1025,7 +988,7 @@ class WorkflowData:
         with self.conn as conn:
             rows = conn.execute('''
                 SELECT w.workflow_id, w.workflow_status, a.action_id, a.producer_key, a.depends_on
-                FROM workflows w LEFT JOIN actions a ON a.workflow_id = w.workflow_id
+                FROM workflows w LEFT JOIN workflow_action_records a ON a.workflow_id = w.workflow_id
                 ORDER BY w.workflow_id, a.workflow_stage
             ''').fetchall()
 
@@ -1091,8 +1054,8 @@ class WorkflowData:
         """Return the head action's ActionStatus, optionally with its API status.
 
         workflow_id (int) identifies a workflow database row. force_poll (bool,
-        default False) requests earlier API polls for all ACTIVE/PROVIDER_HELD heads and copies
-        their currently recorded statuses without waiting for provider replies.
+        default False) requests earlier API polls for all ACTIVE/PROVIDER_HELD
+        heads without waiting for provider replies.
         This does not submit actions or advance workflow steps. Poll failures
         are logged and leave the last known status in place.
 
@@ -1137,47 +1100,27 @@ class WorkflowData:
                 raise ValueError(f'Workflow {workflow_id} does not exist')
             return ActionStatus[row['workflow_status']]
 
-    def _recordActionStatuses(self, updates: list[tuple[str, int, int]],
-                              expected_status: ActionStatus | tuple[ActionStatus, ...]) -> None:
-        """Atomically copy execution results into action rows and overall workflow status.
+    def _syncWorkflowStatuses(self) -> None:
+        """Record workflow outcomes from their authoritative action heads.
 
-        updates (list[tuple[str, int, int]]) contains action-status enum names,
-        Unix timestamps in seconds, and positive action IDs, respectively.
-        expected_status (ActionStatus | tuple[ActionStatus, ...]) lists allowed
-        prior recorded action states; a single state is also accepted.
-        Return None. Ignore stale action updates, preserve workflow cancellation
-        and other terminal outcomes, and only update the workflow's current head.
-        SCHEDULING, ACTIVE, PROVIDER_HELD and COMPLETED heads correspond to ACTIVE
-        workflows until progression advances beyond the final stage.
+        Take no arguments and return None. Preserve cancellation intent and
+        already-active workflows with pending or waiting heads. Forward
+        action-level cancellations through the workflow's dependency cascade.
         """
-        expected = (expected_status,) if isinstance(expected_status, ActionStatus) else expected_status
         with self.conn as conn:
-            observed_cancellation = set()
-            for status, timestamp, action_id in updates:
-                changed = conn.execute('UPDATE actions SET action_status = ?, last_status_change = ? '
-                                       'WHERE action_id = ? AND action_status IN (' + ','.join('?' for _ in expected) + ')',
-                                       (status, timestamp, action_id, *(item.name for item in expected)))
-                if changed.rowcount == 0:
-                    continue
-
-                if status in (ActionStatus.CANCELING.name, ActionStatus.CANCELED.name):
-                    observed_cancellation.add(conn.execute('SELECT workflow_id FROM actions WHERE action_id = ?',
-                                                           (action_id,)).fetchone()[0])
-
-                # Keep the execution projection and overall outcome in one
-                # transaction. A late poll must never clear cancellation intent.
-                # A canceled head still needs workflow reconciliation to close
-                # queued stages, so its workflow first records CANCELING.
-                conn.execute("UPDATE workflows SET workflow_status = CASE WHEN ? = 'CANCELED' THEN 'CANCELING' ELSE "
-                             '(SELECT workflow_status FROM action_status_mapping WHERE action_status = ?) END, '
-                             'last_status_change = ? '
-                             'WHERE (workflow_id, workflow_stage) = '
-                             '(SELECT workflow_id, workflow_stage FROM actions WHERE action_id = ?) '
-                             'AND workflow_status IN (?, ?)',
-                             (status, status, timestamp, action_id, ActionStatus.PENDING.name, ActionStatus.ACTIVE.name))
-
-            if observed_cancellation:
-                self._recordCancellationIntents(conn, list(observed_cancellation))
+            canceled = []
+            rows = conn.execute("SELECT h.workflow_id, h.workflow_status, h.head_action_status, m.workflow_status AS next_status "
+                                "FROM workflow_heads h JOIN action_status_mapping m ON h.head_action_status = m.action_status "
+                                "WHERE h.workflow_stage >= 0 AND h.workflow_status IN ('PENDING', 'ACTIVE') "
+                                "AND h.head_action_status NOT IN ('PENDING', 'WAITING')").fetchall()
+            for row in rows:
+                if row['head_action_status'] in ('CANCELING', 'CANCELED'):
+                    canceled.append(row['workflow_id'])
+                elif row['next_status'] != row['workflow_status']:
+                    conn.execute('UPDATE workflows SET workflow_status = ?, last_status_change = ? WHERE workflow_id = ?',
+                                 (row['next_status'], int(time.time()), row['workflow_id']))
+            if canceled:
+                self._recordCancellationIntents(conn, canceled)
 
     def _progressWorkflows(self, condition: Tuple[str, list | None], *, max_starts: int | None = None):
         """Start or advance selected sequential workflows using their stored actions.
@@ -1187,17 +1130,17 @@ class WorkflowData:
         or ('PENDING', None) for all pending workflows in ID order. max_starts
         (int | None) caps eligible starts in this pass; None is unlimited. Return
         None. Unsatisfied conditions remain PENDING without workers or capacity
-        use. Persist SCHEDULING before dispatch; retain prior statuses and IDs.
+        use. Release eligible heads to WAITING in the workflow transaction.
         """
-        pending_actions = []
+        released = 0
         with self.conn as conn:
             # Select current heads without consulting any action-manager tables.
-            query = ('SELECT workflow_id, workflow_stage, head_action_status FROM workflow_heads '
+            query = ('SELECT workflow_id, workflow_stage, workflow_status, head_action_status FROM workflow_heads '
                      'WHERE head_action_class != ? AND workflow_status IN (?, ?)')
             params = [ActionClass.NONE.name, ActionStatus.PENDING.name, ActionStatus.ACTIVE.name]
             if condition == ('PENDING', None):
-                query += ' AND workflow_status = ? AND head_action_status = ?'
-                params.extend([ActionStatus.PENDING.name, ActionStatus.PENDING.name])
+                query += ' AND head_action_status = ?'
+                params.append(ActionStatus.PENDING.name)
             elif condition == ('COMPLETE', None):
                 query += ' AND head_action_status = ?'
                 params.append(ActionStatus.COMPLETED.name)
@@ -1217,52 +1160,30 @@ class WorkflowData:
                 return completed[key]
 
             for workflow in workflows:
-                if max_starts is not None and len(pending_actions) >= max_starts:
+                if max_starts is not None and released >= max_starts:
                     break
                 # PENDING selects its current action; COMPLETED advances once.
                 # The -1 pre-start convention becomes stage zero on first start.
                 stage = max(workflow['workflow_stage'], 0)
                 if workflow['head_action_status'] == ActionStatus.COMPLETED.name:
                     stage += 1
-                action = conn.execute('SELECT action_id, action_class, depends_on FROM actions WHERE workflow_id = ? AND workflow_stage = ?',
+                action = conn.execute('SELECT action_id, action_class, depends_on FROM workflow_action_records WHERE workflow_id = ? AND workflow_stage = ?',
                                       (workflow['workflow_id'], stage)).fetchone()
                 now = int(time.time())
                 ready = action is None or evaluateDependencies(
                     None if action['depends_on'] is None else json.loads(action['depends_on']), completedProducer)
-                workflow_status = (ActionStatus.COMPLETED if action is None else
-                                   ActionStatus.ACTIVE if ready else ActionStatus.PENDING)
+                workflow_status = ActionStatus.COMPLETED.name if action is None else workflow['workflow_status']
                 head_stage = -1 if not ready and workflow['workflow_stage'] == -1 else stage
                 conn.execute('UPDATE workflows SET workflow_stage = ?, workflow_status = ?, last_status_change = ? '
                              'WHERE workflow_id = ? AND (workflow_stage != ? OR workflow_status != ?)',
-                             (head_stage, workflow_status.name, now, workflow['workflow_id'], head_stage, workflow_status.name))
+                             (head_stage, workflow_status, now, workflow['workflow_id'], head_stage, workflow_status))
                 if action is None or not ready:
                     continue
-                conn.execute('UPDATE actions SET action_status = ?, last_status_change = ? WHERE action_id = ?',
-                             (ActionStatus.SCHEDULING.name, now, action['action_id']))
-                # Blocked candidates require metadata only; load executable
-                # definitions after eligibility and capacity have been checked.
-                details = conn.execute('SELECT details FROM actions WHERE action_id = ?', (action['action_id'],)).fetchone()[0]
-                pending_actions.append((ActionClass[action['action_class']], _unser(details),
-                                        workflow['workflow_id'], action['action_id']))
+                self.getManager(ActionClass[action['action_class']]).scheduleAction(conn, action['action_id'])
+                released += 1
 
-        self._maybeSimulateCrash('workflow_head_scheduling_persisted')
-
-        # Hand off the same durable IDs on initial submission and crash recovery.
-        updates = []
-        for action_class, action, workflow_id, action_id in pending_actions:
-            wfmanLog(f'Initiating action of type {action_class.name} for {workflow_id}')
-            manager = self.action_man[action_class]
-            manager.scheduleAction(action, workflow_id, action_id)
-            try:
-                status, _ = manager.queryRecordedStatus(action_id)
-            except SimulatedCrash:
-                raise
-            except Exception as exc:
-                wfmanLog(f'Could not poll action {action_id} for workflow {workflow_id}: {exc}')
-                continue
-            updates.append((status.name, int(time.time()), action_id))
-        self._maybeSimulateCrash('action_state_persisted_before_workflow_head_update')
-        self._recordActionStatuses(updates, ActionStatus.SCHEDULING)
+        if released:
+            self._maybeSimulateCrash('workflow_head_scheduling_persisted')
 
     def startWorkflows(self, workflow_ids: list[int]) -> None:
         """Start or advance selected workflows on request.
@@ -1275,73 +1196,38 @@ class WorkflowData:
         if workflow_ids:
             self._progressWorkflows(('VALID_IN', workflow_ids))
 
-    def _submitSchedulingActions(self):
-        """Complete missing scheduling handoffs and copy accepted managers' recorded statuses.
-
-        Take no arguments; return None without waiting for API work. A missing
-        manager record requires the initial handoff using the original action ID
-        and definition. Accepted managers maintain their own execution retries;
-        this method only observes them. Constructor recovery explicitly resumes
-        previous-session actions, including accepted submissions.
-        """
-        with self.conn as conn:
-            workflows = conn.execute('SELECT * FROM workflow_heads WHERE head_action_status = ? AND workflow_status = ?',
-                                (ActionStatus.SCHEDULING.name, ActionStatus.ACTIVE.name)).fetchall()
-        updates = []
-        for workflow in workflows:
-            manager = self.action_man[ActionClass[workflow['head_action_class']]]
-            action_id = workflow['head_action_id']
-            # A failed initial handoff is a command failure, not a benign
-            # status-read failure. Let it stop progression for explicit recovery.
-            if not manager.hasAction(action_id):
-                manager.scheduleAction(_unser(workflow['action_details']), workflow['workflow_id'], action_id)
-            try:
-                status, _ = manager.queryRecordedStatus(action_id)
-            except SimulatedCrash:
-                raise
-            except Exception as exc:
-                wfmanLog(f"Could not read action {action_id} for workflow {workflow['workflow_id']}: {exc}")
-                continue
-            updates.append((status.name, int(time.time()), action_id))
-        self._recordActionStatuses(updates, ActionStatus.SCHEDULING)
-
     def _progressActiveActions(self, force_poll: bool = False) -> None:
-        """Copy live-action statuses recorded independently by their action managers.
+        """Request early provider polls for live workflow heads when forced.
 
-        force_poll (bool, default False) requests earlier supervisor API polls
-        without waiting. Record changed head statuses and return None. Log
-        read failures and retain cached state.
+        force_poll (bool, default False) enables polling without waiting.
+        Return None. Log failures to request a poll and retain cached state.
         """
+        if not force_poll:
+            return
         with self.conn as conn:
-            workflows = conn.execute('SELECT * FROM workflow_heads WHERE head_action_status IN '
+            workflows = conn.execute('SELECT workflow_id, head_action_id, head_action_class FROM workflow_heads WHERE head_action_status IN '
                                 "(SELECT action_status FROM action_status_groups WHERE group_name = 'LIVE') "
                                 'AND workflow_status = ?', (ActionStatus.ACTIVE.name,)).fetchall()
-        recorded = []
         for workflow in workflows:
-            manager = self.action_man[ActionClass[workflow['head_action_class']]]
+            manager = self.getManager(ActionClass[workflow['head_action_class']])
             try:
-                status, _ = manager.queryRecordedStatus(workflow['head_action_id'], force_update=force_poll)
-            except SimulatedCrash:
+                manager.queryRecordedStatus(workflow['head_action_id'], force_update=True)
+            except (SimulatedCrash, DatabaseFailed, DatabaseClosed):
                 raise
             except Exception as exc:
                 wfmanLog(f"Could not poll action {workflow['head_action_id']} for workflow {workflow['workflow_id']}: {exc}")
-                continue
-            if status.name != workflow['head_action_status']:
-                recorded.append((status.name, int(time.time()), workflow['head_action_id']))
-                wfmanLog(f"Progressed workflow {workflow['workflow_id']} action {workflow['head_action_type']} to {status.name}")
-        self._recordActionStatuses(recorded, ActionStatusGroup.LIVE.value)
 
     def progress(self, force_poll: bool = False) -> None:
         """Advance workflows and use available capacity to start pending work.
 
         force_poll (bool, default False) requests earlier provider polls without
-        waiting. Return None after processing outstanding handoffs, recording
-        observed statuses, and starting dependency-ready work within
-        max_workflows_active. Existing workers progress independently.
+        waiting. Return None after recording workflow outcomes, advancing
+        eligible heads within max_workflows_active, and ticking action managers.
+        Existing workers progress independently.
         """
-        # Copy recorded statuses and deliver cancellations before launching workers.
-        self._submitSchedulingActions()
+        # Read workflow outcomes and deliver cancellations before dispatch.
         self._progressActiveActions(force_poll=force_poll)
+        self._syncWorkflowStatuses()
         self._performPendingCancellations(raise_errors=True)
         with self.conn as conn:
             self._restoreDependencyCanceledWorkflows(conn)
@@ -1351,12 +1237,17 @@ class WorkflowData:
 
         # Count capacity after recording completions and cancellations so
         # workflows that finished in this pass free their slots immediately.
-        active_count = self.countWorkflowsWithStatus([ActionStatus.ACTIVE, ActionStatus.CANCELING])
+        with self.conn as conn:
+            active_count = conn.execute("SELECT COUNT(*) FROM workflow_heads WHERE workflow_status = 'CANCELING' "
+                                        "OR (workflow_status IN ('PENDING', 'ACTIVE') AND head_action_status IN "
+                                        "('WAITING', 'SCHEDULING', 'ACTIVE', 'PROVIDER_HELD', 'CANCELING'))").fetchone()[0]
         self._progressWorkflows(('PENDING', None), max_starts=max(0, self.max_workflows_active - active_count))
 
         # Dispatch both recovered and newly admitted work in this pass.
         for manager in self.action_man.values():
             manager.progress()
+        self._maybeSimulateCrash('action_state_persisted_before_workflow_head_update')
+        self._syncWorkflowStatuses()
 
     def countWorkflowsWithStatus(self, statuses: ActionStatus | list[ActionStatus]):
         """Count workflows matching any supplied persisted overall status.
@@ -1381,17 +1272,3 @@ class WorkflowData:
         """
         for manager in self.action_man.values():
             manager.stopWorkers()
-
-    def _lookupActionForManager(self, action_class: ActionClass, action_id: int) -> tuple[ActionDefinition, int]:
-        """Return (definition, workflow ID) for a manager's missing action record.
-
-        action_class identifies the owning manager and action_id is the positive
-        global action ID. Reject unknown IDs and actions owned by other managers.
-        Read only the workflow-side record.
-        """
-        with self.conn as conn:
-            row = conn.execute('SELECT details, workflow_id FROM actions WHERE action_id = ? AND action_class = ?',
-                               (action_id, action_class.name)).fetchone()
-        if row is None:
-            raise ValueError(f'Unknown action_id: {action_id} for {action_class.name}')
-        return _unser(row['details']), row['workflow_id']

@@ -11,6 +11,7 @@ from pydantic_core import PydanticSerializationError
 from pydantic.dataclasses import dataclass
 from typing import Literal
 
+from support.action_manager_helpers import admitAction
 from amscjobmanager.action_info import (
     ActionInfo, ActionSummaryInfo, ManagedActionDetails, ManagedActionSummary, registerActionSchema, registerActionExecutionSchema,
 )
@@ -111,25 +112,22 @@ class ActionInfoTests(unittest.TestCase):
                    for action_id in action_ids]
         self.assertEqual(self.workflows.listWorkflowActions(workflow_id), pending)
 
-        # Each manager owns an independently updated execution status. These
-        # fixtures leave the workflow copy PENDING to reproduce the normal lag.
-        for action, action_id, category, table, status in zip(
-                self.stages, action_ids,
+        # Stage queries read the same statuses the managers write.
+        for action_id, category, status in zip(
+                action_ids,
                 (ActionClass.COMPUTE, ActionClass.COMPUTE, ActionClass.TRANSFER, ActionClass.API),
-                ('computes', 'computes', 'transfers', 'api_actions'),
                 (ActionStatus.COMPLETED, ActionStatus.FAILED, ActionStatus.PROVIDER_HELD, ActionStatus.CANCELED)):
             manager = self.workflows.getManager(category)
-            manager.scheduleAction(action, workflow_id, action_id)
+            admitAction(manager, action_id)
             with manager.conn as conn:
-                conn.execute(f'UPDATE {table} SET action_status = ? WHERE action_id = ?',
+                conn.execute('UPDATE actions SET action_status = ? WHERE action_id = ?',
                              (status.name, action_id))
             pending[action_id - 2]['action_status'] = status
             with patch.object(manager, 'queryRecordedStatus', wraps=manager.queryRecordedStatus) as query:
                 with self.workflows.conn as conn:
                     changes = conn.total_changes
                 result = self.workflows.listWorkflowActions(workflow_id)
-                self.assertIn(call(action_id), query.call_args_list)
-                self.assertTrue(all(not entry.kwargs for entry in query.call_args_list))
+                query.assert_not_called()
                 self.assertEqual(result, pending)
                 with self.workflows.conn as conn:
                     self.assertEqual(conn.total_changes, changes)
@@ -213,7 +211,7 @@ class ActionInfoTests(unittest.TestCase):
         """
         self.workflows.enqueueWorkflow(self.compute)
         manager = self.workflows.getManager(ActionClass.COMPUTE)
-        manager._recordSchedulingIntentIfNew(self.compute, 1, 1)
+        admitAction(manager, 1)
         registry = FunctionRegistry(self.workflows)
         with patch.dict(action_summaries._summary_schema.schemas), \
                 patch.object(action_summaries._summary_schema, 'adapter', action_summaries._summary_schema.adapter):
@@ -260,7 +258,7 @@ class ActionInfoTests(unittest.TestCase):
         self.assertEqual(self.workflows.listWorkflows(), [])
         self.workflows.enqueueWorkflow(self.compute)
         manager = self.workflows.getManager(ActionClass.COMPUTE)
-        manager._recordSchedulingIntentIfNew(self.compute, 1, 1)
+        admitAction(manager, 1)
         info = manager.getActionSummary(1)
         with self.assertRaisesRegex(ValidationError, 'Unregistered action summary'):
             ManagedActionSummary(summary=summary, execution=info.execution)
@@ -305,12 +303,13 @@ class ActionInfoTests(unittest.TestCase):
         """
         self.workflows.enqueueWorkflow([self.compute])
         manager = self.workflows.getManager(ActionClass.COMPUTE)
-        manager._recordSchedulingIntentIfNew(self.compute, 1, 1)
+        admitAction(manager, 1)
         for status in (ActionStatus.SCHEDULING, ActionStatus.ACTIVE, ActionStatus.PROVIDER_HELD, ActionStatus.COMPLETED,
                        ActionStatus.FAILED, ActionStatus.CANCELING, ActionStatus.CANCELED):
             with manager.conn as conn:
-                conn.execute('UPDATE computes SET action_status = ?, api_status = ?, last_submission_error = ? WHERE action_id = 1',
-                             (status.name, 'provider-state', 'server detail'))
+                conn.execute('UPDATE actions SET action_status = ? WHERE action_id = 1', (status.name,))
+                conn.execute('UPDATE computes SET api_status = ?, last_submission_error = ? WHERE action_id = 1',
+                             ('provider-state', 'server detail'))
             with patch.object(manager, 'queryRecordedStatus', side_effect=AssertionError('unexpected status query')):
                 info = self.workflows.getActionDetails(1).model_dump()
                 summary = self.workflows.getActionSummary(1)
@@ -352,9 +351,9 @@ class ActionInfoTests(unittest.TestCase):
         """
         self.workflows.enqueueWorkflow(self.stages)
         transfers = self.workflows.getManager(ActionClass.TRANSFER)
-        transfers._recordSchedulingIntentIfNew(self.stages[2], 1, 3)
+        admitAction(transfers, 3)
         api = self.workflows.getManager(ActionClass.API)
-        api._recordAction(self.stages[3], 1, 4, ActionStatus.SCHEDULING)
+        admitAction(api, 4)
         # Registration checks must not revalidate or copy known instances when
         # constructing details, even though APIAction revalidates on submission.
         snapshot = api.getActionDetails(4)
@@ -386,11 +385,11 @@ class ActionInfoTests(unittest.TestCase):
         self.assertEqual(self.workflows.listWorkflows(), [])
         manager = self.workflows.getManager(ActionClass.COMPUTE)
         with self.assertRaisesRegex(ValueError, 'Unregistered action'):
-            manager.scheduleAction(custom, workflow_id=1, action_id=1)
+            manager.validateAction(custom)
         self.assertFalse(manager.hasAction(1))
 
         self.workflows.enqueueWorkflow(self.compute)
-        manager._recordSchedulingIntentIfNew(self.compute, 1, 1)
+        admitAction(manager, 1)
         details = manager.getActionDetails(1)
         with self.assertRaisesRegex(ValidationError, 'Unregistered action'):
             ManagedActionDetails(definition=custom, execution=details.execution)
@@ -427,7 +426,7 @@ class ActionInfoTests(unittest.TestCase):
         """
         self.workflows.enqueueWorkflow(self.compute)
         manager = self.workflows.getManager(ActionClass.COMPUTE)
-        manager._recordSchedulingIntentIfNew(self.compute, 1, 1)
+        admitAction(manager, 1)
         original = manager.getActionDetails(1)
         registry = FunctionRegistry(self.workflows)
         with patch.dict(action_info._execution_schema.schemas), \
@@ -489,7 +488,7 @@ class ActionInfoTests(unittest.TestCase):
         """
         self.workflows.enqueueWorkflow(self.compute)
         manager = self.workflows.getManager(ActionClass.COMPUTE)
-        manager._recordSchedulingIntentIfNew(self.compute, 1, 1)
+        admitAction(manager, 1)
         original = manager.getActionDetails(1)
 
         class UnregisteredExecution(AsyncActionExecutionDetails):

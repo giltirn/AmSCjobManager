@@ -9,6 +9,7 @@ from .api_general import (
     cancelGlobusTransfer, findGlobusTransferByLabel, globusCopy,
     globusTransferStatus,
 )
+from .globals import api_impl
 from .action_manager import ActionStatus
 from .async_action_manager import AsyncActionManager
 import sqlite3
@@ -81,6 +82,26 @@ class GlobusDataTransfers(AsyncActionManager):
         smap = { "ACTIVE" : ActionStatus.ACTIVE, "INACTIVE" : ActionStatus.PROVIDER_HELD, "SUCCEEDED" : ActionStatus.COMPLETED, "FAILED" : ActionStatus.FAILED }
         kwargs.setdefault("action_class", ActionClass.TRANSFER)
         super().__init__(connection, "transfers", smap, **kwargs)
+    def _resourceSlots(self, action: TransferActionBase, workflow_id: int) -> tuple[tuple[str, str, int], ...]:
+        """Return one pool per collection used by the stored action.
+
+        workflow_id (positive int) expands path placeholders. Custom transfers
+        can define their own pools by overriding this method. No provider calls occur.
+        """
+        if not isinstance(action, GlobusTransfer):
+            return ()
+        endpoints = set()
+        for endpoint, path, path_type in ((action.source_endpoint, action.source_path, action.source_path_type),
+                                          (action.dest_endpoint, action.dest_path, action.dest_path_type)):
+            if api_impl == 'IRI':
+                from .iri_api.globus import _resolve_transfer_path
+                path = replaceWorkflowIdSubstring(path, workflow_id)
+                endpoint, _ = _resolve_transfer_path(endpoint, path, path_type)
+            endpoints.add(endpoint.lower())
+        limits = self.resource_limits
+        return tuple(('transfers', endpoint, limits.transfers.get(endpoint, limits.default_transfers))
+                     for endpoint in sorted(endpoints))
+
     def _queryStatusInternal(self, machine, api_key):
         return globusTransferStatus(api_key)
 

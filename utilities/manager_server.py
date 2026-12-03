@@ -97,8 +97,9 @@ def main(argv=None) -> int:
                 Return WorkflowManager. Configuration and constructor recovery can
                 ask questions while the already-running listener serves replies.
                 """
-                setupManager(readManagerConfigFile(args.config))
-                return WorkflowManager(args.database, poll_freq=args.poll_interval)
+                config = readManagerConfigFile(args.config)
+                setupManager(config)
+                return WorkflowManager(args.database, poll_freq=args.poll_interval, resource_limits=config.resource_limits)
 
             server = ManagerHTTPServer(initialize_manager, port=args.port, log_path=log_path,
                                        admin_socket=args.admin_socket, admin_password=password)

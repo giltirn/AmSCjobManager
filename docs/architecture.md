@@ -7,7 +7,7 @@
 A workflow is a nonempty, ordered list of API, compute, and transfer actions. Only one
 action in a workflow runs at a time. Successful completion permits the next
 action to start; failure or cancellation stops progression. Separate workflows
-can run concurrently up to the manager's workflow limit.
+can run concurrently within the limits of their actions' resource pools.
 
 Actions are Python dataclasses describing operations such as executing a program
 or copying a file between collections. Constructing an action performs no API
@@ -106,8 +106,10 @@ table and uses it to select heads and determine which action IDs to cancel.
 Managers can read the workflow ID through a view for execution context and
 inspection results. A scheduling request
 changes the selected action from PENDING to WAITING in the same transaction as
-head selection. Its manager then records SCHEDULING and creates the execution
-record in a single transaction. Advancing past the final stage records workflow
+head selection. Its manager then records SCHEDULING, reserves resource slots
+and any compute wallet funds, and creates the execution record in one transaction.
+The terminal state and any wallet refund commit together, making the resource
+slots available again. Advancing past the final stage records workflow
 completion, and a recorded cancellation takes precedence over late provider
 results.
 An externally canceled head first places its workflow in CANCELING so that

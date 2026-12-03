@@ -34,7 +34,7 @@ def restart_and_exit(database: str, workflow_id: int, action_id: int, output: st
     database IDs; boundary selects a production crash hook. Exit 41 at the
     selected hook, or 42 if it was not reached. No normal cleanup runs.
     """
-    workflows = WorkflowData(database, max_workflows_active=0)
+    workflows = WorkflowData(database, _test_auto_start=False)
 
     def crash(point):
         """Exit at point (str) when it matches the captured restart boundary."""
@@ -65,7 +65,7 @@ class WorkflowRestartTests(unittest.TestCase):
         The same provider harness survives reopening, so remote effects can be
         compared with durable state across simulated process crashes.
         """
-        workflows = WorkflowData(self.path, max_workflows_active=0, poll_freq=float('inf'),
+        workflows = WorkflowData(self.path, _test_auto_start=False, poll_freq=float('inf'),
             _test_action_manager_factories={ActionClass.API: DirectAPIActions,
                 ActionClass.COMPUTE: DirectComputeActions, ActionClass.TRANSFER: partial(HarnessGlobusDataTransfers, harness=self.harness)})
         self.addCleanup(workflows.conn.close)
@@ -349,7 +349,7 @@ class WorkflowRestartTests(unittest.TestCase):
     def test_restart_rejects_a_worker_still_finishing_without_deadlock(self):
         """Wait until a real worker records failure, then reject restart until its thread finishes."""
         recorded, finish = threading.Event(), threading.Event()
-        workflows = WorkflowData(self.root / 'thread.sqlite', max_workflows_active=0)
+        workflows = WorkflowData(self.root / 'thread.sqlite', _test_auto_start=False)
         self.addCleanup(workflows.conn.close)
         self.addCleanup(workflows.stopWorkers)
         self.addCleanup(finish.set)

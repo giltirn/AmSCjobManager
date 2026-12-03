@@ -50,7 +50,7 @@ class WorkerRecoveryTests(unittest.TestCase):
 
     def openDatabase(self):
         """Open self.path with real workers; return WorkflowData with cleanup and no automatic starts."""
-        workflows = WorkflowData(self.path, max_workflows_active=0, poll_freq=.02)
+        workflows = WorkflowData(self.path, _test_auto_start=False, poll_freq=.02)
         for manager in workflows.action_man.values():
             manager.worker_retry_delay = 0
         self.addCleanup(workflows.conn.close)

@@ -11,6 +11,7 @@ from pydantic import TypeAdapter
 
 from .action_summaries import ActionSummaryType
 from .actions_base import ActionClass, ActionDefinition, actionClass
+from .manager_config_models import ResourceLimits
 from .database import DatabaseClosed, DatabaseFailed, LockedConnection
 from .action_info import ManagedActionDetails, ManagedActionSummary, hasActionSchema, WorkerFailure
 from .manager_functions import FunctionDefinition
@@ -112,16 +113,19 @@ class ActionManager(ABC):
     """
 
     def __init__(self, connection: LockedConnection, action_class: ActionClass, *,
-                 workers: Workers | None = None, _test_crash_at: str | None = None):
+                 workers: Workers | None = None, _test_crash_at: str | None = None,
+                 resource_limits: ResourceLimits | None = None):
         """Initialize shared action storage and worker tracking.
 
         connection is the workflow database's locked SQLite connection.
         action_class identifies the category this manager owns. workers is an
         optional registry for launching threads. _test_crash_at selects an
-        injected crash boundary, or None to disable injection. Return None.
+        injected crash boundary, or None to disable injection. resource_limits
+        supplies slot counts, defaulting to ResourceLimits defaults. Return None.
         """
         self.conn = connection
         self.action_class = action_class
+        self.resource_limits = resource_limits if resource_limits is not None else ResourceLimits()
         self._test_crash_at = _test_crash_at
         initializeActionStatusViews(connection)
         with self.conn as conn:
@@ -134,9 +138,20 @@ class ActionManager(ABC):
                     depends_on TEXT,
                     producer_key TEXT,
                     details BLOB NOT NULL,
+                    manager_held_reason TEXT,
                     last_status_change INTEGER NOT NULL
                 )
             """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS action_resources (
+                    action_id INTEGER NOT NULL REFERENCES actions(action_id),
+                    resource_kind TEXT NOT NULL,
+                    resource_key TEXT NOT NULL,
+                    PRIMARY KEY (action_id, resource_kind, resource_key)
+                )
+            """)
+            conn.execute('CREATE INDEX IF NOT EXISTS action_resources_by_pool '
+                         'ON action_resources(resource_kind, resource_key)')
             conn.execute('CREATE INDEX IF NOT EXISTS actions_by_producer_key ON actions(producer_key)')
             conn.execute('CREATE INDEX IF NOT EXISTS actions_by_class_and_status ON actions(action_class, action_status)')
 
@@ -245,22 +260,96 @@ class ActionManager(ABC):
     def _admitAction(self, action_id: int) -> bool:
         """Admit a WAITING action by recording execution details and SCHEDULING atomically.
 
-        action_id is its positive global ID. Return True if admitted, False if
-        it is no longer waiting. A later progress pass can recover a committed
-        admission even if this worker never starts.
+        action_id (int) is the positive global ID. Return True if admitted,
+        False if blocked, invalid, or no longer waiting. No provider calls occur.
+        Committed admissions can be recovered before a worker has started.
         """
         with self.conn as conn:
-            row = conn.execute("SELECT details FROM actions "
+            row = conn.execute("SELECT details, workflow_id FROM workflow_action_records "
                                "WHERE action_id = ? AND action_class = ? AND action_status = 'WAITING'",
                                (action_id, self.action_class.name)).fetchone()
             if row is None:
                 return False
-            self._initializeExecution(conn, action_id, _unser(row['details']))
-            conn.execute("UPDATE actions SET action_status = 'SCHEDULING', last_status_change = ? WHERE action_id = ?",
-                         (int(time.time()), action_id))
+            action = _unser(row['details'])
+
+            # Resolve pool keys from the stored definition using local configuration.
+            try:
+                resources = self._resourceSlots(action, row['workflow_id'])
+                # Count committed reservations in the same transaction as admission.
+                # A blocked action leaves no reservation, so later actions can pass.
+                for kind, key, limit in resources:
+                    occupied = conn.execute("""
+                        SELECT COUNT(*) FROM action_resources r JOIN actions a USING (action_id)
+                        WHERE r.resource_kind = ? AND r.resource_key = ?
+                          AND a.action_status IN ('SCHEDULING', 'ACTIVE', 'PROVIDER_HELD', 'CANCELING')
+                    """, (kind, key)).fetchone()[0]
+                    if occupied >= limit:
+                        conn.execute("UPDATE actions SET manager_held_reason = 'RESOURCE_LIMIT' "
+                                     "WHERE action_id = ? AND manager_held_reason IS NOT 'RESOURCE_LIMIT'", (action_id,))
+                        return False
+
+                reason = self._admissionGate(conn, action_id, action)
+            except ValueError as exc:
+                self._finishAction(conn, action_id, ActionStatus.WAITING, ActionStatus.FAILED)
+                conn.execute('UPDATE actions SET manager_held_reason = ? WHERE action_id = ?', (str(exc), action_id))
+                wfmanLog(f'Could not admit action {action_id}: {exc}')
+                return False
+            if reason is not None:
+                conn.execute('UPDATE actions SET manager_held_reason = ? WHERE action_id = ? AND manager_held_reason IS NOT ?',
+                             (reason, action_id, reason))
+                return False
+            self._initializeExecution(conn, action_id, action)
+            conn.executemany('INSERT INTO action_resources(action_id, resource_kind, resource_key) VALUES (?, ?, ?)',
+                             ((action_id, kind, key) for kind, key, _ in resources))
+            conn.execute("UPDATE actions SET action_status = 'SCHEDULING', last_status_change = ?, manager_held_reason = NULL "
+                         'WHERE action_id = ?', (int(time.time()), action_id))
         self._maybeSimulateCrash('action_intent_persisted')
         wfmanLog(f'Initiating action of type {self.action_class.name} (action {action_id})')
         return True
+
+    def _resourceSlots(self, action: ActionDefinition, workflow_id: int) -> tuple[tuple[str, str, int], ...]:
+        """Return distinct (pool kind, canonical key, capacity) tuples for admission.
+
+        action is the stored definition; workflow_id is the positive owner ID
+        used for path expansion. Empty means no pools. Do no provider I/O.
+        """
+        return ()
+
+    def _admissionGate(self, conn: sqlite3.Connection, action_id: int, action: ActionDefinition) -> str | None:
+        """Apply backend admission policy in conn, the active SQLite transaction.
+
+        action_id is the positive ID of the stored action definition. Return a
+        reason string to defer, or None to admit. Deferral leaves funds untouched.
+        """
+        return None
+
+    def _finishAction(self, conn: sqlite3.Connection, action_id: int, expected: ActionStatus,
+                      status: ActionStatus, *, api_status: str | None = None,
+                      remote_work_submitted: bool = False) -> bool:
+        """Record a terminal transition and settle reservations in one transaction.
+
+        conn is the locked SQLite transaction. action_id is the positive global
+        ID; expected is the prior state and status the terminal state.
+        api_status is the last provider observation if available.
+        remote_work_submitted indicates confirmed provider acceptance. Return
+        whether the transition matched; a matching transition releases its slots
+        at commit and settles any backend reservations.
+        """
+        changed = conn.execute('UPDATE actions SET action_status = ?, last_status_change = ?, manager_held_reason = NULL '
+                               'WHERE action_id = ? AND action_status = ?',
+                               (status.name, int(time.time()), action_id, expected.name)).rowcount
+        if changed:
+            self._settleAction(conn, action_id, api_status, remote_work_submitted=remote_work_submitted)
+        return bool(changed)
+
+    def _settleAction(self, conn: sqlite3.Connection, action_id: int, api_status: str | None, *,
+                      remote_work_submitted: bool) -> None:
+        """Settle backend reservations for positive action_id in SQLite transaction conn.
+
+        api_status is the final provider observation, or None if unavailable.
+        remote_work_submitted indicates confirmed provider acceptance. Return None.
+        """
+        return None
 
     @abstractmethod
     def _initializeExecution(self, conn: sqlite3.Connection, action_id: int, action: ActionDefinition) -> None:
@@ -384,7 +473,8 @@ class ActionManager(ABC):
                     raise ValueError(f'Unknown action_id: {action_id}')
                 status = ActionStatus[row['action_status']]
                 if status in (ActionStatus.PENDING, ActionStatus.WAITING):
-                    status = ActionStatus.CANCELED
+                    self._finishAction(transaction, action_id, status, ActionStatus.CANCELED)
+                    return ActionStatus.CANCELED
                 elif status in ActionStatusGroup.EXECUTING.value:
                     if conn is not None:
                         raise ValueError(f'Action {action_id} is executing and requires cancellation outside the caller transaction')
@@ -547,6 +637,7 @@ class ActionManager(ABC):
             if row is None or row['action_status'] not in ('PENDING', 'CANCELED', 'FAILED'):
                 raise ValueError(f'Action {action_id} cannot be reset from its recorded state')
             self._resetActionRecordForRestart(action_id, conn)
+            conn.execute('DELETE FROM action_resources WHERE action_id = ?', (action_id,))
             if replacement is None:
                 conn.execute("UPDATE actions SET action_status = 'PENDING', last_status_change = ? WHERE action_id = ?",
                              (int(time.time()), action_id))

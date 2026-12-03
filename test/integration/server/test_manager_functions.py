@@ -185,7 +185,7 @@ sys.modules['amscjobmanager.server'] = None
 from amscjobmanager.workflow_data import WorkflowData
 from amscjobmanager.actions_base import ActionClass
 from amscjobmanager.user_queries import UserQueryQueue
-workflows = WorkflowData(max_workflows_active=0)
+workflows = WorkflowData(_test_auto_start=False)
 try:
     providers = [workflows, UserQueryQueue(), workflows.getManager(ActionClass.COMPUTE)]
     for provider in providers:
@@ -240,7 +240,7 @@ finally:
         run while it is held; unhealthy managers must reject every owner/channel
         before invoking its callback or changing workflow records.
         """
-        manager = WorkflowManager(max_workflows_active=0)
+        manager = WorkflowManager(_test_auto_start=False)
         self.addCleanup(manager.stop, False, close_database=True)
         with manager as workflows:
             registry = FunctionRegistry(workflows)
@@ -289,7 +289,7 @@ finally:
 
     def test_runtime_reports_initialization_and_failure_without_publishing_functions(self):
         """A malformed registration fails initialization rather than exposing a partial catalog."""
-        runtime = ServerRuntime(lambda: WorkflowManager(max_workflows_active=0))
+        runtime = ServerRuntime(lambda: WorkflowManager(_test_auto_start=False))
         self.addCleanup(runtime.stop)
         with self.assertRaises(FunctionError) as error:
             runtime.describeFunctions('admin')
@@ -328,7 +328,7 @@ class FunctionTransportTests(unittest.IsolatedAsyncioTestCase):
         temporary = self.enterContext(tempfile.TemporaryDirectory())
         with patch('amscjobmanager.workflow_data.ComputeActions', ExtensionComputeActions), \
              patch('amscjobmanager.manager.WorkflowData', ExtensionWorkflowData):
-            manager = WorkflowManager(max_workflows_active=0)
+            manager = WorkflowManager(_test_auto_start=False)
         server = ManagerHTTPServer(lambda: manager, port=0, log_path=Path(temporary) / 'server.log')
         self.addCleanup(server.runtime.stop)
         admin = AdminServer(Path(temporary) / 'private' / 'admin.sock', 'secret', server.runtime)

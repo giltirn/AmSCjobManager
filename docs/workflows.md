@@ -175,8 +175,7 @@ Constructing this list does not make API calls. Enqueue it as one workflow:
 ```python
 from amscjobmanager import WorkflowManager
 
-manager = WorkflowManager(filename="workflow.sqlite", poll_freq=30,
-                     max_workflows_active=4)
+manager = WorkflowManager(filename="workflow.sqlite", poll_freq=30)
 with manager as workflows:
     workflow_id = workflows.enqueueWorkflow(workflow, workflow_group="example-calculations")
 manager.start()

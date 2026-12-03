@@ -46,7 +46,7 @@ class AdminSocketTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(manager_logging, 'wfman_log_func', self.logs))
         self.queries = Mock(side_effect=AssertionError('Password reached a user-query hook'))
         self.enterContext(patch.object(manager_logging, 'api_query_user_func', self.queries))
-        self.runtime = ServerRuntime(lambda: WorkflowManager(max_workflows_active=0))
+        self.runtime = ServerRuntime(lambda: WorkflowManager(_test_auto_start=False))
         self.addCleanup(self.runtime.stop)
         self.runtime.start()
         await asyncio.to_thread(self.runtime._startup_worker.future.result, 3)
@@ -85,7 +85,7 @@ class AdminSocketTests(unittest.IsolatedAsyncioTestCase):
         from amscjobmanager.workflow_data import WorkflowData
 
         database = self.root / 'wallet.sqlite'
-        manager = WorkflowManager(database, max_workflows_active=0)
+        manager = WorkflowManager(database, _test_auto_start=False)
         self.runtime.stop()
         self.runtime = ServerRuntime(lambda: manager)
         self.server.runtime = self.runtime

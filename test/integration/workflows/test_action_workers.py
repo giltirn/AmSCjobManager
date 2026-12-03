@@ -212,7 +212,7 @@ class ActionWorkerTests(unittest.TestCase):
         without resubmission, while leaving the pending workflow untouched.
         """
         database = self.root / 'constructor-recovery.sqlite'
-        workflows = WorkflowData(database, max_workflows_active=0, poll_freq=.01)
+        workflows = WorkflowData(database, _test_auto_start=False, poll_freq=.01)
         action = ExecuteJobComputeAction('local', '', '', '60', '/bin/true', [], 1, 0, rundir=str(self.root), nodes=1)
         try:
             with patch('amscjobmanager.compute_actions.executeJob', return_value='remote-1'), \

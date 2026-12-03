@@ -34,7 +34,7 @@ session-local. Running servers expose listing through MCP's
 
 | Entry point | Arguments and result |
 | --- | --- |
-| `WorkflowManager(filename=None, poll_freq=30, max_workflows_active=10)` | Creates a single-use manager and WorkflowData, immediately recovering workers for unfinished persisted actions. The workflow-progression thread starts later. |
+| `WorkflowManager(filename=None, poll_freq=30, resource_limits=None)` | Creates a single-use manager and WorkflowData, immediately recovering workers for unfinished persisted actions. The workflow-progression thread starts later. |
 | `manager.start()` | Starts progression in a background thread. Repeated calls while running are harmless; calls after shutdown or failure raise an error. |
 | `manager.isAlive()` | Returns whether its background thread is running. |
 | `with manager as workflows:` | Locks access and yields WorkflowData. Does not manage thread lifetime. |
@@ -57,8 +57,8 @@ session-local. Running servers expose listing through MCP's
 | `workflows.getManager(action_class).getActionDetails(action_id)` | Returns `ManagedActionDetails`, a Pydantic model containing the complete action dataclass in `definition` and its manager-owned `execution` record, without polling. Unknown IDs raise `ValueError`. |
 | `WorkflowData.getActionSummary(action_id)` / `workflows.getManager(action_class).getActionSummary(action_id)` | Returns a Pydantic `ActionSummaryInfo` or `ManagedActionSummary` with a registered `summary` model and recorded `execution` model. WorkflowData also includes workflow/stage/status metadata. MCP `get_action_info` returns the workflow summary by default. |
 | `WorkflowData.countWorkflowsWithStatus(statuses)` | Accepts one `ActionStatus` or a list; counts matching persisted overall workflow statuses, including terminal workflows. Submission and intermediate action completion belong to ACTIVE workflows. |
-| `WorkflowData.startWorkflows(workflow_ids)` | Records start intents for selected eligible workflows, bypassing the automatic concurrency cap while respecting dependencies. |
-| `WorkflowData.progress(force_poll=False)` | Reads recorded action states, advances completed stages, and releases dependency-ready heads within the workflow limit. Calls each action manager to admit released work and dispatch workers. Forced polling requests an early worker poll without waiting or changing its interval. Failed polls are logged and deferred per action while other workflows progress. Used by WorkflowManager or an application driving WorkflowData manually. |
+| `WorkflowData.startWorkflows(workflow_ids)` | Records start intents for selected eligible workflows, respecting dependencies and resource admission limits. |
+| `WorkflowData.progress(force_poll=False)` | Reads recorded action states, advances completed stages, and releases dependency-ready heads for resource admission. Calls each action manager to admit released work and dispatch workers. Forced polling requests an early worker poll without waiting or changing its interval. Failed polls are logged and deferred per action while other workflows progress. Used by WorkflowManager or an application driving WorkflowData manually. |
 
 When a manager thread runs, call these WorkflowData operations through its lock.
 See [operations](operations.md) for status semantics and recovery limits.

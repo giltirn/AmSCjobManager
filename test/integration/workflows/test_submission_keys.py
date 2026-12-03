@@ -139,7 +139,7 @@ class SubmissionKeyTests(unittest.TestCase):
         by eight callers. A new manager must retrieve that same persisted ID.
         """
         path = self.root / 'manager.sqlite'
-        manager = WorkflowManager(path, max_workflows_active=0)
+        manager = WorkflowManager(path, _test_auto_start=False)
         ready = Barrier(8)
 
         def submit(index):
@@ -160,7 +160,7 @@ class SubmissionKeyTests(unittest.TestCase):
         finally:
             manager.stop(wait_until_done=False, close_database=True)
 
-        reopened = WorkflowManager(path, max_workflows_active=0)
+        reopened = WorkflowManager(path, _test_auto_start=False)
         try:
             self.assertEqual(reopened(lambda workflows: workflows.enqueueWorkflow(
                 self.action, submission_key='manager-request')), ids[0])

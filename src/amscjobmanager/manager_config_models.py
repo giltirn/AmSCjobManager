@@ -1,9 +1,31 @@
 from . import globals
-from pydantic import BaseModel, Field, StringConstraints
+from pydantic import BaseModel, Field, StringConstraints, field_validator
 from pathlib import Path
 from typing import Annotated, Literal
 
 ExplicitPath = Annotated[str, Field(pattern=r"^[^~]*$")]
+
+ResourceLimit = Annotated[int, Field(strict=True, ge=0)]
+ResourceName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
+class ResourceLimits(BaseModel):
+    """Default slot counts and case-insensitive overrides for each resource."""
+
+    default_compute: ResourceLimit = 10
+    default_transfers: ResourceLimit = 5
+    compute: dict[ResourceName, ResourceLimit] = Field(default_factory=dict)
+    transfers: dict[ResourceName, ResourceLimit] = Field(default_factory=dict)
+
+    @field_validator('compute', 'transfers')
+    @classmethod
+    def normalizeKeys(cls, limits: dict[str, int]) -> dict[str, int]:
+        """Lowercase resource keys in limits (dict[str, int]) and reject duplicates."""
+        normalized = {key.lower(): count for key, count in limits.items()}
+        if len(normalized) != len(limits):
+            raise ValueError('Duplicate case-insensitive resource names')
+        return normalized
+
 
 if globals.api_impl in ("SPOOF", "IRI"):
     class IRIImplementationConfig(BaseModel):
@@ -44,6 +66,8 @@ if globals.api_impl in ("SPOOF", "IRI"):
 
 
     class ManagerConfig(BaseModel):
+        resource_limits: ResourceLimits = Field(default_factory=ResourceLimits,
+                                                description="Action slot limits by compute machine and Globus collection UUID")
         local_mpi_launcher: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, pattern=r"^[^~]*$")] | None = Field(
             None,
             description="Optional local MPI launcher executable (e.g. mpiexec); null permits only single-rank local execution",

@@ -16,11 +16,11 @@ from unittest.mock import patch
 from support.action_manager_helpers import startWorkflows
 from support.action_manager_helpers import advanceWorkers
 from support.action_manager_helpers import DirectComputeActions
-from support.action_manager_helpers import admitAction
 from amscjobmanager.action_info import WorkerFailure
 from amscjobmanager.action_manager import ActionStatus, SimulatedCrash, _unser
 from amscjobmanager.actions_base import ActionClass
 from amscjobmanager.compute_actions import ExecuteJobComputeAction
+from amscjobmanager.manager_config_models import ResourceLimits
 from amscjobmanager.workflow_data import WorkflowData
 from amscjobmanager.manager import WorkflowManager
 
@@ -50,13 +50,14 @@ class ComputeWalletTests(unittest.TestCase):
         self.remote[kwargs['name']] = key
         return key
 
-    def openDatabase(self, crash_at=None):
+    def openDatabase(self, crash_at=None, resource_limits=None):
         """Recover self.path and refresh the compute-manager fixture.
 
         crash_at (str | None) selects a simulated crash. Return WorkflowData with
         registered cleanup; set self.computes to its recovered compute manager.
+        resource_limits (ResourceLimits | None) supplies admission limits.
         """
-        workflows = WorkflowData(self.path, _test_crash_at=crash_at, poll_freq=float('inf'))
+        workflows = WorkflowData(self.path, _test_crash_at=crash_at, poll_freq=float('inf'), resource_limits=resource_limits)
         self.computes = workflows.getManager(ActionClass.COMPUTE)
         self.computes.scheduling_retry_delay = 0
         self.addCleanup(workflows.conn.close)
@@ -140,7 +141,7 @@ class ComputeWalletTests(unittest.TestCase):
         self.assertEqual(self.workflows.workflowStatus(workflow_id), ActionStatus.PENDING)
 
     def test_shortage_is_visible_and_recharge_resumes_without_attempts(self):
-        """Keep unfunded work SCHEDULING, expose its reason, then submit after recharge."""
+        """Keep unfunded work WAITING, expose its reason, then submit after recharge."""
         self.computes.setWalletEnabled('LOCAL', True)
         workflow = self.enqueue()
         advanceWorkers(self.workflows)
@@ -149,9 +150,9 @@ class ComputeWalletTests(unittest.TestCase):
             advanceWorkers(self.workflows)
             self.workflows._syncWorkflowStatuses()
         self.assertEqual(self.workflows.headActionStatus(workflow, return_api_status=True),
-                         (ActionStatus.SCHEDULING, 'INSUFFICIENT_WALLET_BALANCE'))
+                         (ActionStatus.WAITING, 'INSUFFICIENT_WALLET_BALANCE'))
         with self.workflows.conn as conn:
-            self.assertEqual(conn.execute('SELECT submission_attempts FROM computes').fetchone()[0], 0)
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM computes').fetchone()[0], 0)
         self.submit.assert_not_called()
         # A restart must recheck funding, preserving the reason and zero attempts.
         self.workflows.conn.close()
@@ -173,6 +174,41 @@ class ComputeWalletTests(unittest.TestCase):
         self.computes._reconcileScheduledAction(1)
         self.assertAlmostEqual(self.computes.getWallets('local')['local']['available_node_hours'], 3400 / 3600)
 
+    def test_unfunded_action_leaves_the_only_slot_for_a_cheaper_job(self):
+        """Bypass wallet-blocked work, recover the cheaper job, then release slot and funds together."""
+        self.computes.resource_limits = ResourceLimits(default_compute=1)
+        self.computes.setWalletEnabled('local', True)
+        self.computes.rechargeWallet('local', 100 / 3600)
+        expensive, cheap = self.enqueue(seconds=100), self.enqueue(seconds=50)
+        self.workflows.startWorkflows([expensive, cheap])
+        advanceWorkers(self.workflows)
+        self.workflows._syncWorkflowStatuses()
+        self.assertEqual(self.workflows.workflowStatus(expensive), ActionStatus.PENDING)
+        self.assertEqual(self.workflows.headActionStatus(expensive),
+                         ActionStatus.WAITING)
+        self.assertEqual(self.workflows.headActionStatus(cheap), ActionStatus.ACTIVE)
+        with self.workflows.conn as conn:
+            self.assertEqual([row[0] for row in conn.execute('SELECT action_id FROM action_resources')], [2])
+            self.assertEqual([row[0] for row in conn.execute('SELECT action_id FROM compute_wallet_actions')], [2])
+
+        # Recovery sees the durable reservation and does not submit/debit again.
+        self.workflows.conn.close()
+        self.workflows = self.openDatabase(resource_limits=ResourceLimits(default_compute=1))
+        self.assertEqual(self.submit.call_count, 1)
+        self.assertAlmostEqual(self.computes.getWallets('local')['local']['available_node_hours'], 0)
+        self.status = 'completed'
+        self.computes._pollAction(2)
+        entry = self.computes.getWallets('local')['local']
+        self.assertAlmostEqual(entry['available_node_hours'], 100 / 3600)
+        self.assertEqual(entry['reserved_node_hours'], 0)
+
+        # After recharge the formerly expensive action can use the released slot.
+        self.status = 'queued'
+        self.computes.rechargeWallet('local', 100 / 3600)
+        advanceWorkers(self.workflows)
+        self.assertEqual(self.workflows.headActionStatus(expensive), ActionStatus.ACTIVE)
+        self.assertEqual(self.submit.call_count, 2)
+
     def test_machine_isolation_and_concurrent_admission(self):
         """Race two requests for one reservation; only one can consume the available funds."""
         self.computes.setWalletEnabled('local', True)
@@ -180,13 +216,14 @@ class ComputeWalletTests(unittest.TestCase):
         self.computes.setWalletEnabled('other', True)
         first, second = self.enqueue(), self.enqueue()
         manager = self.computes
-        # Persist both intents first so admission itself is raced across threads.
-        for workflow in (first, second):
-            with self.workflows.conn as conn:
-                row = conn.execute('SELECT details, action_id FROM workflow_action_records WHERE workflow_id = ?', (workflow,)).fetchone()
-            admitAction(manager, row['action_id'])
+        # Release both intents before racing the reservations across threads.
+        self.workflows.startWorkflows([first, second])
         with ThreadPoolExecutor(2) as pool:
-            list(pool.map(manager._reconcileScheduledAction, (1, 2)))
+            admitted = list(pool.map(manager._admitAction, (1, 2)))
+        self.assertEqual(sum(admitted), 1)
+        for action_id, accepted in enumerate(admitted, start=1):
+            if accepted:
+                manager._reconcileScheduledAction(action_id)
         states = [manager.queryRecordedStatus(i) for i in (1, 2)]
         self.assertEqual(sum(status == ActionStatus.ACTIVE for status, _ in states), 1)
         self.assertAlmostEqual(self.computes.getWallets('local')['local']['available_node_hours'], 0)
@@ -271,35 +308,27 @@ class ComputeWalletTests(unittest.TestCase):
         manager._pollAction(2)
         self.assertAlmostEqual(self.computes.getWallets('local')['local']['available_node_hours'], 3580 / 3600)
 
-    def test_enabling_wallet_applies_to_existing_workflows_and_submission_retries(self):
-        """Apply the current wallet policy to pending work and a previously rejected attempt.
-
-        Both workflows are queued before budgeting is enabled. One has already
-        attempted submission while disabled; the other has not started. Neither
-        should retain a zero-cost exemption when enforcement is enabled.
-        """
+    def test_enabling_wallet_applies_only_to_actions_waiting_for_admission(self):
+        """Keep a previously admitted retry exempt and apply the wallet to the waiting action."""
         self.computes.setWalletEnabled('local', False)
         retrying, pending = self.enqueue(), self.enqueue()
         self.submit.side_effect = RuntimeError('submission rejected')
-        advanceWorkers(self.workflows)
         startWorkflows(self.workflows, [retrying])
-        with self.workflows.conn as conn:
-            self.assertEqual(conn.execute('SELECT COUNT(*) FROM compute_wallet_actions').fetchone()[0], 0)
         self.computes.setWalletEnabled('local', True)
         self.submit.side_effect = self.submitJob
-        advanceWorkers(self.workflows)
-        self.workflows._syncWorkflowStatuses()
+        self.now += 1
         advanceWorkers(self.workflows)
         startWorkflows(self.workflows, [pending])
-        for workflow in (retrying, pending):
-            self.assertEqual(self.workflows.headActionStatus(workflow, return_api_status=True),
-                             (ActionStatus.SCHEDULING, 'INSUFFICIENT_WALLET_BALANCE'))
-        self.assertEqual(self.submit.call_count, 1)
+        self.assertEqual(self.workflows.headActionStatus(retrying), ActionStatus.ACTIVE)
+        self.assertEqual(self.workflows.headActionStatus(pending, return_api_status=True),
+                         (ActionStatus.WAITING, 'INSUFFICIENT_WALLET_BALANCE'))
+        self.assertEqual(self.submit.call_count, 2)
+
         self.computes.rechargeWallet('local', 1)
         advanceWorkers(self.workflows)
         self.workflows._syncWorkflowStatuses()
         self.assertEqual(self.submit.call_count, 3)
-        self.assertAlmostEqual(self.computes.getWallets()['local']['available_node_hours'], 1 - 400 / 3600)
+        self.assertAlmostEqual(self.computes.getWallets()['local']['available_node_hours'], 1 - 200 / 3600)
 
     def test_enabling_does_not_charge_a_previously_accepted_uncertain_submission(self):
         """Recover an accepted job after enabling budgeting without reserving funds retroactively."""
@@ -325,7 +354,7 @@ class ComputeWalletTests(unittest.TestCase):
         """Release admission when no remote job exists, including cancellation before an attempt."""
         self.computes.setWalletEnabled('local', True)
         self.computes.rechargeWallet('local', 1)
-        self.computes._test_crash_at = 'wallet_reserved'
+        self.computes._test_crash_at = 'action_intent_persisted'
         workflow = self.enqueue()
         with self.assertRaises(SimulatedCrash):
             advanceWorkers(self.workflows)
@@ -349,7 +378,7 @@ class ComputeWalletTests(unittest.TestCase):
 
     def test_reservation_and_accepted_submission_recover_without_duplicate_effects(self):
         """Reopen at each admission/submission boundary and check one debit and one remote job."""
-        for point in ('wallet_reservation_recorded', 'wallet_reserved', 'before_remote_submission',
+        for point in ('wallet_reservation_recorded', 'action_intent_persisted', 'before_remote_submission',
                       'remote_submission_completed', 'remote_id_persisted'):
             with self.subTest(point=point):
                 self.workflows.conn.close()
@@ -540,7 +569,7 @@ class ComputeWalletWorkerTests(unittest.TestCase):
                 if status[1] == 'INSUFFICIENT_WALLET_BALANCE':
                     break
                 time.sleep(.02)
-            self.assertEqual(status, (ActionStatus.SCHEDULING, 'INSUFFICIENT_WALLET_BALANCE'))
+            self.assertEqual(status, (ActionStatus.WAITING, 'INSUFFICIENT_WALLET_BALANCE'))
             submit.assert_not_called()
             manager(lambda workflows: workflows.getManager(ActionClass.COMPUTE).rechargeWallet('local', 1))
             while time.monotonic() < deadline:

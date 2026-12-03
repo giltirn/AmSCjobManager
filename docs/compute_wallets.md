@@ -85,16 +85,16 @@ MCP clients call `list_active_and_past_compute_actions` with
 `{"api_status": "INSUFFICIENT_WALLET_BALANCE"}`. Each matching action includes
 its `action_id`, owning `workflow_id`, `machine`, `action_status`, `api_status`,
 requested `nodes` and `time` (walltime in seconds), and submission diagnostics.
-The IDs are database identifiers, not stage positions. The action remains
-`SCHEDULING` while its overall workflow is `ACTIVE`.
+The IDs are database identifiers, not stage positions. The action stays
+`WAITING`. A workflow waiting to admit its first action remains
+`PENDING`, and a workflow that has already admitted an action stays `ACTIVE`.
 
 This reads recorded state without contacting the compute provider. It includes
-actions whose scheduling has started, including wallet waits, and past actions;
+manager-held actions plus admitted and past compute actions;
 future workflow stages that have not reached the compute manager are excluded.
 An empty result means no matching recorded actions. Inspect the machine balance
 with `list_compute_wallets`, then use the separate admin utility to recharge or
-disable the wallet. The waiting reason clears when the worker next checks its
-wallet and can proceed.
+disable the wallet. The waiting reason clears when the manager next admits the action.
 
 For direct Python inspection under the manager lock:
 
@@ -112,7 +112,7 @@ with manager as workflows:
 
 ## Reservations, waits, and refunds
 
-Before a submission attempt, the manager reserves
+When admitting an action, the manager reserves
 `nodes * requested_walltime_seconds / 3600` node-hours from the machine wallet.
 Balances, requests, reservations, and estimated usage are stored as SQLite
 `REAL` values in node-hours, with constraints rejecting negative amounts.
@@ -120,19 +120,18 @@ Recharge accepts any finite positive node-hour amount, without rounding to whole
 seconds.
 `nodes` is a positive, keyword-only attribute inherited from `ComputeActionBase`.
 
-If funds are insufficient, the action stays `SCHEDULING` and reports
-`api_status="INSUFFICIENT_WALLET_BALANCE"`. The overall workflow remains `ACTIVE`.
-No submission attempt is consumed and no remote job is submitted. After a
-recharge or disabling the wallet, the worker rechecks on its normal scheduling
-interval, clears the reason, and proceeds. Once known, the ordinary provider
-status replaces it. The reason is visible through `headActionStatus` with
+If funds are insufficient, the action stays `WAITING` and reports
+`api_status="INSUFFICIENT_WALLET_BALANCE"`. It uses no compute slot and consumes
+no submission attempt. Other affordable actions can be admitted. After a
+recharge or disabling the wallet, the manager retries admission on its next
+progress pass. The reason is visible through `headActionStatus` with
 `return_api_status=True`, MCP `list_workflows`, and the CLI.
 
-Reservations are recorded before contacting the provider and reused across
-retries and restarts. An uncertain submission retains its reservation while the
-manager searches for the remote job by name. If the manager establishes that no
-job was accepted and stops trying, or cancels before submission, it refunds the
-whole reservation.
+The wallet debit, resource slots, and `SCHEDULING` status commit together before
+the manager contacts the provider. Retries and restarts reuse these reservations.
+An uncertain submission retains its reservation while the manager searches for
+the remote job by name. If the manager establishes that no job was accepted and
+stops trying, or cancels before submission, it refunds the whole reservation.
 
 When remote work completes, fails, or is canceled, the manager estimates usage
 and refunds the unused balance once. It records settlement in the same

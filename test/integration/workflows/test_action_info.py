@@ -43,7 +43,7 @@ class ActionInfoTests(unittest.TestCase):
 
     def setUp(self):
         """Create inactive workflow storage and representative definitions for every category."""
-        self.workflows = WorkflowData(max_workflows_active=0)
+        self.workflows = WorkflowData(_test_auto_start=False)
         self.addCleanup(self.workflows.conn.close)
         self.compute = ExecuteJobComputeAction(
             machine='local', account='', queue='', time='300', nodes=1,
@@ -351,7 +351,9 @@ class ActionInfoTests(unittest.TestCase):
         """
         self.workflows.enqueueWorkflow(self.stages)
         transfers = self.workflows.getManager(ActionClass.TRANSFER)
-        admitAction(transfers, 3)
+        with patch('amscjobmanager.iri_api.globus._resolve_transfer_path',
+                   side_effect=lambda endpoint, path, path_type: (endpoint, path)):
+            admitAction(transfers, 3)
         api = self.workflows.getManager(ActionClass.API)
         admitAction(api, 4)
         # Registration checks must not revalidate or copy known instances when
@@ -517,13 +519,13 @@ class ActionInfoTests(unittest.TestCase):
         """Read complete future-stage metadata after reopening storage without starting workers."""
         with tempfile.TemporaryDirectory() as directory:
             path = f'{directory}/workflows.sqlite'
-            workflows = WorkflowData(path, max_workflows_active=0)
+            workflows = WorkflowData(path, _test_auto_start=False)
             try:
                 workflows.enqueueWorkflow(self.stages)
                 before = workflows.getActionDetails(4).model_dump()
             finally:
                 workflows.conn.close()
-            recovered = WorkflowData(path, max_workflows_active=0)
+            recovered = WorkflowData(path, _test_auto_start=False)
             try:
                 self.assertEqual(recovered.getActionDetails(4).model_dump(), before)
                 self.assertFalse(recovered.getManager(ActionClass.API).hasAction(4))

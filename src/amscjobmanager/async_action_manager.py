@@ -8,6 +8,7 @@ from .actions_base import ActionClass, ActionDefinition
 from .action_manager import ActionManager, ActionStatus, ActionStatusGroup, SimulatedCrash, _unser
 from .action_info import ActionExecutionDetails, ManagedActionDetails, registerActionExecutionSchema
 from .logging import wfmanLog
+from .manager_config_models import ResourceLimits
 from .database import DatabaseClosed, DatabaseFailed, LockedConnection
 from .workers import Workers, WorkerInterrupted, checkForThreadCurrentWorkerInterruption, sleepCurrentThreadWorker
 
@@ -50,7 +51,7 @@ class AsyncActionManager(ActionManager):
     def __init__(self, connection: LockedConnection, table_name, api_action_status_map : dict,
                  *, _test_crash_at: str | None = None,
                  scheduling_retry_delay=30, max_submission_attempts=3, workers: Workers | None = None, poll_freq=30,
-                 action_class: ActionClass = ActionClass.COMPUTE):
+                 action_class: ActionClass = ActionClass.COMPUTE, resource_limits: ResourceLimits | None = None):
         """Initialize remote-action storage, shared status views, and supervision settings.
 
         connection (LockedConnection) is WorkflowData's shared locking context manager.
@@ -60,9 +61,10 @@ class AsyncActionManager(ActionManager):
         (int, default 3) limits submissions. workers (Workers | None) supplies
         supervisor execution; poll_freq (float, default 30) is seconds between
         polls/recovery attempts. _test_crash_at (str | None) selects a test crash
-        boundary. action_class is the owned action category. Return None; existing records remain unchanged.
+        boundary. action_class is the owned action category. resource_limits supplies
+        admission capacity or None for defaults. Return None.
         """
-        super().__init__(connection, action_class, workers=workers, _test_crash_at=_test_crash_at)
+        super().__init__(connection, action_class, workers=workers, _test_crash_at=_test_crash_at, resource_limits=resource_limits)
         self.poll_freq = poll_freq
         self.table_name = table_name
         self.api_action_status_map = api_action_status_map #
@@ -92,28 +94,12 @@ class AsyncActionManager(ActionManager):
                 FROM {self.table_name} e JOIN workflow_action_records a USING (action_id)
             """)
 
-    def _authorizeSubmission(self, action_id, action) -> bool:
-        """Authorize an attempted submission through a backend policy hook.
+    def _recordStatusObservation(self, conn: sqlite3.Connection, action_id: int, api_status: str) -> None:
+        """Record an observation for an accepted action in the caller's transaction.
 
-        action_id (int) is the global database ID; action (object) is its stored
-        definition. Return True to proceed, False to defer without consuming an
-        attempt. The default imposes no additional policy. Overrides may persist
-        reservations and diagnostic API status, but must be safe to repeat.
-        """
-        return True
-
-    def _recordStatusObservation(self, conn, action_id, api_status, *, finished=False,
-                                 remote_work_submitted=False) -> None:
-        """Record backend accounting alongside an action-state transaction.
-
-        conn (sqlite3.Connection) is the caller's locked transaction; action_id
-        (int) identifies the action. api_status (str | None) is an actual provider
-        state, or None if unavailable. finished (bool) means remote work has
-        ended; remote_work_submitted (bool, default False) means a remote job was
-        accepted, as established by its provider ID. False allows a full refund
-        when submission never occurred or no accepted job was found.
-        Return None. The default does nothing; overrides must use this transaction
-        and perform no API calls so settlement and terminal state remain atomic.
+        conn is the caller's locked SQLite connection. action_id is the positive
+        global ID and api_status is the raw provider state. Return None. Backends
+        can override this to record usage without making provider calls.
         """
         return None
 
@@ -243,7 +229,7 @@ class AsyncActionManager(ActionManager):
             #If it has already terminated we set the updated action status to the appropriate value, else we cancel it and leave the updated action status as CANCELED
             api_status = self._queryStatusInternal(action["machine"], api_key)
             with self.conn as conn:
-                self._recordStatusObservation(conn, action_id, api_status, remote_work_submitted=True) #remote work was submitted, api key existence is proof
+                self._recordStatusObservation(conn, action_id, api_status)
             if api_status in self.terminal_api_statuses:
                 action_status = self.api_action_status_map[api_status]
             else:
@@ -252,13 +238,10 @@ class AsyncActionManager(ActionManager):
 
         self._maybeSimulateCrash("before_cancellation_settlement")
         with self.conn as conn:
-            self._recordStatusObservation(conn, action_id, api_status, finished=True,
-                                          remote_work_submitted=api_key is not None)
-            now = int(time.time())
-            conn.execute(f'UPDATE {self.table_name} SET api_status = ?, last_update = ? WHERE action_id = ?',
-                         (api_status, now, action_id))
-            conn.execute('UPDATE actions SET action_status = ?, last_status_change = ? WHERE action_id = ?',
-                         (action_status.name, now, action_id))
+            if self._finishAction(conn, action_id, ActionStatus.CANCELING, action_status,
+                                  api_status=api_status, remote_work_submitted=api_key is not None):
+                conn.execute(f'UPDATE {self.table_name} SET api_status = ?, last_update = ? WHERE action_id = ?',
+                             (api_status, int(time.time()), action_id))
         self._maybeSimulateCrash("cancellation_settled")
         return action_id
 
@@ -338,19 +321,12 @@ class AsyncActionManager(ActionManager):
                     f"{action['submission_attempts']} attempts); marking FAILED: {error}"
                 )
                 with self.conn as conn:
-                    self._recordStatusObservation(conn, action_id, None, finished=True)
                     now = int(time.time())
-                    changed = conn.execute("UPDATE actions SET action_status = 'FAILED', last_status_change = ? "
-                                           "WHERE action_id = ? AND action_status = 'SCHEDULING'", (now, action_id))
-                    if changed.rowcount:
+                    if self._finishAction(conn, action_id, ActionStatus.SCHEDULING, ActionStatus.FAILED):
                         conn.execute(f'UPDATE {self.table_name} SET api_status = ?, last_submission_error = ?, last_update = ? '
                                      'WHERE action_id = ?', (error, error, now, action_id))
                 return action_id
 
-            # Reserve backend resources before recording a submission attempt.
-            # Repeated recovery calls must reuse an existing reservation.
-            if not self._authorizeSubmission(action_id, submitted_action):
-                return None
             checkForThreadCurrentWorkerInterruption()
             # Persist the attempt before contacting the remote service. A
             # crash during submission then triggers lookup and retry backoff.
@@ -410,13 +386,17 @@ class AsyncActionManager(ActionManager):
         self._maybeSimulateCrash("remote_status_obtained")
         action_status = self.api_action_status_map[api_status]
         with self.conn as conn:
-            self._recordStatusObservation(conn, action_id, api_status,
-                                          finished=api_status in self.terminal_api_statuses,
-                                          remote_work_submitted=True)
             now = int(time.time())
-            changed = conn.execute("UPDATE actions SET action_status = ?, last_status_change = ? "
-                                   "WHERE action_id = ? AND action_status = 'SCHEDULING'", (action_status.name, now, action_id))
-            if changed.rowcount:
+            if api_status in self.terminal_api_statuses:
+                changed = self._finishAction(conn, action_id, ActionStatus.SCHEDULING, action_status,
+                                             api_status=api_status, remote_work_submitted=True)
+            else:
+                changed = conn.execute("UPDATE actions SET action_status = ?, last_status_change = ? "
+                                       "WHERE action_id = ? AND action_status = 'SCHEDULING'",
+                                       (action_status.name, now, action_id)).rowcount
+                if changed:
+                    self._recordStatusObservation(conn, action_id, api_status)
+            if changed:
                 conn.execute(f'UPDATE {self.table_name} SET api_status = ?, last_update = ? WHERE action_id = ?',
                              (api_status, now, action_id))
         self._maybeSimulateCrash("action_state_persisted")
@@ -492,15 +472,19 @@ class AsyncActionManager(ActionManager):
         status = self.api_action_status_map[api_status]
         self._maybeSimulateCrash("before_status_settlement")
         with self.conn as conn:
-            self._recordStatusObservation(conn, action_id, api_status,
-                                          finished=api_status in self.terminal_api_statuses,
-                                          remote_work_submitted=True)
             now = int(time.time())
-            changed = conn.execute('UPDATE actions SET action_status = ?, last_status_change = '
-                                   'CASE WHEN action_status != ? THEN ? ELSE last_status_change END '
-                                   'WHERE action_id = ? AND action_status = ?',
-                                   (status.name, status.name, now, action_id, action['action_status']))
-            if changed.rowcount:
+            expected = ActionStatus[action['action_status']]
+            if api_status in self.terminal_api_statuses:
+                changed = self._finishAction(conn, action_id, expected, status,
+                                             api_status=api_status, remote_work_submitted=True)
+            else:
+                changed = conn.execute('UPDATE actions SET action_status = ?, last_status_change = '
+                                       'CASE WHEN action_status != ? THEN ? ELSE last_status_change END '
+                                       'WHERE action_id = ? AND action_status = ?',
+                                       (status.name, status.name, now, action_id, expected.name)).rowcount
+                if changed:
+                    self._recordStatusObservation(conn, action_id, api_status)
+            if changed:
                 conn.execute(f'UPDATE {self.table_name} SET api_status = ?, last_update = ? WHERE action_id = ?',
                              (api_status, now, action_id))
         self._maybeSimulateCrash("status_settled")
@@ -549,7 +533,7 @@ class AsyncActionManager(ActionManager):
                 if worker is not None:
                     worker.wake.set()
         with self.conn as conn:
-            action = conn.execute(f'SELECT a.action_status, e.api_status FROM actions a '
+            action = conn.execute(f'SELECT a.action_status, COALESCE(e.api_status, a.manager_held_reason) AS api_status FROM actions a '
                                   f'LEFT JOIN {self.table_name} e USING (action_id) WHERE action_id = ? AND action_class = ?',
                                   (action_id, self.action_class.name)).fetchone()
         if action is None:

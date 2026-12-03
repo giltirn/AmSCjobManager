@@ -173,7 +173,7 @@ def main() -> None:
         # 3. Run the actual background WorkflowManager. Its database is real and
         # on disk here; use a persistent filename to retain state in an application.
         manager = WorkflowManager(filename=str(local_dir / "workflow.sqlite"), poll_freq=0,
-                             max_workflows_active=1)
+                             resource_limits=config.resource_limits)
         try:
             with manager as workflows:
                 workflow_id = workflows.enqueueWorkflow(workflow)

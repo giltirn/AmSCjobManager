@@ -7,7 +7,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, StrictStr
 
-from .action_manager import ActionStatus
+from .action_manager import ActionStatus, _unser
 from .async_action_manager import AsyncActionManager
 from .api_general import cancelJob, getJobState, findJobByName
 from .logging import wfmanLog
@@ -94,7 +94,7 @@ class ComputeActionSummary(BaseModel):
     machine: str = Field(description='Target machine as recorded on the action.')
     rundir: str = Field(description='Stored run directory on the target machine, without local path normalization.')
     action_type: str = Field(description='Stored compute definition class name, for example ExecuteJobComputeAction.')
-    action_status: ComputeActionStatusName = Field(description='Recorded ActionStatus name; SCHEDULING includes wallet waits, ACTIVE includes provider-queued work.')
+    action_status: ComputeActionStatusName = Field(description='Recorded ActionStatus name; WAITING includes manager holds, ACTIVE includes provider-queued work.')
     api_key: str | None = Field(description='Recorded provider job identifier, not an authentication token; null before an ID is recovered or accepted.')
     api_status: str | None = Field(description='Recorded provider status with original casing, or manager reason such as INSUFFICIENT_WALLET_BALANCE; null if unknown.')
     nodes: int = Field(description='Requested number of compute nodes.')
@@ -110,7 +110,7 @@ class ComputeActionSummary(BaseModel):
 class ComputeActionListing(BaseModel):
     """result (list[ComputeActionSummary]) contains matching records ordered by action_id.
 
-    Includes SCHEDULING, running/provider-queued/held, canceling and terminal
+    Includes manager-held, SCHEDULING, running/provider-queued/held, canceling and terminal
     manager records. Future workflow stages that have not reached this manager
     are absent. An empty result means no matches. No API calls or state changes occur.
     """
@@ -146,7 +146,7 @@ class ComputeActions(AsyncActionManager):
                 updated_at INTEGER NOT NULL
             )''')
             conn.execute('''CREATE TABLE IF NOT EXISTS compute_wallet_actions (
-                action_id INTEGER PRIMARY KEY REFERENCES computes(action_id),
+                action_id INTEGER PRIMARY KEY REFERENCES actions(action_id),
                 machine TEXT NOT NULL,
                 nodes INTEGER NOT NULL CHECK(nodes > 0),
                 requested_node_hours REAL NOT NULL CHECK(requested_node_hours > 0),
@@ -178,7 +178,7 @@ class ComputeActions(AsyncActionManager):
             ),
             FunctionDefinition(
                 'list_active_and_past_compute_actions',
-                'List recorded compute actions, including scheduling/wallet waits, provider-queued or running work, and terminal history. Excludes future unstarted workflow stages; reads cached state without polling.',
+                'List recorded compute actions, including manager holds, scheduling, provider-queued or running work, and terminal history. Excludes future unstarted workflow stages; reads cached state without polling.',
                 _list_actions, read_only=True, idempotent=True,
             ),
         )
@@ -190,7 +190,8 @@ class ComputeActions(AsyncActionManager):
         action-status and API-status filters; None selects all records. Return
         ComputeActionListing with result ordered by action_id, as documented by
         ComputeActionSummary. Unknown IDs/machines or unmatched API-status values yield no matches.
-        Read this manager's table only; unstarted future stages are excluded.
+        Include WAITING actions with a recorded manager hold reason and compute
+        execution records. Unstarted future stages are excluded.
         Call under WorkflowManager's lock while it runs. No state or provider changes occur.
         """
         if filters is None:
@@ -198,7 +199,7 @@ class ComputeActions(AsyncActionManager):
         if filters.statuses == []:
             return ComputeActionListing(result=[])
 
-        # Filter the owned execution table before deserializing any definitions.
+        # Filter execution records and held actions before deserializing definitions.
         conditions, parameters = [], []
         for column, value in (('action_id', filters.action_id), ('workflow_id', filters.workflow_id),
                               ('api_status', filters.api_status)):
@@ -206,12 +207,21 @@ class ComputeActions(AsyncActionManager):
                 conditions.append(f'{column} = ?')
                 parameters.append(value)
         if filters.machine is not None:
-            conditions.append('LOWER(machine) = ?')
+            conditions.append('(LOWER(machine) = ? OR machine IS NULL)')
             parameters.append(filters.machine.lower())
         if filters.statuses is not None:
             conditions.append('action_status IN (' + ','.join('?' for _ in filters.statuses) + ')')
             parameters.extend(filters.statuses)
-        query = 'SELECT action_id FROM computes_execution'
+        query = """SELECT * FROM (
+            SELECT action_id, workflow_id, api_status, action_status, machine,
+                   NULL AS waiting_details, NULL AS last_status_change
+            FROM computes_execution
+            UNION ALL
+            SELECT action_id, workflow_id, manager_held_reason, action_status, NULL,
+                   details, last_status_change
+            FROM workflow_action_records WHERE action_class = 'COMPUTE' AND action_status = 'WAITING'
+                AND manager_held_reason IS NOT NULL
+        )"""
         if conditions:
             query += ' WHERE ' + ' AND '.join(conditions)
         query += ' ORDER BY action_id'
@@ -223,9 +233,19 @@ class ComputeActions(AsyncActionManager):
             # only the listing schema's documented fields from each summary.
             summaries = []
             for row in rows:
-                record = self.getActionSummary(row['action_id'])
-                summaries.append(ComputeActionSummary.model_validate(
-                    dict(record.summary.model_dump(), **record.execution.model_dump())))
+                if row['waiting_details'] is not None:
+                    action = _unser(row['waiting_details'])
+                    if filters.machine is not None and action.machine.lower() != filters.machine.lower():
+                        continue
+                    summary = dict(action.getActionSummary().model_dump(), action_id=row['action_id'],
+                                   workflow_id=row['workflow_id'], action_type=type(action).__name__,
+                                   action_status=row['action_status'], api_status=row['api_status'],
+                                   api_key=None, last_update=row['last_status_change'], submission_attempts=0,
+                                   last_submission_attempt=None, last_submission_error=None)
+                else:
+                    record = self.getActionSummary(row['action_id'])
+                    summary = dict(record.summary.model_dump(), **record.execution.model_dump())
+                summaries.append(ComputeActionSummary.model_validate(summary))
         return ComputeActionListing(result=summaries)
 
     def getAdminFunctions(self) -> tuple[FunctionDefinition, ...]:
@@ -351,102 +371,110 @@ class ComputeActions(AsyncActionManager):
             conn.execute('DELETE FROM compute_wallet_actions WHERE action_id = ?', (action_id,))
         super()._resetActionRecordForRestart(action_id, conn)
 
-    def _authorizeSubmission(self, action_id, action) -> bool:
-        """Authorize submission by reserving its cost, or record a visible wallet wait.
+    def _resourceSlots(self, action, workflow_id: int) -> tuple[tuple[str, str, int], ...]:
+        """Return the target compute pool for action (ComputeActionBase) and its owner ID.
 
-        action_id (int) is the compute database ID; action (ComputeActionBase)
-        supplies machine, positive nodes, and walltime seconds (str). Return
-        True if budgeting is disabled, funds are already reserved, or the
-        current wallet can cover the request; otherwise return False.
-        Admission and balance debit share one transaction. Unfunded actions stay
-        SCHEDULING without a submission attempt. A disabled or missing wallet
-        permits submission without creating an accounting record. Enabling a
-        wallet applies to subsequent attempts that have no existing reservation.
+        workflow_id (positive int) is unused. Each action requires one slot.
         """
-        # Compute the maximum possible reservation from the common resource fields.
         machine = action.machine.lower()
-        seconds = int(action.time)
-        cost = seconds * action.nodes / 3600 #IRI times are in seconds
-        if cost <= 0 or not math.isfinite(cost):
-            raise ValueError('Requested node-hours must be finite and positive')
-        with self.conn as conn:
-            # Reuse a reservation after a crash or uncertain acceptance;
-            # never debit twice for the same action.
-            existing = conn.execute('SELECT 1 FROM compute_wallet_actions WHERE action_id = ?', (action_id,)).fetchone()
+        limits = self.resource_limits
+        return (('compute', machine, limits.compute.get(machine, limits.default_compute)),)
 
-            #Sanity check that the action is in SCHEDULING state
-            state = conn.execute('SELECT action_status FROM actions WHERE action_id = ?', (action_id,)).fetchone()
-            if state[0] != ActionStatus.SCHEDULING.name:
-                return False
+    def _admissionGate(self, conn: sqlite3.Connection, action_id: int, action) -> str | None:
+        """Reserve node-hours for action (ComputeActionBase) in the admission transaction.
 
-            wallet = conn.execute('SELECT enabled, available_node_hours FROM compute_wallets WHERE machine = ?', (machine,)).fetchone()
-            if existing is None and wallet is not None and wallet['enabled']:
-                # Apply the current wallet policy to an unreserved attempt.
-                if wallet['available_node_hours'] < cost:
-                    conn.execute("UPDATE computes SET api_status = 'INSUFFICIENT_WALLET_BALANCE' WHERE action_id = ?", (action_id,))
-                    return False
-
-                conn.execute('UPDATE compute_wallets SET available_node_hours = available_node_hours - ?, updated_at = ? WHERE machine = ?',
-                             (cost, int(time.time()), machine))
-                conn.execute('''INSERT INTO compute_wallet_actions
-                    (action_id, machine, nodes, requested_node_hours, reserved_node_hours)
-                    VALUES (?, ?, ?, ?, ?)''', (action_id, machine, action.nodes, cost, cost))
-                self._maybeSimulateCrash('wallet_reservation_recorded')
-
-            # If the attempt was previously rejected it would be marked with INSUFFICIENT_WALLET_BALANCE. It has now been accepted (user has recharged wallet or disabled it)
-            # so we can clear this flag
-            conn.execute("UPDATE computes SET api_status = NULL WHERE action_id = ? AND api_status = 'INSUFFICIENT_WALLET_BALANCE'", (action_id,))
-        self._maybeSimulateCrash('wallet_reserved')
-        return True
-
-    def _recordStatusObservation(self, conn: sqlite3.Connection, action_id, api_status, *,
-                                 finished=False, remote_work_submitted=False) -> None:
-        """Estimate occupied node-hours and settle unused funds on remote termination.
-
-        conn (sqlite3.Connection) is the caller's locked transaction; action_id
-        (int) identifies the compute action. api_status (str | None) is the raw
-        provider state. finished (bool) means completion/failure or acknowledged
-        cancellation. remote_work_submitted (bool, default False) means a remote
-        job was accepted, as established by its provider ID; False refunds the
-        full reservation when finished is True. Return None. Settlement is atomic with the caller's
-        action-state write, including after crashes. Previously settled actions
-        and jobs submitted without a reservation are not charged here.
+        conn is the shared SQLite transaction and action_id is the positive
+        global ID. Return the wallet block reason if funds are insufficient,
+        or None if the wallet is disabled or the debit succeeds.
         """
-        # Repeated recovery observations cannot charge or refund settled work.
-        record = conn.execute('SELECT * FROM compute_wallet_actions WHERE action_id = ?', (action_id,)).fetchone()
-        if record is None or record['settled']:
+        machine = action.machine.lower()
+        wallet = conn.execute('SELECT enabled, available_node_hours FROM compute_wallets WHERE machine = ?', (machine,)).fetchone()
+        if wallet is None or not wallet['enabled']:
+            return None
+        try:
+            cost = int(action.time) * action.nodes / 3600
+        except (ValueError, OverflowError) as exc:
+            raise ValueError('Requested node-hours must be finite and positive') from exc
+        if not math.isfinite(cost) or cost <= 0:
+            raise ValueError('Requested node-hours must be finite and positive')
+        if wallet['available_node_hours'] < cost:
+            return 'INSUFFICIENT_WALLET_BALANCE'
+
+        conn.execute('UPDATE compute_wallets SET available_node_hours = available_node_hours - ?, updated_at = ? WHERE machine = ?',
+                     (cost, int(time.time()), machine))
+        conn.execute("""INSERT INTO compute_wallet_actions
+            (action_id, machine, nodes, requested_node_hours, reserved_node_hours)
+            VALUES (?, ?, ?, ?, ?)""", (action_id, machine, action.nodes, cost, cost))
+        self._maybeSimulateCrash('wallet_reservation_recorded')
+        return None
+
+    def _settleAction(self, conn: sqlite3.Connection, action_id: int, api_status: str | None, *,
+                      remote_work_submitted: bool) -> None:
+        """Record final usage and refund the unused debit in SQLite transaction conn.
+
+        action_id (positive int) identifies the compute action, api_status is its
+        final provider observation or None, and remote_work_submitted indicates
+        confirmed acceptance. Return None. Unfunded actions have no debit.
+        """
+        # Only an unsettled debit can be refunded. Without provider acceptance,
+        # release the whole reservation without estimating an execution interval.
+        record = conn.execute('SELECT * FROM compute_wallet_actions WHERE action_id = ? AND settled = 0',
+                              (action_id,)).fetchone()
+        if record is None:
             return
         now = int(time.time())
-        used = record['used_node_hours']
+        used = 0.0
+        if remote_work_submitted:
+            used = self._estimateWalletUsage(conn, record, api_status, now, final=True)
+        refund = record['reserved_node_hours'] - used
+
+        # Commit the refund and settled marker with the terminal action status.
+        conn.execute('UPDATE compute_wallets SET available_node_hours = available_node_hours + ?, updated_at = ? WHERE machine = ?',
+                     (refund, now, record['machine']))
+        conn.execute("""UPDATE compute_wallet_actions SET used_node_hours = ?, observed_at = ?,
+                        provider_status = ?, settled = 1 WHERE action_id = ?""",
+                     (used, now, api_status, action_id))
+        self._maybeSimulateCrash('wallet_settlement_recorded')
+        if record['reserved_node_hours']:
+            wfmanLog(f'Compute wallet settled for action {action_id}: estimated {used:g} node-hours; refunded {refund:g}')
+
+    def _recordStatusObservation(self, conn: sqlite3.Connection, action_id: int, api_status: str) -> None:
+        """Update estimated usage for the accepted compute action after a status poll.
+
+        conn is the caller's locked SQLite transaction. action_id is the positive
+        global ID, and api_status is the observed provider status. Return None.
+        """
+        record = conn.execute('SELECT * FROM compute_wallet_actions WHERE action_id = ? AND settled = 0',
+                              (action_id,)).fetchone()
+        if record is None:
+            return
+        now = int(time.time())
+        used = self._estimateWalletUsage(conn, record, api_status, now)
+        conn.execute("""UPDATE compute_wallet_actions SET used_node_hours = ?, observed_at = ?,
+                        provider_status = ? WHERE action_id = ?""",
+                     (used, now, api_status, action_id))
+
+    def _estimateWalletUsage(self, conn: sqlite3.Connection, record: sqlite3.Row,
+                             api_status: str | None, now: int, *, final: bool = False) -> float:
+        """Return estimated cumulative node-hours up to now (Unix seconds).
+
+        conn is the locked SQLite transaction. record is an unsettled wallet
+        reservation row for an accepted compute action. api_status is the raw
+        provider status or None. final includes the interval leading to settlement.
+        Read the recorded submission time as a fallback for the first observation.
+        """
         previous_time = record['observed_at']
-        # Without a previous observation, use the recorded submission-attempt
-        # time. This can also be None if a crash occurred after reserving funds
-        # but before recording an attempt, followed by cancellation on recovery.
         if previous_time is None:
-            submission = conn.execute('SELECT last_submission_attempt FROM computes WHERE action_id = ?', (action_id,)).fetchone()
+            submission = conn.execute('SELECT last_submission_attempt FROM computes WHERE action_id = ?',
+                                      (record['action_id'],)).fetchone()
             previous_time = submission[0]
 
-        # Charge uncertain transition intervals conservatively, capped at the
-        # reservation. Repeated new/queued/held observations cost nothing.
-        # Downtime after a running observation remains chargeable on recovery.
-        if previous_time is not None and (record['provider_status'] == 'active'
-                                         or api_status == 'active' or finished):
-            used = min(record['reserved_node_hours'], used + max(0, now - previous_time) * record['nodes'] / 3600)
-
-        # Publish usage and any refund within the caller's status transaction.
-        if not remote_work_submitted:
-            used = 0.0
-        if finished:
-            refund = record['reserved_node_hours'] - used
-            conn.execute('UPDATE compute_wallets SET available_node_hours = available_node_hours + ?, updated_at = ? WHERE machine = ?',
-                         (refund, now, record['machine']))
-        conn.execute('''UPDATE compute_wallet_actions SET used_node_hours = ?, observed_at = ?,
-            provider_status = ?, settled = ? WHERE action_id = ?''',
-                     (used, now, api_status, int(finished), action_id))
-        if finished:
-            self._maybeSimulateCrash('wallet_settlement_recorded')
-            if record['reserved_node_hours']:
-                wfmanLog(f'Compute wallet settled for action {action_id}: estimated {used:g} node-hours; refunded {record["reserved_node_hours"] - used:g}')
+        # Charge uncertain execution intervals conservatively, capped at the
+        # reservation. Repeated new, queued, or held observations cost nothing.
+        used = record['used_node_hours']
+        if previous_time is not None and (final or record['provider_status'] == 'active' or api_status == 'active'):
+            used += max(0, now - previous_time) * record['nodes'] / 3600
+        return min(record['reserved_node_hours'], used)
 
     def _queryStatusInternal(self, machine, api_key):
         """Return provider job state (str) for machine (str) and api_key (str)."""

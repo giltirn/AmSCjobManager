@@ -549,7 +549,8 @@ will execute. A shared label without a consumer does not connect producers;
 ## Inspecting compute actions
 
 `list_active_and_past_compute_actions` queries the compute manager's records,
-including scheduling attempts, wallet waits, provider-queued/running/held jobs,
+including manager holds such as wallet or capacity waits, scheduling attempts,
+provider-queued/running/held jobs,
 and terminal history. It excludes future workflow stages that have not started
 scheduling. The query reads cached state without polling providers or advancing
 workflows.
@@ -744,7 +745,7 @@ share this contract, including for subclasses of registered classes.
 
 Optional persistent machine wallets reserve requested node-hours before compute
 submission and refund estimated unused funds after termination. Unfunded actions
-remain `SCHEDULING`, with `api_status=INSUFFICIENT_WALLET_BALANCE`, and resume when
+remain `WAITING`, with `api_status=INSUFFICIENT_WALLET_BALANCE`, and resume when
 funding permits. Wallets start disabled unless explicitly enabled; they are not
 configured through JSON.
 

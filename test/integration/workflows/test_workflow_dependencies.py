@@ -32,7 +32,7 @@ def crash_after_dependent_scheduling(database: str, directory: str) -> None:
     Return no value: exit code 29 represents death after the dependent's
     scheduling transaction, before its execution-manager record exists.
     """
-    workflows = WorkflowData(database, max_workflows_active=0,
+    workflows = WorkflowData(database, _test_auto_start=False,
                              _test_action_manager_factories={ActionClass.API: DirectAPIActions})
     producer = workflows.enqueueWorkflow(APIAction([WriteFile('local', directory + '/producer', 'prepared')], producer_key='ready'))
     dependent = workflows.enqueueWorkflow(APIAction([WriteFile('local', directory + '/consumer', 'processed')], depends_on='ready'))
@@ -191,7 +191,7 @@ class WorkflowDependencyTests(unittest.TestCase):
         unrelated ready workflow must start, then producer success releases the
         blocked stage without replaying setup or skipping its stage index.
         """
-        self.workflows.max_workflows_active = 2
+        self.workflows._test_auto_start = True
         producer = self.workflows.enqueueWorkflow(HarnessGlobusTransfer(producer_key='ready'))
         setup, output, unrelated = self.root / 'setup', self.root / 'output', self.root / 'unrelated'
         dependent = self.workflows.enqueueWorkflow([APIAction([WriteFile('local', str(setup), 'setup')]),

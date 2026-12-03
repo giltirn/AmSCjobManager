@@ -275,7 +275,7 @@ class ServerQueryTests(unittest.TestCase):
         def initialize():
             """Authenticate normally and return a new memory-only workflow manager."""
             auth.setupIRIapiCompute('query-test', str(token_path))
-            return WorkflowManager(max_workflows_active=0)
+            return WorkflowManager(_test_auto_start=False)
 
         runtime = ServerRuntime(initialize)
         self.addCleanup(runtime.stop)
@@ -330,7 +330,7 @@ class ServerQueryTests(unittest.TestCase):
         def initialize():
             """Wait for setup approval and return a new memory-only WorkflowManager."""
             self.assertEqual(manager_logging.wfapiUserQuery('setup', 'Authorize startup?'), 'approved')
-            return WorkflowManager(max_workflows_active=0)
+            return WorkflowManager(_test_auto_start=False)
 
         runtime = ServerRuntime(initialize)
         self.addCleanup(runtime.stop)

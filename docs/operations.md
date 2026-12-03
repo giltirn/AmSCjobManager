@@ -32,8 +32,7 @@ A typical remote monitoring loop, after configuration and workflow construction:
 import time
 from amscjobmanager import ActionStatus, WorkflowManager
 
-manager = WorkflowManager(filename="workflow.sqlite", poll_freq=30,
-                     max_workflows_active=4)
+manager = WorkflowManager(filename="workflow.sqlite", poll_freq=30)
 try:
     with manager as workflows:
         workflow_id = workflows.enqueueWorkflow(workflow)
@@ -63,13 +62,14 @@ See [troubleshooting](troubleshooting.md).
 | Parameter | Meaning |
 | --- | --- |
 | `filename=None` | In-memory workflow DB. Use an on-disk filename for remote recovery. |
-| `max_workflows_active=10` | Limit used when automatically starting pending workflows. ACTIVE and CANCELING workflows occupy slots, including those with provider-held heads. `0` disables automatic starts. |
+| `resource_limits=None` | Resource admission policy. Defaults to 10 compute slots per machine and five transfer slots per collection. API actions share the local compute pool. |
 | `poll_freq=30` | Worker delay in seconds between provider API status requests or recovery attempts. `0` uses a 0.01-second minimum delay. Set at manager construction; recorded-status reads do not change it. It is not an API request timeout. |
 
 The manager loop also sleeps between workflow passes. API requests and blocking
-filesystem operations can take longer than a supervisor interval. Deferred compute submissions
-can occupy all active slots during maintenance and delay pending workflows for
-other resources.
+filesystem operations can take longer than a supervisor interval. An admitted
+action holds its resource slots while scheduling, queued or running with the
+provider, provider-held, or canceling. A maintenance delay can fill the affected
+pool while other pools remain available.
 
 A failed status poll leaves the last known action/workflow state and successful
 update timestamp unchanged. It does not consume a submission attempt or add a
@@ -79,8 +79,8 @@ read can authorize the next workflow step. Direct status API calls can still
 raise errors to their callers.
 
 For manual starts, use `workflows.startWorkflows([workflow_id, ...])` under the lock.
-An explicit list releases eligible heads to WAITING without applying
-the automatic concurrency cap. The next progress pass can dispatch their workers.
+An explicit list releases eligible heads to WAITING. The next progress pass
+admits those actions when their resource pools and any enabled wallet have capacity.
 When using WorkflowData directly, call `progress()` to run each pass.
 
 ## Workflow and action states
@@ -88,7 +88,7 @@ When using WorkflowData directly, call `progress()` to run each pass.
 | Head-action state | Meaning |
 | --- | --- |
 | `PENDING` | Action is queued, including dependency waits before the first stage or between stages. Its workflow consumes no active slot. |
-| `WAITING` | The workflow has released the action and the action manager can admit it on the next tick. |
+| `WAITING` | The workflow has released the action. Admission waits for resource capacity and any applicable wallet funds. |
 | `SCHEDULING` | The action manager has admitted the action; submission, deferred resource checks, or submission reconciliation is in progress. |
 | `ACTIVE` | Remote action is live, including jobs queued by the remote scheduler. |
 | `PROVIDER_HELD` | Provider accepted the action but suspended execution. It remains live, polled, and cancellable. |
@@ -112,7 +112,9 @@ Inspect `head_action_status` for the separate execution state.
 Use `headActionStatus(workflow_id)` for the recorded head action status, including
 `SCHEDULING` and intermediate `COMPLETED`. With `return_api_status=True` it
 returns `(action_status, api_status)`, where the latter is the provider status
-string or `None` when unavailable. Set `force_poll=True` to wake supervisors
+string, an admission reason such as `RESOURCE_LIMIT` or
+`INSUFFICIENT_WALLET_BALANCE`, or `None` when unavailable. Set
+`force_poll=True` to wake supervisors
 for all active or provider-held heads without advancing workflow steps. The requested polls may finish after this call returns; read
 again to observe their results. Failed polls retain the last known state and
 are logged.

@@ -8,6 +8,7 @@ from .action_manager import ActionManager, ActionStatus, SimulatedCrash, _unser
 from .api_actions import APIAction
 from .action_info import ActionExecutionDetails, ManagedActionDetails, registerActionExecutionSchema
 from .logging import wfmanLog
+from .manager_config_models import ResourceLimits
 from .database import DatabaseClosed, DatabaseFailed, LockedConnection
 from .workers import Workers, WorkerInterrupted, checkForThreadCurrentWorkerInterruption
 
@@ -36,7 +37,8 @@ class APIActions(ActionManager):
     """
 
     def __init__(self, connection: LockedConnection, *, _test_crash_at: str | None = None,
-                 workers: Workers | None = None, action_class: ActionClass = ActionClass.API):
+                 workers: Workers | None = None, action_class: ActionClass = ActionClass.API,
+                 resource_limits: ResourceLimits | None = None):
         """Create API action storage and shared status views on connection (LockedConnection).
 
         connection yields a SQLite connection with sqlite3.Row records and is
@@ -44,9 +46,10 @@ class APIActions(ActionManager):
         workers (Workers | None) supplies execution, default a new registry.
         _test_crash_at (str | None) selects a test-only crash boundary; default
         None disables injection. action_class is the owned action category.
+        resource_limits supplies local compute capacity or None for defaults.
         Return None.
         """
-        super().__init__(connection, action_class, workers=workers, _test_crash_at=_test_crash_at)
+        super().__init__(connection, action_class, workers=workers, _test_crash_at=_test_crash_at, resource_limits=resource_limits)
         with self.conn as conn:
             conn.execute('''CREATE TABLE IF NOT EXISTS api_actions (
                 action_id INTEGER PRIMARY KEY REFERENCES actions(action_id),
@@ -55,6 +58,14 @@ class APIActions(ActionManager):
                 last_update INTEGER NOT NULL,
                 error TEXT
             )''')
+
+    def _resourceSlots(self, action: ActionDefinition, workflow_id: int) -> tuple[tuple[str, str, int], ...]:
+        """Return the local compute pool for stored action and owning workflow_id.
+
+        API sequences share one local slot each. No provider calls occur.
+        """
+        limits = self.resource_limits
+        return (('compute', 'local', limits.compute.get('local', limits.default_compute)),)
 
     def _initializeExecution(self, conn, action_id: int, action: ActionDefinition) -> None:
         """Create a cursor for positive action_id in admission transaction conn.
@@ -99,9 +110,7 @@ class APIActions(ActionManager):
                 error = f'{type(exc).__name__}: {exc}'
                 wfmanLog(f'API action {action_id} (workflow {row["workflow_id"]}), operation {index} failed: {error}')
                 with self.conn as conn:
-                    changed = conn.execute("UPDATE actions SET action_status = 'FAILED', last_status_change = ? "
-                                           "WHERE action_id = ? AND action_status = 'SCHEDULING'", (int(time.time()), action_id))
-                    if changed.rowcount:
+                    if self._finishAction(conn, action_id, ActionStatus.SCHEDULING, ActionStatus.FAILED):
                         conn.execute('UPDATE api_actions SET error = ?, last_update = ? WHERE action_id = ?',
                                      (error, int(time.time()), action_id))
                 return
@@ -114,17 +123,14 @@ class APIActions(ActionManager):
                 conn.execute('UPDATE api_actions SET next_operation = ?, last_update = ? WHERE action_id = ?',
                              (index + 1, now, action_id))
                 if index + 1 == len(action.operations):
-                    conn.execute("UPDATE actions SET action_status = 'COMPLETED', last_status_change = ? "
-                                 "WHERE action_id = ? AND action_status = 'SCHEDULING'", (now, action_id))
+                    self._finishAction(conn, action_id, ActionStatus.SCHEDULING, ActionStatus.COMPLETED)
             self._maybeSimulateCrash(f'api_operation_{index}_checkpoint_persisted')
             checkForThreadCurrentWorkerInterruption()
 
         # Empty sequences also complete without leaving a scheduling record.
         if not action.operations or row['next_operation'] == len(action.operations):
             with self.conn as conn:
-                conn.execute('UPDATE actions SET action_status = ?, last_status_change = ? '
-                             'WHERE action_id = ? AND action_status = ?',
-                             (ActionStatus.COMPLETED.name, int(time.time()), action_id, ActionStatus.SCHEDULING.name))
+                self._finishAction(conn, action_id, ActionStatus.SCHEDULING, ActionStatus.COMPLETED)
         self._maybeSimulateCrash('api_action_completed')
 
     def _completeCancellation(self, action_id: int) -> None:
@@ -135,9 +141,7 @@ class APIActions(ActionManager):
         no remote cancellation or replay of the sequence is needed.
         """
         with self.conn as conn:
-            conn.execute('UPDATE actions SET action_status = ?, last_status_change = ? '
-                         'WHERE action_id = ? AND action_status = ?',
-                         (ActionStatus.CANCELED.name, int(time.time()), action_id, ActionStatus.CANCELING.name))
+            self._finishAction(conn, action_id, ActionStatus.CANCELING, ActionStatus.CANCELED)
 
     def hasAction(self, action_id: int) -> bool:
         """Return whether positive int action_id has a stored API action record."""
@@ -149,21 +153,20 @@ class APIActions(ActionManager):
         with self.conn as conn:
             return conn.execute('SELECT MAX(action_id) FROM api_actions').fetchone()[0]
 
-    def queryRecordedStatus(self, action_id: int, *, force_update=False) -> tuple[ActionStatus, None]:
+    def queryRecordedStatus(self, action_id: int, *, force_update=False) -> tuple[ActionStatus, str | None]:
         """Read the recorded state of an API sequence.
 
-        action_id (int) is its positive global ID. Return (ActionStatus, None):
-        index 0 is recorded state; index 1 is None because there is no provider
-        status for API sequences. force_update (bool, default False) is accepted for interface
+        action_id (int) is its positive global ID. Return (ActionStatus, str | None):
+        index 0 is recorded state; index 1 is the admission reason, if any. force_update (bool, default False) is accepted for interface
         compatibility and ignored. No polling or execution
         occurs. Raise ValueError for an unknown action ID.
         """
         with self.conn as conn:
-            row = conn.execute('SELECT action_status FROM actions WHERE action_id = ? AND action_class = ?',
+            row = conn.execute('SELECT action_status, manager_held_reason FROM actions WHERE action_id = ? AND action_class = ?',
                                (action_id, self.action_class.name)).fetchone()
         if row is None:
             raise ValueError(f'Unknown action_id: {action_id}')
-        return ActionStatus[row['action_status']], None
+        return ActionStatus[row['action_status']], row['manager_held_reason']
 
     def updateStatuses(self) -> None:
         """Take no arguments; return None because there is no external state to poll."""

@@ -161,7 +161,7 @@ def main(argv: list[str] | None = None) -> int:
                 "build_profile": profile, "nodes": args.nodes, "ranks_per_node": args.ranks_per_node}
     manifest_path = state_directory / "run.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
-    manager = WorkflowManager(filename=str(state_directory / "workflow.sqlite"), poll_freq=args.poll_interval, max_workflows_active=1)
+    manager = WorkflowManager(filename=str(state_directory / "workflow.sqlite"), poll_freq=args.poll_interval, resource_limits=config.resource_limits)
     workflow_id = None
     status = None
     try:

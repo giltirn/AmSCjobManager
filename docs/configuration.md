@@ -59,7 +59,30 @@ These are illustrative paths. Choose directories and endpoint IDs you control:
 | `transferapi_key_path` | Optional, `null` | Token file for IRI movement and Globus Transfer authentication. `null` disables transfer authentication; the first transfer request then fails with a configuration error. |
 | `globus_personal_endpoint` | Optional, `null` | Personal collection and its two staging paths; needed by the blocking local file transfer helpers and certain provider fallbacks. |
 | `iri_config_cache_directory` | Optional, `null` | Persistent discovery-cache directory. Required when discovering a provider from an API URL. |
+| `resource_limits` | Optional | Default slot counts and per-resource overrides. See below. |
 | `local_mpi_launcher` | Optional, `null` | Local MPI launcher executable, e.g. `"mpiexec"` or `"/usr/bin/mpirun"`. Without one, local executable jobs require exactly one rank. |
+
+For example, this section limits local compute and API actions to two shared
+slots, Frontier compute to eight slots, and one Globus collection to three
+transfer slots.
+
+```json
+{
+  "resource_limits": {
+    "default_compute": 10,
+    "default_transfers": 5,
+    "compute": {"local": 2, "frontier": 8},
+    "transfers": {"36d521b3-c182-4071-b7d5-91db5d380d42": 3}
+  }
+}
+```
+
+Limits are nonnegative integers. A zero limit pauses admission to that pool.
+Resource keys are case-insensitive. Use machine names for compute and collection
+UUIDs for transfers. A transfer needs one slot at each distinct collection it
+uses. The server passes these settings through automatically. In Python, pass
+`resource_limits=config.resource_limits` when constructing `WorkflowManager`
+or `WorkflowData`.
 
 To enable local MPI, add `"local_mpi_launcher": "mpiexec"` at the top level.
 This value is one executable name/path, without command-line options; spaces

@@ -513,7 +513,7 @@ class SchedulingReconciliationTests(unittest.TestCase):
         """Run the background workflow loop and verify one failed poll does not block another action."""
         # Run the actual background loop: the failed action stays active while
         # another finishes, and the manager remains alive with an accessible lock.
-        manager = WorkflowManager(filename=str(self.db_path), poll_freq=0, max_workflows_active=0)
+        manager = WorkflowManager(filename=str(self.db_path), poll_freq=0, _test_auto_start=False)
         workflow_data = manager.workflow_data
         workflow_data.action_man[ActionClass.TRANSFER] = HarnessGlobusDataTransfers(
             workflow_data.conn, self.harness, poll_freq=0

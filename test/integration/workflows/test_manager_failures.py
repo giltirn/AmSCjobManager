@@ -26,7 +26,7 @@ class ManagerFailureTests(unittest.TestCase):
         context. Verify object identity, lock release, and successful reentry;
         the caller catches the errors while the manager continues running.
         """
-        manager = WorkflowManager(max_workflows_active=0)
+        manager = WorkflowManager(_test_auto_start=False)
         try:
             manager.start()
             for error in (ValueError('invalid workflow'), KeyboardInterrupt()):
@@ -58,7 +58,7 @@ class ManagerFailureTests(unittest.TestCase):
         Returns:
             None: Checks report failures through unittest assertions.
         """
-        manager = WorkflowManager(max_workflows_active=0)
+        manager = WorkflowManager(_test_auto_start=False)
         try:
             with patch.object(manager.workflow_data, 'progress', side_effect=RuntimeError('unexpected worker failure')), \
                  patch('amscjobmanager.manager.wfmanLog') as log:
@@ -87,7 +87,7 @@ class ManagerFailureTests(unittest.TestCase):
             database = Path(directory) / 'checkpoint.sqlite'
             output = Path(directory) / 'checkpoint-output'
             entered, release = threading.Event(), threading.Event()
-            manager = WorkflowManager(database, poll_freq=.01, max_workflows_active=0)
+            manager = WorkflowManager(database, poll_freq=.01, _test_auto_start=False)
             self.addCleanup(manager.stop, wait_until_done=False, close_database=True)
             self.addCleanup(release.set)
             owner = manager.workflow_data.getManager(ActionClass.API)
@@ -142,7 +142,7 @@ class ManagerFailureTests(unittest.TestCase):
 
             # query_only is connection-local: a fresh manager models
             # repaired storage and recovers the same workflow/action ID.
-            recovered = WorkflowManager(database, poll_freq=.01, max_workflows_active=0)
+            recovered = WorkflowManager(database, poll_freq=.01, _test_auto_start=False)
             self.addCleanup(recovered.stop, wait_until_done=False, close_database=True)
             recovered.start()
             deadline = time.monotonic() + 4
@@ -163,7 +163,7 @@ class ManagerFailureTests(unittest.TestCase):
         """
         for started in (False, True):
             with self.subTest(started=started):
-                manager = WorkflowManager(max_workflows_active=0)
+                manager = WorkflowManager(_test_auto_start=False)
                 try:
                     if started:
                         manager.start()
@@ -184,7 +184,7 @@ class ManagerFailureTests(unittest.TestCase):
         Substitute only Thread construction, then check that a second start is
         rejected and shutdown does not try to join a thread that never started.
         """
-        manager = WorkflowManager(max_workflows_active=0)
+        manager = WorkflowManager(_test_auto_start=False)
         thread = Mock()
         thread.start.side_effect = RuntimeError('launch denied')
         try:
@@ -214,7 +214,7 @@ class ManagerFailureTests(unittest.TestCase):
         Returns:
             None: Checks report failures through unittest assertions.
         """
-        manager = WorkflowManager(max_workflows_active=0)
+        manager = WorkflowManager(_test_auto_start=False)
         try:
             workflow_id = manager(lambda workflows: workflows.enqueueWorkflow(ExecuteJobComputeAction(
                 machine='local', executable='/bin/true', arguments=[], account='', queue='', time='60',

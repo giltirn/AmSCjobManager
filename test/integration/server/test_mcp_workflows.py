@@ -45,10 +45,10 @@ class MCPWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(local_api, 'status_man', status))
         self.enterContext(patch.object(local_api, '_mpi_launcher', None))
 
-    async def _startServer(self, max_workflows_active=0):
+    async def _startServer(self, auto_start=False):
         """Create and start an isolated server runtime without binding HTTP sockets.
 
-        max_workflows_active (int, default 0) controls automatic execution.
+        auto_start (bool, default False) enables automatic workflow release.
         Return ManagerHTTPServer with fake-free local WorkflowManager, query routing
         and cleanup installed. Each call uses a different SQLite database.
         """
@@ -56,7 +56,7 @@ class MCPWorkflowTests(unittest.IsolatedAsyncioTestCase):
 
         path = self.root / f'{time.monotonic_ns()}.sqlite'
         server = ManagerHTTPServer(lambda: WorkflowManager(path, poll_freq=.01,
-                                                      max_workflows_active=max_workflows_active),
+                                                      _test_auto_start=auto_start),
                                    port=0, log_path=self.root / 'server.log')
         self.enterContext(patch.object(manager_logging, 'api_query_user_func', server.runtime.queries.ask))
         self.addCleanup(server.runtime.stop)
@@ -184,7 +184,7 @@ class MCPWorkflowTests(unittest.IsolatedAsyncioTestCase):
         so sequential execution would fail. A joined API stage may write its
         result only after both compute producers have completed successfully.
         """
-        server = await self._startServer(10)
+        server = await self._startServer(True)
         root = self.root
         stages = [[APIAction([MakeDirectory('local', str(root / name)) for name in ('a', 'b')] +
                             [WriteFile('local', str(root / 'prepared'), 'prepared')], producer_key='ready')]]
@@ -302,7 +302,7 @@ class MCPWorkflowTests(unittest.IsolatedAsyncioTestCase):
                     """Return a manager or simulate a bootstrap failure for this subtest."""
                     if state == 'failed':
                         raise RuntimeError('Simulated bootstrap failure')
-                    return WorkflowManager(max_workflows_active=0)
+                    return WorkflowManager(_test_auto_start=False)
 
                 server = ManagerHTTPServer(initialize, log_path=self.root / 'server.log')
                 self.addCleanup(server.runtime.stop)
@@ -328,7 +328,7 @@ class MCPWorkflowTests(unittest.IsolatedAsyncioTestCase):
         batch, job, transferred = self.root / 'batch', self.root / 'job', self.root / 'transferred'
         payload = b'\x00\xffMPI data\n'
         source = self.root / 'source'
-        server = await self._startServer(10)
+        server = await self._startServer(True)
         native = [APIAction([MakeDirectory('local', str(path)) for path in (batch, job, transferred)] +
                             [WriteFile('local', str(source), payload),
                              UploadFile('local', str(batch / 'input'), str(source))]),
@@ -352,7 +352,9 @@ class MCPWorkflowTests(unittest.IsolatedAsyncioTestCase):
             shutil.copyfile(source_path, Path(dest_path) / Path(source_path).name)
             return 'fake-transfer-id'
 
-        with patch('amscjobmanager.globus_transfer_action.globusCopy', side_effect=transfer) as submitted, \
+        with patch('amscjobmanager.iri_api.globus._resolve_transfer_path',
+                   side_effect=lambda endpoint, path, path_type: (endpoint, path)), \
+             patch('amscjobmanager.globus_transfer_action.globusCopy', side_effect=transfer) as submitted, \
              patch('amscjobmanager.globus_transfer_action.globusTransferStatus', return_value='SUCCEEDED'), \
              patch('amscjobmanager.globus_transfer_action.findGlobusTransferByLabel', return_value=None):
             async with Client(server.mcp_server, cache=None) as client:
@@ -373,7 +375,7 @@ class MCPWorkflowTests(unittest.IsolatedAsyncioTestCase):
         canceled tasks as failed). Listing must expose a PROVIDER_HELD head in an
         ACTIVE workflow, and cancellation must eventually produce CANCELED.
         """
-        server = await self._startServer(10)
+        server = await self._startServer(True)
         submitted, canceled = Event(), Event()
 
         def transfer(*args, **kwargs):
@@ -414,7 +416,7 @@ class MCPWorkflowTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cancel_queried_api_action_releases_its_worker(self):
         """Cancel a tool-submitted API action awaiting a response and reject stale replies."""
-        server = await self._startServer(10)
+        server = await self._startServer(True)
         original = WriteFile.execute
 
         def write(operation, workflow_id):

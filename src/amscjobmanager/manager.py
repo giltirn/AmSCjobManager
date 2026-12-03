@@ -1,4 +1,5 @@
 from .database import DatabaseClosed, DatabaseFailed
+from .manager_config_models import ResourceLimits
 from .workflow_data import WorkflowData
 import threading
 from .action_manager import ActionStatus
@@ -17,18 +18,21 @@ class WorkflowManager:
     submission, with uniqueness and persistence owned by WorkflowData.
     """
 
-    def __init__(self, filename: str | None = None, poll_freq=30, max_workflows_active=10):
+    def __init__(self, filename: str | None = None, poll_freq=30, *, resource_limits: ResourceLimits | None = None, _test_auto_start=True):
         """Create a single-use manager and recover its unfinished action workers.
 
         filename (str | None) is the persistent SQLite path, or None for a
         memory-only database. poll_freq (float, default 30) is seconds between
-        provider status polls/recovery attempts. max_workflows_active (int,
-        default 10) limits automatic workflow starts; zero disables them.
+        provider status polls/recovery attempts. resource_limits provides admission
+        limits or None for defaults. _test_auto_start (bool, default True)
+        automatically marks dependency-ready PENDING actions as WAITING. Set it
+        to False in tests to require manual scheduling of pending actions through
+        WorkflowData.startWorkflows().
         Return None. WorkflowData construction recovers existing unfinished actions;
         start() separately launches workflow progression. After shutdown or
         failure, create a new instance to recover persisted work.
         """
-        self.workflow_data = WorkflowData(filename, max_workflows_active=max_workflows_active, poll_freq=poll_freq)
+        self.workflow_data = WorkflowData(filename, resource_limits=resource_limits, poll_freq=poll_freq, _test_auto_start=_test_auto_start)
         self._stop = threading.Event()
         self._failed = threading.Event()
         self._thread = None

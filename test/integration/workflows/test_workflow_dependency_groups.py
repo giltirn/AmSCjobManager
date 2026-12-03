@@ -20,7 +20,7 @@ class WorkflowDependencyGroupTests(unittest.TestCase):
         """Create a temporary database with automatic workflow starts disabled; return None."""
         temporary = self.enterContext(tempfile.TemporaryDirectory())
         self.database = Path(temporary) / 'workflows.sqlite'
-        self.workflows = WorkflowData(self.database, max_workflows_active=0)
+        self.workflows = WorkflowData(self.database, _test_auto_start=False)
         self.addCleanup(self.workflows.conn.close)
         self.addCleanup(self.workflows.stopWorkers)
 
@@ -139,7 +139,7 @@ class WorkflowDependencyGroupTests(unittest.TestCase):
             tables = [row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
         self.workflows.stopWorkers()
         self.workflows.conn.close()
-        reopened = WorkflowData(self.database, max_workflows_active=0)
+        reopened = WorkflowData(self.database, _test_auto_start=False)
         self.addCleanup(reopened.conn.close)
         self.addCleanup(reopened.stopWorkers)
         self.assertEqual(reopened.listWorkflowDependencyGroups(), expected)

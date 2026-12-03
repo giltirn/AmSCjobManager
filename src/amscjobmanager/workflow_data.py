@@ -12,6 +12,7 @@ from .logging import wfmanLog
 from .globals import addSandboxDirs, getSandboxDirs, removeSandboxDirs
 from .manager_functions import EmptyFunctionResult, FunctionArguments, FunctionDefinition, FunctionError
 from .action_info import ActionInfo, ActionSummaryInfo
+from .manager_config_models import ResourceLimits
 from .manager_models import (
     ListWorkflowArguments, MachineFilter, SandboxArguments, SandboxDirectoryListing,
     SubmitWorkflowArguments, WorkflowIdArguments, WorkflowListing, WorkflowReceipt, WorkflowSummary,
@@ -55,14 +56,17 @@ class WorkflowData:
     coordinated. Close the previous instance before reopening for recovery.
     """
 
-    def __init__(self, filename: str | None = None, max_workflows_active=10,
-                 *, _test_crash_at: str | None = None,
+    def __init__(self, filename: str | None = None, *, resource_limits: ResourceLimits | None = None,
+                 _test_auto_start=True, _test_crash_at: str | None = None,
                  _test_action_manager_factories=None, poll_freq=30):
         """Initialize workflow storage and recover unfinished action workers.
 
         filename (str | None) is the SQLite path, or None for memory-only storage.
-        max_workflows_active (int, default 10) caps automatic starts; zero disables
-        automatic starts. poll_freq (float, default 30) is remote-action supervisor
+        resource_limits supplies manager admission capacity, or None for defaults.
+        _test_auto_start (bool, default True) automatically marks dependency-ready
+        PENDING actions as WAITING. Set it to False in tests to require manual
+        scheduling of pending actions through startWorkflows().
+        poll_freq (float, default 30) is remote-action supervisor
         delay in seconds; API sequences have no polling interval. _test_crash_at (str | None) selects a test crash boundary;
         _test_action_manager_factories (dict[ActionClass, callable] | None) overrides
         manager constructors for tests. Return None after restoring supervision
@@ -71,7 +75,7 @@ class WorkflowData:
         if filename is not None and "~" in str(filename):
             raise ValueError("Database paths containing '~' are not supported")
         db_path = ":memory:" if filename is None else str(Path(filename))
-        self.max_workflows_active = max_workflows_active
+        self._test_auto_start = _test_auto_start
         connection = sqlite3.connect(db_path, check_same_thread=False)
         connection.row_factory = sqlite3.Row
         connection.execute('PRAGMA foreign_keys = ON')
@@ -138,7 +142,7 @@ class WorkflowData:
 
         self.action_man: dict[ActionClass, ActionManager] = {
             action_class: factory(self.conn, _test_crash_at=self._test_crash_at,
-                                  action_class=action_class,
+                                  action_class=action_class, resource_limits=resource_limits,
                                   **({} if action_class == ActionClass.API else {"poll_freq": poll_freq}))
             for action_class, factory in manager_factories.items()
         }
@@ -1078,8 +1082,7 @@ class WorkflowData:
             return action_status
 
         api_status = None
-        if (state['head_action_class'] != ActionClass.NONE and state['head_action_id'] is not None
-                and self.action_man[state['head_action_class']].hasAction(state['head_action_id'])):
+        if (state['head_action_class'] != ActionClass.NONE and state['head_action_id'] is not None):
             # Read the cached provider status without causing a second poll.
             _, api_status = self.action_man[state['head_action_class']].queryRecordedStatus(
                 state['head_action_id']
@@ -1122,13 +1125,12 @@ class WorkflowData:
             if canceled:
                 self._recordCancellationIntents(conn, canceled)
 
-    def _progressWorkflows(self, condition: Tuple[str, list | None], *, max_starts: int | None = None):
+    def _progressWorkflows(self, condition: Tuple[str, list | None]):
         """Start or advance selected sequential workflows using their stored actions.
 
         condition is ('COMPLETE', None) to advance completed heads, or
         ('VALID_IN', list[int]) to start/advance specified workflow database IDs,
-        or ('PENDING', None) for all pending workflows in ID order. max_starts
-        (int | None) caps eligible starts in this pass; None is unlimited. Return
+        or ('PENDING', None) for all pending workflows in ID order. Return
         None. Unsatisfied conditions remain PENDING without workers or capacity
         use. Release eligible heads to WAITING in the workflow transaction.
         """
@@ -1160,8 +1162,6 @@ class WorkflowData:
                 return completed[key]
 
             for workflow in workflows:
-                if max_starts is not None and released >= max_starts:
-                    break
                 # PENDING selects its current action; COMPLETED advances once.
                 # The -1 pre-start convention becomes stage zero on first start.
                 stage = max(workflow['workflow_stage'], 0)
@@ -1189,9 +1189,8 @@ class WorkflowData:
         """Start or advance selected workflows on request.
 
         workflow_ids (list[int]) contains workflow database IDs. An empty list
-        does nothing. Eligible heads must satisfy their dependencies. These
-        explicit starts bypass max_workflows_active. Return None without
-        waiting for the actions to finish.
+        does nothing. Release dependency-ready heads for resource admission.
+        Return None without waiting for the actions to finish.
         """
         if workflow_ids:
             self._progressWorkflows(('VALID_IN', workflow_ids))
@@ -1222,7 +1221,7 @@ class WorkflowData:
 
         force_poll (bool, default False) requests earlier provider polls without
         waiting. Return None after recording workflow outcomes, advancing
-        eligible heads within max_workflows_active, and ticking action managers.
+        eligible heads, and ticking action managers.
         Existing workers progress independently.
         """
         # Read workflow outcomes and deliver cancellations before dispatch.
@@ -1235,13 +1234,9 @@ class WorkflowData:
         # Advance completed heads to the next stage or finish their workflows.
         self._progressWorkflows(('COMPLETE', None))
 
-        # Count capacity after recording completions and cancellations so
-        # workflows that finished in this pass free their slots immediately.
-        with self.conn as conn:
-            active_count = conn.execute("SELECT COUNT(*) FROM workflow_heads WHERE workflow_status = 'CANCELING' "
-                                        "OR (workflow_status IN ('PENDING', 'ACTIVE') AND head_action_status IN "
-                                        "('WAITING', 'SCHEDULING', 'ACTIVE', 'PROVIDER_HELD', 'CANCELING'))").fetchone()[0]
-        self._progressWorkflows(('PENDING', None), max_starts=max(0, self.max_workflows_active - active_count))
+        # Release eligible heads; their managers decide when capacity is available.
+        if self._test_auto_start:
+            self._progressWorkflows(('PENDING', None))
 
         # Dispatch both recovered and newly admitted work in this pass.
         for manager in self.action_man.values():

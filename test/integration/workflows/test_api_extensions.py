@@ -79,7 +79,7 @@ class APIExtensionTests(unittest.TestCase):
         """
         original = APIAction([ValidatedOperation('original')])
         validated = APIAction([ValidatedOperation('normalized')])
-        workflows = WorkflowData(max_workflows_active=0)
+        workflows = WorkflowData(_test_auto_start=False)
         try:
             manager = workflows.getManager(ActionClass.API)
             with patch.object(manager, 'validateAction', return_value=validated) as validate:
@@ -119,7 +119,7 @@ class APIExtensionTests(unittest.TestCase):
         # export, rather than silently serializing them as a registered parent.
         with self.assertRaises(PydanticSerializationError):
             workflow_adapter.dump_json([action])
-        workflows = WorkflowData(max_workflows_active=0)
+        workflows = WorkflowData(_test_auto_start=False)
         try:
             manager = workflows.getManager(ActionClass.API)
             statements = []
@@ -148,7 +148,7 @@ class APIExtensionTests(unittest.TestCase):
         fields must still appear in its schema and the JSON returned by tools;
         no operation executes and curated summaries stay separate.
         """
-        workflows = WorkflowData(max_workflows_active=0)
+        workflows = WorkflowData(_test_auto_start=False)
         try:
             action = APIAction([ValidatedOperation('full custom contents')])
             workflows.enqueueWorkflow(action)

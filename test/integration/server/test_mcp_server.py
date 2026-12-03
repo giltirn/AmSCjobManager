@@ -328,7 +328,7 @@ class MCPToolTests(unittest.IsolatedAsyncioTestCase):
         from amscjobmanager.manager import WorkflowManager
         from amscjobmanager.server.runner import ManagerHTTPServer
 
-        manager = WorkflowManager(max_workflows_active=0)
+        manager = WorkflowManager(_test_auto_start=False)
         server = ManagerHTTPServer(lambda: manager, port=0, log_path=Path(tempfile.gettempdir()) / 'amsc-mcp-test.log')
         runtime = server.runtime
         self.enterContext(patch.object(manager_logging, 'api_query_user_func', runtime.queries.ask))
@@ -368,7 +368,7 @@ class MCPToolTests(unittest.IsolatedAsyncioTestCase):
         from amscjobmanager.manager import WorkflowManager
         from amscjobmanager.server.runner import ManagerHTTPServer
 
-        manager = WorkflowManager(max_workflows_active=0)
+        manager = WorkflowManager(_test_auto_start=False)
         gate, waiting = threading.Event(), threading.Event()
         server = ManagerHTTPServer(lambda: manager, port=0, log_path=Path(tempfile.gettempdir()) / 'amsc-mcp-test.log')
         runtime = server.runtime
@@ -431,7 +431,7 @@ class MCPToolTests(unittest.IsolatedAsyncioTestCase):
         from amscjobmanager.manager import WorkflowManager
         from amscjobmanager.server.runner import ManagerHTTPServer
 
-        manager = WorkflowManager(max_workflows_active=0)
+        manager = WorkflowManager(_test_auto_start=False)
         server = ManagerHTTPServer(lambda: manager, port=0, log_path=Path(tempfile.gettempdir()) / 'amsc-mcp-test.log')
         runtime = server.runtime
         self.enterContext(patch.object(manager_logging, 'api_query_user_func', runtime.queries.ask))
@@ -478,9 +478,12 @@ class MCPToolTests(unittest.IsolatedAsyncioTestCase):
             None when awaited: Checks report failures through unittest assertions.
         """
         from amscjobmanager.server.runner import ManagerHTTPServer
+        from amscjobmanager.manager_config_models import ManagerConfig, ResourceLimits
 
         script = REPOSITORY_ROOT / 'utilities' / 'manager_server.py'
         main = runpy.run_path(str(script))['main']
+        limits = ResourceLimits(compute={'local': 2})
+        config = ManagerConfig(iri_implementations={}, sandbox_directories={}, resource_limits=limits)
         previous_hooks = (manager_logging.wfman_log_func, manager_logging.api_log_func, manager_logging.api_query_user_func)
         for fail in (False, True):
             with self.subTest(listener_fails=fail), tempfile.TemporaryDirectory() as directory:
@@ -507,7 +510,7 @@ class MCPToolTests(unittest.IsolatedAsyncioTestCase):
                         raise RuntimeError('listener failure')
                     server.started = True
 
-                with patch('amscjobmanager.manager_config.readManagerConfigFile'), \
+                with patch('amscjobmanager.manager_config.readManagerConfigFile', return_value=config), \
                      patch('amscjobmanager.manager_config.setupManager', side_effect=lambda config: manager_logging.wfapiLog('setup API message')), \
                      patch('amscjobmanager.manager.WorkflowManager') as manager, \
                      patch.object(ManagerHTTPServer, 'run', listener), redirect_stdout(output):
@@ -522,7 +525,7 @@ class MCPToolTests(unittest.IsolatedAsyncioTestCase):
                             main(arguments)
                     else:
                         self.assertEqual(main(arguments), 0)
-                    manager.assert_called_once_with(database, poll_freq=20)
+                    manager.assert_called_once_with(database, poll_freq=20, resource_limits=limits)
                     manager.return_value.stop.assert_called_once_with(wait_until_done=False, close_database=True)
                 log = log_path.read_text()
                 self.assertTrue(log.startswith('existing log\n'))
@@ -537,7 +540,7 @@ class MCPToolTests(unittest.IsolatedAsyncioTestCase):
         """Read budgets and the wallet-wait marker through MCP, without privileged tools.
 
         Fund changes use WorkflowData directly, standing in for the separate admin
-        endpoint. A real compute worker must wait without submitting; its reason
+        endpoint. The compute manager must defer admission without submitting; its reason
         must appear in list_workflows and survive schema/CLI serialization.
         """
         from amscjobmanager.manager import WorkflowManager
@@ -548,7 +551,7 @@ class MCPToolTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch('amscjobmanager.api_general.queryMachineStatus', return_value=True))
         submit = self.enterContext(patch('amscjobmanager.compute_actions.executeJob',
                                         side_effect=AssertionError('Unfunded job submitted')))
-        manager = WorkflowManager(max_workflows_active=0, poll_freq=.02)
+        manager = WorkflowManager(_test_auto_start=False, poll_freq=.02)
         server = ManagerHTTPServer(lambda: manager, port=0,
                                    log_path=Path(tempfile.gettempdir()) / 'amsc-wallet-list.log')
         self.addCleanup(server.runtime.stop)
@@ -587,14 +590,14 @@ class MCPToolTests(unittest.IsolatedAsyncioTestCase):
             listing = await call_mcp(client, 'list_workflows', {'workflow_id': workflow})
             record = listing.structured_content['result'][0]
             self.assertEqual(record['api_status'], 'INSUFFICIENT_WALLET_BALANCE')
-            self.assertEqual(record['head_action_status'], 'SCHEDULING')
+            self.assertEqual(record['head_action_status'], 'WAITING')
 
             # Find the waiting action directly using the schema-derived CLI
             # arguments, without refreshing the provider or resubmitting work.
             tool = next(tool for tool in tools.tools if tool.name == 'list_active_and_past_compute_actions')
             self.assertTrue(tool.annotations.read_only_hint)
             request = parse_function_arguments(tool, [
-                '--machine', 'LOCAL', '--statuses', 'SCHEDULING',
+                '--machine', 'LOCAL', '--statuses', 'WAITING',
                 '--api-status', 'INSUFFICIENT_WALLET_BALANCE',
             ])
             waiting = await call_mcp(client, tool.name, request)
@@ -603,7 +606,7 @@ class MCPToolTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(actions[0]['workflow_id'], workflow)
             self.assertEqual(actions[0]['machine'], 'local')
             self.assertEqual(actions[0]['rundir'], '/tmp')
-            self.assertEqual(actions[0]['action_status'], 'SCHEDULING')
+            self.assertEqual(actions[0]['action_status'], 'WAITING')
             self.assertEqual(actions[0]['api_status'], 'INSUFFICIENT_WALLET_BALANCE')
             self.assertIsNone(actions[0]['api_key'])
             self.assertNotIn('list_pending_compute_actions', {tool.name for tool in tools.tools})
@@ -630,7 +633,7 @@ class MCPToolTests(unittest.IsolatedAsyncioTestCase):
                                        side_effect=AssertionError('Listing probed a directory')))
         query = self.enterContext(patch.object(manager_logging, 'api_query_user_func',
                                                side_effect=AssertionError('Listing asked a question')))
-        manager = WorkflowManager(max_workflows_active=0)
+        manager = WorkflowManager(_test_auto_start=False)
         server = ManagerHTTPServer(lambda: manager, port=0,
                                    log_path=Path(tempfile.gettempdir()) / 'amsc-sandbox-list.log')
         self.addCleanup(server.runtime.stop)
@@ -700,7 +703,7 @@ class MCPToolTests(unittest.IsolatedAsyncioTestCase):
         from amscjobmanager.manager import WorkflowManager
         from amscjobmanager.server.runner import ManagerHTTPServer
 
-        manager = WorkflowManager(max_workflows_active=0)
+        manager = WorkflowManager(_test_auto_start=False)
         server = ManagerHTTPServer(lambda: manager, port=0, log_path=Path(tempfile.gettempdir()) / 'amsc-mcp-test.log')
         runtime = server.runtime
         self.enterContext(patch.object(manager_logging, 'api_query_user_func', runtime.queries.ask))

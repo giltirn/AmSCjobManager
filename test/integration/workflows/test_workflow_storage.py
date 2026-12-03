@@ -459,7 +459,7 @@ class WorkflowStorageTests(unittest.TestCase):
         Keep the completed head for history while canceling the overall chain.
         An attempted drain sleep fails immediately instead of hanging the test.
         """
-        manager = WorkflowManager(self.root / 'manager.sqlite', max_workflows_active=0)
+        manager = WorkflowManager(self.root / 'manager.sqlite', _test_auto_start=False)
         self.addCleanup(manager.stop, wait_until_done=False, close_database=True)
         manager.start()
         with manager as workflows:

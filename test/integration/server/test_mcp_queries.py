@@ -146,7 +146,7 @@ class MCPQueryTests(unittest.IsolatedAsyncioTestCase):
         def initialize():
             """Ask during initialization, then return a memory-only WorkflowManager."""
             self.assertEqual(manager_logging.wfapiUserQuery('startup', 'Approve setup'), 'private-code')
-            return WorkflowManager(max_workflows_active=0)
+            return WorkflowManager(_test_auto_start=False)
 
         server = ManagerHTTPServer(initialize, port=0, log_path=self.root / 'server.log')
         runtime = server.runtime

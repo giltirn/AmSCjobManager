@@ -56,10 +56,10 @@ class SpoofWorkflowTests(unittest.TestCase):
                 source_endpoint="polaris", source_path="/fake/source.txt",
             )
             self.assertEqual(duration.call_args_list, [call(1, 3), call(1, 3)])
-            self.assertEqual(spoof_api.getJobState("perlmutter", compute_id), "active")
+            self.assertEqual(spoof_api.getJobState("perlmutter", compute_id)["state"], "active")
             self.assertEqual(spoof_api.globusTransferStatus(transfer_id), "ACTIVE")
             clock.return_value = 101
-            self.assertEqual(spoof_api.getJobState("perlmutter", compute_id), "completed")
+            self.assertEqual(spoof_api.getJobState("perlmutter", compute_id)["state"], "completed")
             self.assertEqual(spoof_api.globusTransferStatus(transfer_id), "ACTIVE")
             clock.return_value = 103
             self.assertEqual(spoof_api.globusTransferStatus(transfer_id), "SUCCEEDED")

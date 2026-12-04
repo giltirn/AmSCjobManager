@@ -103,7 +103,8 @@ class GlobusDataTransfers(AsyncActionManager):
                      for endpoint in sorted(endpoints))
 
     def _queryStatusInternal(self, machine, api_key):
-        return globusTransferStatus(api_key)
+        """Return the observed state dict for transfer api_key (str); machine is unused."""
+        return {'state': globusTransferStatus(api_key)}
 
     def _findRemoteActionByName(self, machine, name):
         return findGlobusTransferByLabel(name)

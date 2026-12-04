@@ -248,7 +248,7 @@ remains confined to the configured staging root.
 | `api.cancelGlobusTransfer(transfer_id)` | Sends a cancellation request; errors propagate. |
 | `api.executeJob(...)` | Direct counterpart of the executable action, with `job_run_dir` instead of `rundir` and an optional `name`. Also accepts `allow_unsafe=False`. Returns a remote job ID. |
 | `api.executeBatchJobCompat(...)` | Direct counterpart of the script action with `job_run_dir`, optional `name`, and `allow_unsafe=False`. Returns a remote job ID. |
-| `api.getJobState(machine, jobid)` | Raw compute state, such as `queued`, `active`, `completed`, `failed`, or `canceled`. |
+| `api.getJobState(machine, jobid)` | Dictionary with `state` such as `queued`, `active`, or `completed`. Terminal jobs also include `exit_code` (integer) and `exit_timestamp` (Unix seconds) when available. |
 | `api.findJobByName(machine, name)` | Matching remote ID or `None`. |
 | `api.cancelJob(machine, jobid)` | Sends a remote compute cancellation request. Locally, prevents launch or terminates the job's process group and waits before recording `canceled`; repeated cancellation preserves terminal statuses. Returns `None`. |
 

@@ -722,6 +722,11 @@ Paths retain stored `<WORKFLOWID>` placeholders. Binary content is represented a
 
 `execution` contains the manager's recorded provider IDs/statuses, timestamps,
 submission diagnostics or API-operation checkpoint/error as applicable.
+For compute jobs, `exit_code` and `exit_timestamp` contain cached terminal
+details when available. The timestamp is in Unix seconds and comes from the
+provider's terminal status or the local worker's observation of process exit.
+For cancellation, the manager records exit details only when its pre-cancel
+poll already sees a terminal job.
 Its `execution_type` discriminator selects a registered manager-owned schema:
 `async` for compute/transfer execution, or `api` for API sequences. It is
 `null` before the action has a manager record. `api_key` means a provider job/task

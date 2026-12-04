@@ -5,6 +5,7 @@ import shlex
 from pathlib import Path, PurePosixPath
 from . import globals
 from .logging import wfapiLog
+from .job_state import JobState
 from .local_api import getAbsoluteLocalPath
 from typing import Literal, Union, List, Optional, Tuple
 
@@ -348,9 +349,10 @@ def executeBatchJobCompat(machine: str, script_body: str,
     
     return key
 
-def getJobState(machine: str, jobid: str) -> str:    
+def getJobState(machine: str, jobid: str) -> JobState:
+    """Return simulated state for machine/jobid (str), with exit details on success."""
     if jobid in _canceled_compute_jobs:
-        return "canceled"
+        return {"state": "canceled"}
     if timemodule.time() >= compute_jobs[jobid]:
         status = "completed"
     else:
@@ -364,7 +366,10 @@ def getJobState(machine: str, jobid: str) -> str:
             compute_job_details[jobid],
         )
     wfapiLog(f"Queried job state {machine}:{jobid}, got {status}")
-    return status
+    if status == 'completed':
+        return {'state': status, 'exit_code': 0, 'exit_timestamp': compute_jobs[jobid]}
+    return {'state': status}
+
 
 def cancelJob(machine: str, jobid: str) -> None:
     """Mark a simulated compute job canceled."""

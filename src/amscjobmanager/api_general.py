@@ -3,6 +3,7 @@ import io
 import time
 from . import globals
 from .logging import wfapiLog
+from .job_state import TERMINAL_JOB_STATES
 
 if globals.api_impl == "IRI":
     #Pure IRI
@@ -94,11 +95,16 @@ def uploadSmallFile(machine: str, remote_path: str, local_path: str, allow_unsaf
 
 
 def watchJobStatus(machine, jobid, howlong=300, poll_freq=10):
+    """Log polls of jobid (str) on machine (str) until terminal or time runs out.
+
+    howlong (float) is the maximum wait and poll_freq (float) is the polling
+    interval, both in seconds. Return None.
+    """
     t0=int(time.time())
     while( int(time.time()) - t0 < howlong  ):
         state = getJobState(machine, jobid)
         wfapiLog(state)
-        if state not in ("new", "queued", "active"):
+        if state["state"] in TERMINAL_JOB_STATES:
             wfapiLog("Detected job completion")
             break    
         time.sleep(poll_freq)

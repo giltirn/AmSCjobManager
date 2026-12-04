@@ -35,7 +35,7 @@ MACHINE_TESTS = {
         "compatibility_launch": "srun -n 4 ./script.sh",
     },
 }
-ACTIVE_JOB_STATES = {"new", "queued", "active"}
+ACTIVE_JOB_STATES = {"new", "queued", "held", "active"}
 POLL_SECONDS = 5
 
 
@@ -67,7 +67,7 @@ if not sandbox_directories.get(machine):
 def wait_for_completion(job_id: str, label: str) -> None:
     """Wait for a job and fail the test if it does not complete successfully."""
     while True:
-        state = iri_api.getJobState(machine, job_id)
+        state = iri_api.getJobState(machine, job_id)["state"]
         print(f"{label}: {job_id} is {state}")
         if state not in ACTIVE_JOB_STATES:
             if state != "completed":

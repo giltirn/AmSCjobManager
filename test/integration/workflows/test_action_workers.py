@@ -145,7 +145,7 @@ class ActionWorkerTests(unittest.TestCase):
         try:
             with patch.object(ExecuteJobComputeAction, 'queryResourceStatus', side_effect=resource_status), \
                  patch.object(ExecuteJobComputeAction, 'initiateAction', return_value='remote-1') as submit, \
-                 patch('amscjobmanager.compute_action_manager.getJobState', side_effect=['queued', 'active', 'completed']) as poll:
+                 patch('amscjobmanager.compute_action_manager.getJobState', side_effect=[{'state': state} for state in ('queued', 'active', 'completed')]) as poll:
                 workflow_id = workflows.enqueueWorkflow(action)
                 workflows.startWorkflows([workflow_id])
                 for owner in workflows.action_man.values():
@@ -177,7 +177,7 @@ class ActionWorkerTests(unittest.TestCase):
         action = ExecuteJobComputeAction('local', '', '', '60', '/bin/true', [], 1, 0, rundir=str(self.root), nodes=1)
         try:
             with patch('amscjobmanager.compute_actions.executeJob', return_value='remote-1'), \
-                 patch('amscjobmanager.compute_action_manager.getJobState', return_value='active') as poll:
+                 patch('amscjobmanager.compute_action_manager.getJobState', return_value={'state': 'active'}) as poll:
                 workflow_id = workflows.enqueueWorkflow(action)
                 workflows.startWorkflows([workflow_id])
                 for owner in workflows.action_man.values():
@@ -195,11 +195,13 @@ class ActionWorkerTests(unittest.TestCase):
                 self.assertEqual(poll.call_count, 1)
                 self.assertEqual(manager.poll_freq, 3600)
 
-                poll.return_value = 'completed'
+                poll.return_value = {'state': 'completed', 'exit_code': 0, 'exit_timestamp': 1700000000.25}
                 manager.queryRecordedStatus(action_id, force_update=True)
                 self.assertEqual(manager.waitForAction(action_id, check_freq=.005), ActionStatus.COMPLETED)
                 self.assertEqual(poll.call_count, 2)
                 self.assertEqual(manager.poll_freq, 3600)
+                details = workflows.getActionDetails(action_id).execution
+                self.assertEqual((details.exit_code, details.exit_timestamp), (0, 1700000000.25))
         finally:
             workflows.stopWorkers()
             workflows.conn.close()
@@ -216,7 +218,7 @@ class ActionWorkerTests(unittest.TestCase):
         action = ExecuteJobComputeAction('local', '', '', '60', '/bin/true', [], 1, 0, rundir=str(self.root), nodes=1)
         try:
             with patch('amscjobmanager.compute_actions.executeJob', return_value='remote-1'), \
-                 patch('amscjobmanager.compute_action_manager.getJobState', return_value='active'):
+                 patch('amscjobmanager.compute_action_manager.getJobState', return_value={'state': 'active'}):
                 workflow_id = workflows.enqueueWorkflow(action)
                 pending = workflows.enqueueWorkflow(APIAction([WriteFile('local', str(self.root / 'not-started'), 'never')]))
                 workflows.startWorkflows([workflow_id])
@@ -234,7 +236,7 @@ class ActionWorkerTests(unittest.TestCase):
         manager = None
         try:
             with patch('amscjobmanager.compute_actions.executeJob', side_effect=AssertionError('Duplicate submission')), \
-                 patch('amscjobmanager.compute_action_manager.getJobState', return_value='completed') as poll:
+                 patch('amscjobmanager.compute_action_manager.getJobState', return_value={'state': 'completed'}) as poll:
                 manager = WorkflowManager(database, poll_freq=.01)
                 actions = manager.workflow_data.action_man[ActionClass.COMPUTE]
                 self.assertEqual(actions.waitForAction(action_id, check_freq=.005), ActionStatus.COMPLETED)
@@ -370,7 +372,7 @@ class ActionWorkerTests(unittest.TestCase):
         action = ExecuteJobComputeAction('local', '', '', '60', '/bin/true', [], 1, 0, rundir=str(self.root), nodes=1)
         try:
             with patch('amscjobmanager.compute_actions.executeJob', side_effect=submit), \
-                 patch('amscjobmanager.compute_action_manager.getJobState', return_value='active'), \
+                 patch('amscjobmanager.compute_action_manager.getJobState', return_value={'state': 'active'}), \
                  patch.object(manager_logging, 'api_query_user_func', self._ask):
                 waiting = workflows.enqueueWorkflow(action)
                 other = workflows.enqueueWorkflow(APIAction([WriteFile('local', str(self.root / 'other'), 'done')]))
@@ -404,7 +406,7 @@ class ActionWorkerTests(unittest.TestCase):
 
         try:
             with patch('amscjobmanager.compute_actions.executeJob', return_value='remote-1'), \
-                 patch('amscjobmanager.compute_action_manager.getJobState', return_value='active'), \
+                 patch('amscjobmanager.compute_action_manager.getJobState', return_value={'state': 'active'}), \
                  patch('amscjobmanager.compute_action_manager.cancelJob', side_effect=cancel) as request, \
                  patch.object(manager_logging, 'api_query_user_func', self._ask):
                 workflow_id = workflows.enqueueWorkflow(action)
@@ -464,7 +466,7 @@ class ActionWorkerTests(unittest.TestCase):
         try:
             with patch.object(manager, '_executeAction', side_effect=execute), \
                  patch('amscjobmanager.compute_actions.executeJob', side_effect=submit), \
-                 patch('amscjobmanager.compute_action_manager.getJobState', return_value='active'), \
+                 patch('amscjobmanager.compute_action_manager.getJobState', return_value={'state': 'active'}), \
                  patch('amscjobmanager.compute_action_manager.cancelJob', side_effect=cancel):
                 workflow_id = workflows.enqueueWorkflow(action)
                 workflows.progress()
@@ -554,8 +556,8 @@ class ActionWorkerTests(unittest.TestCase):
             if challenge.is_set():
                 poll_questions.append(remote_id)
                 manager_logging.wfapiUserQuery('poll', 'authenticate?')
-                return 'completed'
-            return 'active'
+                return {'state': 'completed'}
+            return {'state': 'active'}
 
         try:
             with patch('amscjobmanager.compute_actions.executeJob', return_value='remote-1') as submit, \
@@ -599,7 +601,7 @@ class ActionWorkerTests(unittest.TestCase):
         try:
             with connection as conn:
                 self.assertNotIn('next_step', {row[1] for row in conn.execute('PRAGMA table_info(computes)')})
-            with patch('amscjobmanager.compute_action_manager.getJobState', return_value='active'), \
+            with patch('amscjobmanager.compute_action_manager.getJobState', return_value={'state': 'active'}), \
                  patch('amscjobmanager.compute_actions.executeJob', side_effect=AssertionError('duplicate submission')):
                 deadline = time.monotonic() + 2
                 manager.progress()
@@ -616,7 +618,7 @@ class ActionWorkerTests(unittest.TestCase):
                 conn.execute("UPDATE actions SET action_status = 'SCHEDULING'")
             recovered = ComputeActions(connection)
             try:
-                with patch('amscjobmanager.compute_action_manager.getJobState', return_value='active'), \
+                with patch('amscjobmanager.compute_action_manager.getJobState', return_value={'state': 'active'}), \
                      patch('amscjobmanager.compute_actions.executeJob', side_effect=AssertionError('duplicate submission')):
                     deadline = time.monotonic() + 2
                     recovered.progress()
@@ -765,17 +767,17 @@ class ActionWorkerTests(unittest.TestCase):
         and avoid resubmission or a second provider cancellation.
         """
         database = self.root / 'cancel-crash.sqlite'
-        state = {'status': 'active'}
+        state = {'state': 'active'}
 
         def cancel(machine, remote_id):
             """Cancel remote_id (str) on machine (str), retaining the fake external effect."""
-            state['status'] = 'canceled'
+            state.update(state='canceled', exit_code=-15, exit_timestamp=1700000000.5)
 
         workflows = WorkflowData(database, _test_crash_at='remote_cancellation_completed', poll_freq=.01)
         action = ExecuteJobComputeAction('local', '', '', '60', '/bin/true', [], 1, 0, rundir=str(self.root), nodes=1)
         try:
             with patch('amscjobmanager.compute_actions.executeJob', return_value='remote-1'), \
-                 patch('amscjobmanager.compute_action_manager.getJobState', side_effect=lambda *args: state['status']), \
+                 patch('amscjobmanager.compute_action_manager.getJobState', side_effect=lambda *args: state.copy()), \
                  patch('amscjobmanager.compute_action_manager.cancelJob', side_effect=cancel) as request:
                 workflow_id = workflows.enqueueWorkflow(action)
                 workflows.startWorkflows([workflow_id])
@@ -790,6 +792,7 @@ class ActionWorkerTests(unittest.TestCase):
                     manager.waitForAction(action_id, check_freq=.005)
                 request.assert_called_once_with('local', 'remote-1')
                 self.assertEqual(manager.queryRecordedStatus(action_id)[0], ActionStatus.CANCELING)
+                self.assertIsNone(workflows.getActionDetails(action_id).execution.exit_timestamp)
         finally:
             workflows.stopWorkers()
             workflows.conn.close()
@@ -798,12 +801,14 @@ class ActionWorkerTests(unittest.TestCase):
         try:
             with patch.object(ComputeActions, '_executeAction', side_effect=AssertionError('Execution re-entered')), \
                  patch('amscjobmanager.compute_actions.executeJob', side_effect=AssertionError('Duplicate submission')), \
-                 patch('amscjobmanager.compute_action_manager.getJobState', return_value=state['status']), \
+                 patch('amscjobmanager.compute_action_manager.getJobState', return_value=state), \
                  patch('amscjobmanager.compute_action_manager.cancelJob') as request:
                 recovered = WorkflowData(database, poll_freq=.01)
                 manager = recovered.action_man[ActionClass.COMPUTE]
                 self._progress_until(recovered, lambda: recovered.workflowStatus(workflow_id) == ActionStatus.CANCELED)
                 self.assertEqual(manager.queryRecordedStatus(action_id), (ActionStatus.CANCELED, 'canceled'))
+                execution = recovered.getActionDetails(action_id).execution
+                self.assertEqual((execution.exit_code, execution.exit_timestamp), (-15, 1700000000.5))
                 request.assert_not_called()
         finally:
             if recovered is not None:
@@ -841,7 +846,7 @@ def status(*args):
     """Ask during the initial status request, then return active."""
     if mode != 'active':
         logging.wfapiUserQuery('status', 'authenticate?')
-    return 'active'
+    return {'state': 'active'}
 original = WriteFile.execute
 def write(operation, workflow_id):
     """Ask during the second write, retaining the first checkpoint."""
@@ -898,7 +903,7 @@ os._exit(2)
                 def status(machine, remote_id):
                     """Return remote completion, with a fresh authorization question."""
                     manager_logging.wfapiUserQuery('status', 'authenticate?')
-                    return 'completed'
+                    return {'state': 'completed'}
 
                 try:
                     # Inspect the crash snapshot before construction starts any

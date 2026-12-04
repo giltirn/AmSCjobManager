@@ -43,7 +43,7 @@ class ComputeResourceSchedulingTests(unittest.TestCase):
             side_effect=lambda machine, name: self.remote_jobs.get(name),
         )
         status_patch = patch.object(
-            compute_action_manager, "getJobState", return_value="active"
+            compute_action_manager, "getJobState", return_value={'state': "active"}
         )
         self.resource_status = resource_patch.start()
         self.submit = submission_patch.start()

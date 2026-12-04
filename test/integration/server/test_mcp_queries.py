@@ -218,7 +218,7 @@ class MCPQueryTests(unittest.IsolatedAsyncioTestCase):
                 try:
                     with patch.object(WriteFile, 'execute', write), \
                          patch('amscjobmanager.compute_actions.executeJob', side_effect=submit) as submitted, \
-                         patch('amscjobmanager.compute_action_manager.getJobState', return_value='completed'):
+                         patch('amscjobmanager.compute_action_manager.getJobState', return_value={'state': 'completed'}):
                         runtime.start()
                         async with Client(server.mcp_server, cache=None) as client:
                             question = await self._pending(client)

@@ -40,7 +40,7 @@ class ComputeWalletTests(unittest.TestCase):
         self.enterContext(patch('amscjobmanager.api_general.queryMachineStatus', return_value=True))
         self.submit = self.enterContext(patch('amscjobmanager.compute_actions.executeJob', side_effect=self.submitJob))
         self.enterContext(patch('amscjobmanager.compute_action_manager.findJobByName', side_effect=lambda machine, name: self.remote.get(name)))
-        self.poll = self.enterContext(patch('amscjobmanager.compute_action_manager.getJobState', side_effect=lambda *args: self.status))
+        self.poll = self.enterContext(patch('amscjobmanager.compute_action_manager.getJobState', side_effect=lambda *args: {'state': self.status}))
         self.cancel = self.enterContext(patch('amscjobmanager.compute_action_manager.cancelJob'))
         self.workflows = self.openDatabase()
 
@@ -458,7 +458,7 @@ class ComputeWalletTests(unittest.TestCase):
         self.workflows._syncWorkflowStatuses()
         self.assertAlmostEqual(self.computes.getWallets('local')['local']['available_node_hours'], 3400 / 3600)
         self.assertEqual(self.submit.call_count, 1)
-        self.poll.side_effect = lambda *args: self.status
+        self.poll.side_effect = lambda *args: {'state': self.status}
         advanceWorkers(self.workflows)
         self.workflows._syncWorkflowStatuses()
         self.assertEqual(self.workflows.headActionStatus(workflow), ActionStatus.ACTIVE)
@@ -555,7 +555,7 @@ class ComputeWalletWorkerTests(unittest.TestCase):
         """Observe the public wait marker, recharge, then settle completed work without manual steps."""
         with patch('amscjobmanager.api_general.queryMachineStatus', return_value=True), \
              patch('amscjobmanager.compute_actions.executeJob', return_value='remote-id') as submit, \
-             patch('amscjobmanager.compute_action_manager.getJobState', return_value='completed'):
+             patch('amscjobmanager.compute_action_manager.getJobState', return_value={'state': 'completed'}):
             manager = WorkflowManager(poll_freq=.02)
             self.addCleanup(manager.stop, False, close_database=True)
             manager(lambda workflows: workflows.getManager(ActionClass.COMPUTE).setWalletEnabled('local', True))

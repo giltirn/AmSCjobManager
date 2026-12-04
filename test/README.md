@@ -84,6 +84,7 @@ directly with the active Python interpreter:
 | IRI smoke | `test/live/iri/test_iri_api_smoke.py CONFIG MACHINE` | Queries resources/filesystems, submits a short compute job, then requests cancellation |
 | IRI file round trip | `test/live/iri/test_iri_file_roundtrip.py CONFIG` | Uploads, lists, and downloads through configured mounted filesystems; inspect remote artifacts |
 | IRI compute | `test/live/iri/test_iri_compute_execution.py CONFIG perlmutter ACCOUNT` | Submits native and compatibility compute jobs; also supports Aurora and retains run files |
+| IRI job exit details | `test/live/iri/test_iri_job_exit_live.py CONFIG MACHINE --account ACCOUNT --queue QUEUE` | Submits two one-node jobs that exit with codes 0 and 1. Reports missing or unexpected terminal fields and retains sandbox logs. Also supports `local` without an account or queue. |
 | Aurora job names | `test/live/iri/test_aurora_job_names_live.py CONFIG --account PROJECT` | Tries rejected/accepted job names using real submissions and requests cancellation |
 | Configured local smoke | `test/live/iri/test_local.py CONFIG` | Runs local commands using the supplied sandbox configuration |
 | Globus file round trip | `test/live/globus/test_globus_file_roundtrip.py CONFIG` | Performs real blocking uploads/downloads through personal staging |

@@ -1,6 +1,7 @@
 """IRI compute submission and job management."""
 
 import base64
+import math
 from copy import deepcopy
 from functools import wraps
 from inspect import signature
@@ -10,6 +11,7 @@ import uuid
 from typing import Callable, List
 
 from .. import local_api
+from ..job_state import JobState, TERMINAL_JOB_STATES
 from ..globals import checkSafePath
 from ..logging import wfapiLog
 from .config import IRI_IMPLEMENTATIONS
@@ -368,16 +370,32 @@ def _submitPreparedBatchJob(machine: str, script_body: str,
     else:        
         raise Exception(f"Job submission failed, status: {status}, reason: { json.dumps(j,indent=2)}")
     
-def getJobState(machine: str, jobid: str) -> str:
+def getJobState(machine: str, jobid: str) -> JobState:
+    """Return state and available terminal process details for provider jobid (str).
+
+    machine identifies the configured IRI target or 'local'. Return JobState.
+    The optional exit_timestamp is the provider's terminal status time in Unix
+    seconds or, for local jobs, the time the worker observed process termination.
+    """
     machine = machine.lower()
     if machine == "local":
         return local_api.getJobState(jobid)
 
     rid = getResourceID(machine, rtype="compute")
-    j = get(machine, f"compute/status/{rid}/{jobid}", params = { "historical" : True })
-    if j['status']['state'] == "failed":
-        wfapiLog(f"Compute job {machine}:{jobid} failed; server status: {json.dumps(j['status'])}")
-    return j['status']['state']
+    status = get(machine, f"compute/status/{rid}/{jobid}", params={"historical": True})['status']
+    result: JobState = {'state': status['state']}
+    if result['state'] in TERMINAL_JOB_STATES:
+        # Optional provider fields must never prevent progression on a valid state.
+        exit_code = status.get('exit_code')
+        timestamp = status.get('time')
+        if type(exit_code) is int:
+            result['exit_code'] = exit_code
+        if type(timestamp) in (int, float) and math.isfinite(timestamp):
+            result['exit_timestamp'] = float(timestamp)
+    if result['state'] == 'failed':
+        wfapiLog(f"Compute job {machine}:{jobid} failed; server status: {json.dumps(status)}")
+    return result
+
 
 def findJobByName(machine: str, name: str) -> str | None:
     """Return the remote job ID with an exact JobSpec name, if present."""

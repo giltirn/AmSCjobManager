@@ -80,7 +80,7 @@ class LocalCancellationTests(unittest.TestCase):
         self._wait_for(lambda: (directory / "child.pid").exists())
         child_pid = int((directory / "child.pid").read_text())
         self.assertIsNone(api.cancelJob("LOCAL", jobid))
-        self.assertEqual(api.getJobState("local", jobid), "canceled")
+        self.assertEqual(api.getJobState("local", jobid)["state"], "canceled")
         self.assertNotIn(jobid, local_api._local_jobs)
         # A killed child can briefly remain a zombie awaiting OS reaping.
         proc_stat = Path(f"/proc/{child_pid}/stat")
@@ -107,7 +107,7 @@ class LocalCancellationTests(unittest.TestCase):
             caller.start()
             self._wait_for(job["cancel_requested"].is_set)
             self.assertTrue(caller.is_alive())
-            self.assertEqual(local_api.getJobState(jobid), "queued")
+            self.assertEqual(local_api.getJobState(jobid)["state"], "queued")
             worker = real_thread(target=target)
             job["thread"] = worker
             worker.start()
@@ -118,7 +118,7 @@ class LocalCancellationTests(unittest.TestCase):
             self.assertEqual(errors, [])
             launch.assert_not_called()
             self.assertFalse((directory / "executed").exists())
-            self.assertEqual(local_api.getJobState(jobid), "canceled")
+            self.assertEqual(local_api.getJobState(jobid), {"state": "canceled"})
 
     def test_worker_handles_signals_and_database_update(self):
         jobid, directory = self._submit("echo ready > ready\nexec sleep 60\n")
@@ -132,9 +132,10 @@ class LocalCancellationTests(unittest.TestCase):
             signal_threads.append(threading.get_ident())
             return killpg(*args)
 
-        def record_finish(*args):
+        def record_finish(*args, **kwargs):
+            """Record the caller thread and forward status arguments to the real database."""
             finish_threads.append((args, threading.get_ident()))
-            return finish(*args)
+            return finish(*args, **kwargs)
 
         with patch.object(local_api.os, "killpg", side_effect=record_signal), \
              patch.object(self.status._status_man, "finishJob", side_effect=record_finish):
@@ -143,6 +144,7 @@ class LocalCancellationTests(unittest.TestCase):
         self.assertEqual(set(signal_threads), {worker.ident})
         self.assertEqual(finish_threads, [((jobid, "canceled"), worker.ident)])
         self.assertNotIn(jobid, local_api._local_jobs)
+        self.assertEqual(local_api.getJobState(jobid), {"state": "canceled"})
 
     def test_cancellation_wakes_worker_without_waiting_for_poll_timeout(self):
         with patch.object(local_api, "_LOCAL_JOB_POLL_SECONDS", 30):
@@ -151,7 +153,7 @@ class LocalCancellationTests(unittest.TestCase):
             started = time.monotonic()
             local_api.cancelJob(jobid)
             self.assertLess(time.monotonic() - started, 3)
-        self.assertEqual(local_api.getJobState(jobid), "canceled")
+        self.assertEqual(local_api.getJobState(jobid)["state"], "canceled")
 
     def test_ignoring_sigterm_escalates_to_sigkill(self):
         jobid, directory = self._submit("trap '' TERM\necho ready > ready\nwhile :; do sleep 60; done\n")
@@ -159,7 +161,7 @@ class LocalCancellationTests(unittest.TestCase):
         with patch.object(local_api.os, "killpg", wraps=os.killpg) as kill:
             local_api.cancelJob(jobid)
         self.assertTrue(any(call.args[1] == signal.SIGKILL for call in kill.call_args_list))
-        self.assertEqual(local_api.getJobState(jobid), "canceled")
+        self.assertEqual(local_api.getJobState(jobid)["state"], "canceled")
 
     def test_signaling_failure_preserves_handle_for_retry(self):
         jobid, directory = self._submit("echo ready > ready\nexec sleep 60\n")
@@ -167,12 +169,12 @@ class LocalCancellationTests(unittest.TestCase):
         with patch.object(local_api.os, "killpg", side_effect=PermissionError("denied")):
             with self.assertRaises(PermissionError):
                 local_api.cancelJob(jobid)
-        self.assertEqual(local_api.getJobState(jobid), "active")
+        self.assertEqual(local_api.getJobState(jobid)["state"], "active")
         self.assertIn(jobid, local_api._local_jobs)
         self.assertTrue(self.jobs[-1][1]["thread"].is_alive())
         self.assertFalse(self.jobs[-1][1]["cancel_requested"].is_set())
         local_api.cancelJob(jobid)
-        self.assertEqual(local_api.getJobState(jobid), "canceled")
+        self.assertEqual(local_api.getJobState(jobid)["state"], "canceled")
 
     def test_completion_and_repeated_cancellation_preserve_terminal_status(self):
         for script, expected in (("true", "completed"), ("exit 1", "failed")):
@@ -180,11 +182,11 @@ class LocalCancellationTests(unittest.TestCase):
             self._wait_for(lambda: jobid not in local_api._local_jobs)
             for _ in range(2):
                 local_api.cancelJob(jobid)
-                self.assertEqual(local_api.getJobState(jobid), expected)
+                self.assertEqual(local_api.getJobState(jobid)["state"], expected)
         jobid, _ = self._submit("sleep 60")
         local_api.cancelJob(jobid)
         local_api.cancelJob(jobid)
-        self.assertEqual(local_api.getJobState(jobid), "canceled")
+        self.assertEqual(local_api.getJobState(jobid)["state"], "canceled")
 
     def test_process_exit_after_failed_cancellation_waits_for_retry(self):
         jobid, directory = self._submit(
@@ -203,16 +205,16 @@ class LocalCancellationTests(unittest.TestCase):
             process.wait(timeout=3)
             polls = poll.call_count
             self._wait_for(lambda: poll.call_count > polls)
-        self.assertEqual(local_api.getJobState(jobid), "active")
+        self.assertEqual(local_api.getJobState(jobid)["state"], "active")
         self.assertTrue(job["thread"].is_alive())
         local_api.cancelJob(jobid)
-        self.assertEqual(local_api.getJobState(jobid), "canceled")
+        self.assertEqual(local_api.getJobState(jobid)["state"], "canceled")
 
     def test_cancel_racing_completion_never_records_failed(self):
         for _ in range(8):
             jobid, _ = self._submit("true")
             local_api.cancelJob(jobid)
-            self.assertIn(local_api.getJobState(jobid), ("completed", "canceled"))
+            self.assertIn(local_api.getJobState(jobid)["state"], ("completed", "canceled"))
 
     def test_simultaneous_cancellations_finish_without_deadlock(self):
         jobid, directory = self._submit("echo ready > ready\nexec sleep 60\n")
@@ -235,7 +237,7 @@ class LocalCancellationTests(unittest.TestCase):
             caller.join(timeout=3)
             self.assertFalse(caller.is_alive())
         self.assertEqual(errors, [])
-        self.assertEqual(local_api.getJobState(jobid), "canceled")
+        self.assertEqual(local_api.getJobState(jobid)["state"], "canceled")
 
     def test_thread_start_failure_records_failed_and_releases_handle(self):
         with patch.object(local_api.threading, "Thread") as thread, \
@@ -243,7 +245,7 @@ class LocalCancellationTests(unittest.TestCase):
             thread.return_value.start.side_effect = RuntimeError("thread failed")
             with self.assertRaisesRegex(RuntimeError, "thread failed"):
                 local_api.executeJobScript("true", str(self.directory))
-        self.assertEqual(local_api.getJobState("thread-failed"), "failed")
+        self.assertEqual(local_api.getJobState("thread-failed"), {"state": "failed"})
         self.assertNotIn("thread-failed", local_api._local_jobs)
 
     def test_worker_launch_failure_records_failed_and_cleans_registry(self):
@@ -251,7 +253,7 @@ class LocalCancellationTests(unittest.TestCase):
              patch.object(local_api.subprocess, "Popen", side_effect=OSError("launch failed")):
             jobid, _ = self._submit("true")
             self._wait_for(lambda: jobid not in local_api._local_jobs)
-        self.assertEqual(local_api.getJobState(jobid), "failed")
+        self.assertEqual(local_api.getJobState(jobid)["state"], "failed")
 
     def test_unknown_job_and_missing_runtime_handle_raise(self):
         with self.assertRaisesRegex(Exception, "Unknown job"):
@@ -285,12 +287,15 @@ class LocalCancellationTests(unittest.TestCase):
             self.assertEqual(workflows.workflowState(workflow_id)["head_action_status"], ActionStatus.CANCELING)
             with workflows.conn as conn:
                 self.assertEqual(conn.execute("SELECT action_status FROM computes_execution").fetchone()[0], "CANCELING")
-            self.assertEqual(local_api.getJobState(jobid), "active")
+            self.assertEqual(local_api.getJobState(jobid)["state"], "active")
             # Advance the deterministic cancellation worker, then finalize the workflow.
             advanceWorkers(workflows)
             workflows._performPendingCancellations()
             self.assertEqual(workflows.workflowState(workflow_id)["head_action_status"], ActionStatus.CANCELED)
-            self.assertEqual(local_api.getJobState(jobid), "canceled")
+            self.assertEqual(local_api.getJobState(jobid), {"state": "canceled"})
+            execution = workflows.getActionDetails(workflows.workflowState(workflow_id)["head_action_id"]).execution
+            self.assertIsNone(execution.exit_code)
+            self.assertIsNone(execution.exit_timestamp)
             with workflows.conn as conn:
                 self.assertEqual(conn.execute("SELECT action_status FROM computes_execution").fetchone()[0], "CANCELED")
             with workflows.conn as conn:

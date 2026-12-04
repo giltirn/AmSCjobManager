@@ -11,6 +11,7 @@ from .action_manager import ActionStatus, _unser
 from .async_action_manager import AsyncActionManager
 from .api_general import cancelJob, getJobState, findJobByName
 from .logging import wfmanLog
+from .job_state import JobState, TERMINAL_JOB_STATES
 
 from .manager_functions import (
     ConfiguredMachineArguments, EmptyFunctionResult, FunctionArguments, FunctionDefinition,
@@ -87,6 +88,8 @@ class ComputeActionSummary(BaseModel):
     last_update/last_submission_attempt (int Unix seconds; latter nullable) are
     manager timestamps. submission_attempts (int) counts attempted API submissions;
     last_submission_error (str | None) is its most recent recorded diagnostic.
+    exit_code (int | None) and exit_timestamp (float | None) describe the
+    observed terminal process, with timestamp in Unix seconds.
     """
 
     action_id: int = Field(description='Positive global action database ID; not a workflow ID or stage/list position.')
@@ -105,6 +108,8 @@ class ComputeActionSummary(BaseModel):
     submission_attempts: int = Field(description='Number of attempted API submissions. Wallet waits do not consume attempts.')
     last_submission_attempt: int | None = Field(description='Last recorded submission-attempt time as whole Unix seconds, or null before any attempt.')
     last_submission_error: str | None = Field(description='Most recent recorded submission/status diagnostic, or null if none is retained.')
+    exit_code: int | None = Field(default=None, description='Recorded process exit code, or null when unavailable.')
+    exit_timestamp: float | None = Field(default=None, description='Recorded terminal status time in Unix seconds, or null when unavailable.')
 
 
 class ComputeActionListing(BaseModel):
@@ -121,7 +126,7 @@ class ComputeActionListing(BaseModel):
 class ComputeActions(AsyncActionManager):
     """Manage compute jobs and optionally reserve their cost against machine wallets."""
 
-    terminal_api_statuses = {"completed", "failed", "canceled"}
+    terminal_api_statuses = TERMINAL_JOB_STATES
 
     def __init__(self, connection, **kwargs):
         """Initialize compute execution and wallet tables without enabling any wallet.
@@ -139,6 +144,11 @@ class ComputeActions(AsyncActionManager):
                 "canceled": ActionStatus.CANCELED}
         super().__init__(connection, "computes", smap, **kwargs)
         with self.conn as conn:
+            # Preserve existing executions when adding nullable exit details.
+            columns = {row['name'] for row in conn.execute('PRAGMA table_info(computes)')}
+            for column, sql_type in (('exit_code', 'INTEGER'), ('exit_timestamp', 'REAL')):
+                if column not in columns:
+                    conn.execute(f'ALTER TABLE computes ADD COLUMN {column} {sql_type}')
             conn.execute('''CREATE TABLE IF NOT EXISTS compute_wallets (
                 machine TEXT PRIMARY KEY,
                 enabled INTEGER NOT NULL CHECK(enabled IN (0, 1)),
@@ -476,14 +486,25 @@ class ComputeActions(AsyncActionManager):
             used += max(0, now - previous_time) * record['nodes'] / 3600
         return min(record['reserved_node_hours'], used)
 
-    def _queryStatusInternal(self, machine, api_key):
-        """Return provider job state (str) for machine (str) and api_key (str)."""
+    def _recordProviderStatus(self, conn: sqlite3.Connection, action_id: int, observation: JobState | None) -> None:
+        """Save state and any terminal details for action_id in SQLite transaction conn.
+
+        action_id is the positive global ID. observation contains the state and
+        optional exit details, or is None when unavailable. Return None.
+        """
+        super()._recordProviderStatus(conn, action_id, observation)
+        if observation is not None and observation['state'] in TERMINAL_JOB_STATES:
+            conn.execute('UPDATE computes SET exit_code = ?, exit_timestamp = ? WHERE action_id = ?',
+                         (observation.get('exit_code'), observation.get('exit_timestamp'), action_id))
+
+    def _queryStatusInternal(self, machine: str, api_key: str) -> JobState:
+        """Return JobState for the provider job api_key (str) on machine (str)."""
         return getJobState(machine, api_key)
 
     def _findRemoteActionByName(self, machine, name):
         """Return provider job ID (str | None) for machine/name (str), None if absent."""
         return findJobByName(machine, name)
 
-    def _cancelActionInternal(self, machine, api_key):
-        """Cancel machine's provider job; machine/api_key are str. Return None."""
+    def _cancelActionInternal(self, machine: str, api_key: str) -> None:
+        """Request cancellation of job api_key (str) on machine (str) and return None."""
         cancelJob(machine, api_key)

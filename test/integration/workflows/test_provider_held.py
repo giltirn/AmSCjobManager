@@ -39,7 +39,7 @@ class ProviderHeldTests(unittest.TestCase):
             ActionClass.TRANSFER: self.enterContext(patch.object(globus_transfer_action, 'globusCopy', return_value='transfer-1')),
         }
         self.status = {
-            ActionClass.COMPUTE: self.enterContext(patch.object(compute_action_manager, 'getJobState', return_value='held')),
+            ActionClass.COMPUTE: self.enterContext(patch.object(compute_action_manager, 'getJobState', return_value={'state': 'held'})),
             ActionClass.TRANSFER: self.enterContext(patch.object(globus_transfer_action, 'globusTransferStatus', return_value='INACTIVE')),
         }
         self.cancel = {
@@ -99,11 +99,11 @@ class ProviderHeldTests(unittest.TestCase):
                     advanceWorkers(workflows)
                     workflows.progress(force_poll=True)
                 self.assertFalse(output.exists())
-                self.status[action_class].return_value = 'active' if action_class == ActionClass.COMPUTE else 'ACTIVE'
+                self.status[action_class].return_value = {'state': 'active'} if action_class == ActionClass.COMPUTE else 'ACTIVE'
                 advanceWorkers(workflows)
                 workflows.progress(force_poll=True)
                 self.assertEqual(workflows.headActionStatus(workflow_id), ActionStatus.ACTIVE)
-                self.status[action_class].return_value = 'completed' if action_class == ActionClass.COMPUTE else 'SUCCEEDED'
+                self.status[action_class].return_value = {'state': 'completed'} if action_class == ActionClass.COMPUTE else 'SUCCEEDED'
                 advanceWorkers(workflows)
                 workflows.progress(force_poll=True)
                 advanceWorkers(workflows)
@@ -117,12 +117,12 @@ class ProviderHeldTests(unittest.TestCase):
         for action in self.actions:
             action_class = actions_base.actionClass(action)
             with self.subTest(action_class=action_class):
-                self.status[action_class].return_value = 'active' if action_class == ActionClass.COMPUTE else 'ACTIVE'
+                self.status[action_class].return_value = {'state': 'active'} if action_class == ActionClass.COMPUTE else 'ACTIVE'
                 workflows = self._newWorkflows()
                 workflow_id = workflows.enqueueWorkflow(action)
                 advanceWorkers(workflows)
                 startWorkflows(workflows, [workflow_id])
-                self.status[action_class].return_value = 'held' if action_class == ActionClass.COMPUTE else 'INACTIVE'
+                self.status[action_class].return_value = {'state': 'held'} if action_class == ActionClass.COMPUTE else 'INACTIVE'
                 advanceWorkers(workflows)
                 workflows.progress(force_poll=True)
                 self.assertEqual(workflows.headActionStatus(workflow_id), ActionStatus.PROVIDER_HELD)
@@ -132,7 +132,7 @@ class ProviderHeldTests(unittest.TestCase):
                 self.assertEqual(workflows.headActionStatus(workflow_id), ActionStatus.PROVIDER_HELD)
                 self.assertEqual(workflows.workflowStatus(workflow_id), ActionStatus.ACTIVE)
                 self.status[action_class].side_effect = None
-                self.status[action_class].return_value = 'failed' if action_class == ActionClass.COMPUTE else 'FAILED'
+                self.status[action_class].return_value = {'state': 'failed'} if action_class == ActionClass.COMPUTE else 'FAILED'
                 advanceWorkers(workflows)
                 workflows.progress(force_poll=True)
                 self.assertEqual(workflows.workflowStatus(workflow_id), ActionStatus.FAILED)
@@ -211,7 +211,7 @@ class ProviderHeldTests(unittest.TestCase):
                 manager.updateStatuses()
                 self._waitUntil(lambda: self.status[action_class].call_count > before)
                 self.assertEqual(manager.queryRecordedStatus(action_id)[0], ActionStatus.PROVIDER_HELD)
-                self.status[action_class].return_value = 'completed' if action_class == ActionClass.COMPUTE else 'SUCCEEDED'
+                self.status[action_class].return_value = {'state': 'completed'} if action_class == ActionClass.COMPUTE else 'SUCCEEDED'
                 manager.updateStatuses()
                 self._waitUntil(lambda: manager.queryRecordedStatus(action_id)[0] == ActionStatus.COMPLETED)
                 advanceWorkers(recovered)
@@ -235,13 +235,13 @@ class ProviderHeldTests(unittest.TestCase):
             waiting = executor.submit(manager.waitForAction, action_id, .001)
             try:
                 self.assertFalse(waiting.done())
-                self.status[ActionClass.COMPUTE].return_value = 'completed'
+                self.status[ActionClass.COMPUTE].return_value = {'state': 'completed'}
                 # The ordinary polling timer must observe release from hold;
                 # do not explicitly wake the supervisor on this success path.
                 self.assertEqual(waiting.result(timeout=3), ActionStatus.COMPLETED)
             finally:
                 # A failed assertion must still release a held supervisor/waiter.
-                self.status[ActionClass.COMPUTE].return_value = 'completed'
+                self.status[ActionClass.COMPUTE].return_value = {'state': 'completed'}
                 manager.updateStatuses()
         advanceWorkers(workflows)
         workflows.progress()

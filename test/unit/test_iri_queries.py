@@ -23,10 +23,28 @@ class IRIQueryTests(unittest.TestCase):
         with patch.object(compute, "getResourceID", return_value="resource"), \
              patch.object(compute, "get", return_value=response), \
              patch.object(compute, "wfapiLog") as log:
-            self.assertEqual(compute.getJobState("perlmutter", "job-1"), "failed")
+            self.assertEqual(compute.getJobState("perlmutter", "job-1"), {"state": "failed"})
         message = log.call_args.args[0]
         self.assertIn("perlmutter:job-1", message)
         self.assertIn("Job exceeded memory limit", message)
+
+    def test_job_state_includes_only_available_terminal_exit_fields(self):
+        """Read terminal details, including zero exit codes and fractional Unix times."""
+        cases = [
+            ({"state": "held", "exit_code": 1, "time": 1700000000}, {"state": "held"}),
+            ({"state": "active", "time": 1700000001}, {"state": "active"}),
+            ({"state": "completed", "exit_code": 0, "time": 1700000002},
+             {"state": "completed", "exit_code": 0, "exit_timestamp": 1700000002.0}),
+            ({"state": "failed", "exit_code": 7, "time": 1700000003.25},
+             {"state": "failed", "exit_code": 7, "exit_timestamp": 1700000003.25}),
+            ({"state": "canceled", "exit_code": None, "time": 1700000004.5},
+             {"state": "canceled", "exit_timestamp": 1700000004.5}),
+            ({"state": "failed", "exit_code": 8, "time": None}, {"state": "failed", "exit_code": 8}),
+        ]
+        for status, expected in cases:
+            with self.subTest(status=status), patch.object(compute, "getResourceID", return_value="resource"), \
+                 patch.object(compute, "get", return_value={"status": status}), patch.object(compute, "wfapiLog"):
+                self.assertEqual(compute.getJobState("perlmutter", "job-1"), expected)
 
     def setUp(self):
         accounts = patch.dict(state._implementation_accounts, {}, clear=True)

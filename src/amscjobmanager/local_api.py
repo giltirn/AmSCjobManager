@@ -1,5 +1,6 @@
 #Implement local versions of API functions
 from .globals import checkSafePath
+from .job_state import JobState, TERMINAL_JOB_STATES
 import subprocess
 import os
 import shlex
@@ -212,9 +213,17 @@ class LocalJobStatus:
             CREATE TABLE IF NOT EXISTS localjobs (
             job_id TEXT PRIMARY KEY,
             status TEXT,
-            name TEXT
+            name TEXT,
+            exit_code INTEGER,
+            exit_timestamp REAL
             )
             """)
+
+            # Earlier local status databases can retain their existing jobs.
+            columns = {row['name'] for row in conn.execute('PRAGMA table_info(localjobs)')}
+            for column, sql_type in (('exit_code', 'INTEGER'), ('exit_timestamp', 'REAL')):
+                if column not in columns:
+                    conn.execute(f'ALTER TABLE localjobs ADD COLUMN {column} {sql_type}')
 
     def enqueueJob(self, job_id: str, name: str | None = None):
         with self.conn as conn:        
@@ -227,17 +236,30 @@ class LocalJobStatus:
         with self.conn as conn:
             conn.execute("UPDATE localjobs SET status = ? where job_id = ?", ("active", job_id) )        
 
-    def finishJob(self, job_id : str, status : str):
-        with self.conn as conn:
-            conn.execute("UPDATE localjobs SET status = ? where job_id = ?", (status, job_id) )
+    def finishJob(self, job_id: str, status: str, *, exit_code: int | None = None) -> None:
+        """Record terminal status for job_id (str) and any observed process exit.
 
-    def jobStatus(self, job_id: str):
+        exit_code is the subprocess return code, or None if no exit was observed.
+        Store its observation time in Unix seconds with the status. Return None.
+        """
+        exit_timestamp = time.time() if exit_code is not None else None
         with self.conn as conn:
-            r = conn.execute("SELECT status FROM localjobs WHERE job_id = ?", (job_id,)).fetchone()
-            if r is None:
+            conn.execute('UPDATE localjobs SET status = ?, exit_code = ?, exit_timestamp = ? WHERE job_id = ?',
+                         (status, exit_code, exit_timestamp, job_id))
+
+    def jobStatus(self, job_id: str) -> JobState:
+        """Return recorded state and available exit details for local job_id (str)."""
+        with self.conn as conn:
+            row = conn.execute('SELECT status, exit_code, exit_timestamp FROM localjobs WHERE job_id = ?', (job_id,)).fetchone()
+            if row is None:
                 raise Exception(f"Unknown job {job_id}")
-            row = dict(r)
-            return row["status"]
+            result: JobState = {'state': row['status']}
+            if result['state'] in ('completed', 'failed'):
+                if row['exit_code'] is not None:
+                    result['exit_code'] = row['exit_code']
+                if row['exit_timestamp'] is not None:
+                    result['exit_timestamp'] = row['exit_timestamp']
+            return result
 
 class LocalJobStatusWrapper:
     """Enwrap the status manager in a mutex"""
@@ -278,7 +300,8 @@ def statusMan():
         status_man = LocalJobStatusWrapper(status_man_db_path)
     return status_man
 
-def getJobState(jobid: str) -> str:
+def getJobState(jobid: str) -> JobState:
+    """Return the recorded JobState for local jobid (str), including available exit details."""
     with statusMan() as m:
         return m.jobStatus(jobid)
 
@@ -304,8 +327,8 @@ def cancelJob(jobid: str) -> None:
     """
     with _local_jobs_lock:
         with statusMan() as m:
-            status = m.jobStatus(jobid)
-        if status in ("completed", "failed", "canceled"):
+            status = m.jobStatus(jobid)["state"]
+        if status in TERMINAL_JOB_STATES:
             return
         job = _local_jobs.get(jobid)
         if job is None:
@@ -315,7 +338,7 @@ def cancelJob(jobid: str) -> None:
     with job["cancel_lock"]:
         with _local_jobs_lock:
             with statusMan() as m:
-                if m.jobStatus(jobid) in ("completed", "failed", "canceled"):
+                if m.jobStatus(jobid)["state"] in TERMINAL_JOB_STATES:
                     return
             job["cancel_error"] = None
             job["cancel_complete"].clear()
@@ -518,7 +541,7 @@ def _startLocalJob(
                     returncode = process.poll() if process is not None else None
                     if returncode is not None and not cancellation_pending:
                         with statusMan() as m:
-                            m.finishJob(jobid, "completed" if returncode == 0 else "failed")
+                            m.finishJob(jobid, "completed" if returncode == 0 else "failed", exit_code=returncode)
                         return
         except Exception as exc:
             wfapiLog(f"Local job {jobid} failed: {exc}")

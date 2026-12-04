@@ -10,9 +10,11 @@ from unittest.mock import patch
 
 from pydantic import ValidationError
 
-from amscjobmanager import api_general as api, globals as manager_globals, local_api
+from amscjobmanager import ActionStatus, WorkflowData, api_general as api, globals as manager_globals, local_api
+from amscjobmanager.compute_actions import ExecuteJobComputeAction
 from amscjobmanager.iri_api import compute, state
 from amscjobmanager.manager_config_models import ManagerConfig
+from amscjobmanager.server.functions import FunctionRegistry
 
 
 class LocalComputeTests(unittest.TestCase):
@@ -54,6 +56,55 @@ raise SystemExit(0 if all(status == 0 for status in statuses) else 1)
 ''')
         self.launcher.chmod(0o700)
 
+    def test_exit_details_are_cached_for_successful_and_failed_local_actions(self):
+        """Run real local jobs and query their exit details from the reopened workflow database."""
+        database = self.directory / "workflow.sqlite"
+        workflows = WorkflowData(database, poll_freq=.01)
+        expected = {}
+        started = time.time()
+        try:
+            # Drive the manager through normal submission and terminal polling.
+            for code in (0, 7):
+                workflow_id = workflows.enqueueWorkflow(ExecuteJobComputeAction(
+                    'local', '', '', '60', '/bin/sh', ['-c', f'exit {code}'], 1, 0,
+                    rundir=str(self.directory), nodes=1))
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    workflows.progress()
+                    if workflows.workflowStatus(workflow_id) in (ActionStatus.COMPLETED, ActionStatus.FAILED):
+                        break
+                    time.sleep(.01)
+                self.assertEqual(workflows.workflowStatus(workflow_id),
+                                 ActionStatus.COMPLETED if code == 0 else ActionStatus.FAILED)
+                action_id = workflows.listWorkflowActions(workflow_id)[0]['action_id']
+                details = workflows.getActionDetails(action_id).execution
+                provider = api.getJobState('local', details.api_key)
+                self.assertEqual(provider['exit_code'], code)
+                self.assertGreaterEqual(provider['exit_timestamp'], started)
+                self.assertLessEqual(provider['exit_timestamp'], time.time())
+                self.assertEqual(details.exit_code, code)
+                self.assertEqual(details.exit_timestamp, provider['exit_timestamp'])
+                expected[action_id] = provider
+        finally:
+            workflows.stopWorkers()
+            workflows.conn.close()
+
+        # The detailed tool reads persisted data without polling the provider.
+        with patch('amscjobmanager.compute_action_manager.getJobState', side_effect=AssertionError('unexpected poll')):
+            recovered = WorkflowData(database)
+            self.addCleanup(recovered.conn.close)
+            self.addCleanup(recovered.stopWorkers)
+            registry = FunctionRegistry(recovered)
+            for action_id, provider in expected.items():
+                result, _ = registry.invoke(recovered, 'mcp', 'get_action_info', {'action_id': action_id, 'detailed': True})
+                execution = result['result']['execution']
+                self.assertEqual(execution['exit_code'], provider['exit_code'])
+                self.assertEqual(execution['exit_timestamp'], provider['exit_timestamp'])
+                listing, _ = registry.invoke(recovered, 'mcp', 'list_active_and_past_compute_actions', {'action_id': action_id})
+                summary = listing['result'][0]
+                self.assertEqual(summary['exit_code'], provider['exit_code'])
+                self.assertEqual(summary['exit_timestamp'], provider['exit_timestamp'])
+
     def tearDown(self):
         # Terminate jobs before fixture cleanup, including after failed assertions.
         for jobid, worker in self.jobs:
@@ -80,7 +131,7 @@ raise SystemExit(0 if all(status == 0 for status in statuses) else 1)
             if time.monotonic() >= deadline:
                 self.fail("Timed out waiting for local execution")
             time.sleep(0.01)
-        return local_api.getJobState(jobid), (directory / f"run.{jobid}.log").read_text()
+        return local_api.getJobState(jobid)["state"], (directory / f"run.{jobid}.log").read_text()
 
     def test_hooks_preserve_environment_and_literal_executable_arguments(self):
         arguments = ["a b", "", "$(touch injected)", "'quoted'", "--flag"]
@@ -271,7 +322,7 @@ raise SystemExit(0 if all(status == 0 for status in statuses) else 1)
         worker = self.jobs[-1][1]
         worker.join(timeout=3)
         self.assertFalse(worker.is_alive())
-        self.assertEqual(local_api.getJobState(jobid), "canceled")
+        self.assertEqual(local_api.getJobState(jobid)["state"], "canceled")
         self.assertFalse((directory / "post-ran").exists())
 
     def test_iri_dispatch_passes_structured_execution_to_local_api(self):

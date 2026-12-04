@@ -8,6 +8,7 @@ from .actions_base import ActionClass, ActionDefinition
 from .action_manager import ActionManager, ActionStatus, ActionStatusGroup, SimulatedCrash, _unser
 from .action_info import ActionExecutionDetails, ManagedActionDetails, registerActionExecutionSchema
 from .logging import wfmanLog
+from .job_state import JobState
 from .manager_config_models import ResourceLimits
 from .database import DatabaseClosed, DatabaseFailed, LockedConnection
 from .workers import Workers, WorkerInterrupted, checkForThreadCurrentWorkerInterruption, sleepCurrentThreadWorker
@@ -22,7 +23,9 @@ class AsyncActionExecutionDetails(ActionExecutionDetails):
     an attempt; last_submission_error is the latest diagnostic or None. Other
     fields inherit the common execution identity/status contract. submission_name
     is the persisted provider name/label, unique to this execution; it survives
-    recovery. Worker diagnostics and bounded automatic recovery are inherited
+    recovery. exit_code is the observed process return code, and exit_timestamp
+    is the terminal observation time in Unix seconds. These fields are None
+    when unavailable or inapplicable. Worker diagnostics and bounded automatic recovery are inherited
     from ActionExecutionDetails.
     """
 
@@ -31,21 +34,23 @@ class AsyncActionExecutionDetails(ActionExecutionDetails):
     submission_attempts: int
     last_submission_attempt: int | None
     last_submission_error: str | None
+    exit_code: int | None = None
+    exit_timestamp: float | None = None
 
 
 class AsyncActionManager(ActionManager):
     """Persist and reconcile asynchronous remote submissions and cancellation."""
 
-    def _queryStatusInternal(self, machine, api_key):
-        """Return the API status"""        
+    def _queryStatusInternal(self, machine: str, api_key: str) -> JobState:
+        """Return a state observation for provider ID api_key (str) on machine (str)."""
         raise NotImplementedError("Derived class must implement _queryStatusInternal")
 
     def _findRemoteActionByName(self, machine, name):
         """Return the remote API key for an action name, or None if absent."""
         return None
 
-    def _cancelActionInternal(self, machine, api_key):
-        """Request cancellation of a submitted remote action."""
+    def _cancelActionInternal(self, machine: str, api_key: str) -> None:
+        """Request cancellation of provider action api_key (str) on machine (str) and return None."""
         raise NotImplementedError("Derived class must implement _cancelActionInternal")
 
     def __init__(self, connection: LockedConnection, table_name, api_action_status_map : dict,
@@ -102,6 +107,16 @@ class AsyncActionManager(ActionManager):
         can override this to record usage without making provider calls.
         """
         return None
+
+    def _recordProviderStatus(self, conn: sqlite3.Connection, action_id: int, observation: JobState | None) -> None:
+        """Save an accepted observation for action_id in the caller's transaction.
+
+        conn is the locked SQLite connection. action_id is the positive global
+        ID. observation carries the provider state, or None when unavailable.
+        Update the manager observation timestamp and return None.
+        """
+        conn.execute(f'UPDATE {self.table_name} SET api_status = ?, last_update = ? WHERE action_id = ?',
+                     (observation['state'] if observation is not None else None, int(time.time()), action_id))
 
     def _callApiOperation(self, action_id: int, operation, *args, failure_message: str,
                           record_error=False, update_timestamp=True, **kwargs):
@@ -196,6 +211,7 @@ class AsyncActionManager(ActionManager):
             raise ValueError(f"Action {action_id} is not awaiting cancellation")
 
         api_key = action["api_key"]
+        observation = None
         api_status = None
         action_status = ActionStatus.CANCELED
 
@@ -227,7 +243,8 @@ class AsyncActionManager(ActionManager):
         if api_key is not None:
             #If the remote task was actually submitted, check its status. 
             #If it has already terminated we set the updated action status to the appropriate value, else we cancel it and leave the updated action status as CANCELED
-            api_status = self._queryStatusInternal(action["machine"], api_key)
+            observation = self._queryStatusInternal(action["machine"], api_key)
+            api_status = observation['state']
             with self.conn as conn:
                 self._recordStatusObservation(conn, action_id, api_status)
             if api_status in self.terminal_api_statuses:
@@ -240,8 +257,7 @@ class AsyncActionManager(ActionManager):
         with self.conn as conn:
             if self._finishAction(conn, action_id, ActionStatus.CANCELING, action_status,
                                   api_status=api_status, remote_work_submitted=api_key is not None):
-                conn.execute(f'UPDATE {self.table_name} SET api_status = ?, last_update = ? WHERE action_id = ?',
-                             (api_status, int(time.time()), action_id))
+                self._recordProviderStatus(conn, action_id, observation)
         self._maybeSimulateCrash("cancellation_settled")
         return action_id
 
@@ -372,7 +388,7 @@ class AsyncActionManager(ActionManager):
             ).fetchone()[0]
         if current_status != ActionStatus.SCHEDULING.name:
             return action_id
-        succeeded, api_status = self._callApiOperation(
+        succeeded, observation = self._callApiOperation(
             action_id, self._queryStatusInternal, action["machine"], api_key,
             failure_message=(
                 f"Status poll failed for {self.table_name} action {action_id} "
@@ -384,6 +400,7 @@ class AsyncActionManager(ActionManager):
         if not succeeded:
             return action_id
         self._maybeSimulateCrash("remote_status_obtained")
+        api_status = observation['state']
         action_status = self.api_action_status_map[api_status]
         with self.conn as conn:
             now = int(time.time())
@@ -397,8 +414,7 @@ class AsyncActionManager(ActionManager):
                 if changed:
                     self._recordStatusObservation(conn, action_id, api_status)
             if changed:
-                conn.execute(f'UPDATE {self.table_name} SET api_status = ?, last_update = ? WHERE action_id = ?',
-                             (api_status, now, action_id))
+                self._recordProviderStatus(conn, action_id, observation)
         self._maybeSimulateCrash("action_state_persisted")
         return action_id
 
@@ -468,7 +484,8 @@ class AsyncActionManager(ActionManager):
                                   (action_id,)).fetchone()
         if ActionStatus[action['action_status']] not in ActionStatusGroup.LIVE.value:
             return
-        api_status = self._queryStatusInternal(action['machine'], action['api_key'])
+        observation = self._queryStatusInternal(action['machine'], action['api_key'])
+        api_status = observation['state']
         status = self.api_action_status_map[api_status]
         self._maybeSimulateCrash("before_status_settlement")
         with self.conn as conn:
@@ -485,8 +502,7 @@ class AsyncActionManager(ActionManager):
                 if changed:
                     self._recordStatusObservation(conn, action_id, api_status)
             if changed:
-                conn.execute(f'UPDATE {self.table_name} SET api_status = ?, last_update = ? WHERE action_id = ?',
-                             (api_status, now, action_id))
+                self._recordProviderStatus(conn, action_id, observation)
         self._maybeSimulateCrash("status_settled")
 
     def _resetActionRecordForRestart(self, action_id, conn) -> None:

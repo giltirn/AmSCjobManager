@@ -464,8 +464,11 @@ class MCPWorkflowCLITests(unittest.TestCase):
             with socket.socket() as reserved:
                 reserved.bind(('127.0.0.1', 0))
                 port = reserved.getsockname()[1]
+
+            # Allow extra time for Python startup outside the MCP request timeout.
             base = [sys.executable, str(repository / 'utilities' / 'manager_client.py'),
-                    '--url', f'http://127.0.0.1:{port}/mcp', '--timeout', '5']
+                    '--url', f'http://127.0.0.1:{port}/mcp', '--timeout', '10']
+            client_options = {'capture_output': True, 'text': True, 'timeout': 20}
             batch, job = root / 'batch', root / 'job'
             native = [APIAction([MakeDirectory('local', str(batch)), MakeDirectory('local', str(job))]),
                       ExecuteBatchScriptComputeAction('local', '', '', '60', 'printf batch > marker', 1, 0, rundir=str(batch), nodes=1),
@@ -482,7 +485,7 @@ class MCPWorkflowCLITests(unittest.TestCase):
                         str(config), '--database', str(root / 'workflows.sqlite'), '--port', str(port),
                         '--poll-interval', '.02'], cwd=root, stdout=admin, stderr=errors)
                     try:
-                        deadline = time.monotonic() + 10
+                        deadline = time.monotonic() + 20
                         while True:
                             self.assertIsNone(process.poll(), 'Server exited during startup')
                             admin.seek(0)
@@ -493,16 +496,16 @@ class MCPWorkflowCLITests(unittest.TestCase):
                             time.sleep(.05)
                         # Listener readiness precedes manager readiness; wait for
                         # listing to succeed before attempting workflow mutation.
+                        deadline = time.monotonic() + 20
                         while True:
-                            result = run_client(base + ['list_workflows'], capture_output=True, text=True, timeout=10)
+                            result = run_client(base + ['list_workflows'], **client_options)
                             response = json.loads(result.stdout)
                             if response['success']:
                                 break
                             if time.monotonic() > deadline:
                                 self.fail('Workflow manager did not become ready')
                             time.sleep(.05)
-                        result = run_client(base + ['--file', '-'], input=json.dumps(document),
-                                            capture_output=True, text=True, timeout=10)
+                        result = run_client(base + ['--file', '-'], input=json.dumps(document), **client_options)
                         self.assertEqual(result.returncode, 0, result.stderr)
                         receipt = json.loads(result.stdout)['results'][0]['result']
                         if session:
@@ -514,13 +517,13 @@ class MCPWorkflowCLITests(unittest.TestCase):
                         # schema. Retrying the key must return the same workflow.
                         result = run_client(base + ['submit_workflow', '--stages',
                             *[json.dumps(stage) for stage in stages], '--submission-key', 'cli-workflow'],
-                            capture_output=True, text=True, timeout=10)
+                            **client_options)
                         self.assertEqual(result.returncode, 0, result.stderr)
                         self.assertEqual(json.loads(result.stdout)['results'][0]['result']['workflow_id'], workflow_id)
-                        deadline = time.monotonic() + 20
+                        deadline = time.monotonic() + 30
                         while True:
                             result = run_client(base + ['list_workflows', '--workflow-id', str(workflow_id)],
-                                                capture_output=True, text=True, timeout=10)
+                                                **client_options)
                             self.assertEqual(result.returncode, 0, result.stderr)
                             record = json.loads(result.stdout)['results'][0]['result'][0]
                             if record['workflow_status'] == 'COMPLETED':
@@ -534,49 +537,48 @@ class MCPWorkflowCLITests(unittest.TestCase):
                         self.assertEqual((job / 'after').read_text(), 'post')
 
                         # Cancel active local processes through the remote tool,
-                        # checking provider ACTIVE rather than merely queued state.
+                        # checking provider ACTIVE first. The sleep outlasts the
+                        # cancellation deadline, even after waiting for activation.
+                        sleep_seconds = 60
                         for kind in ('execute_job', 'batch_script'):
                             run_dir = root / kind
                             run_dir.mkdir()
-                            stage = {'type': kind, 'machine': 'local', 'account': '', 'queue': '', 'time': '60',
+                            stage = {'type': kind, 'machine': 'local', 'account': '', 'queue': '', 'time': '120',
                                      'rundir': str(run_dir), 'nodes': 1, 'ranks_per_node': 1, 'gpus_per_rank': 0}
-                            stage.update({'executable': '/bin/sleep', 'arguments': ['30']} if kind == 'execute_job'
-                                         else {'script_body': 'sleep 30'})
+                            stage.update({'executable': '/bin/sleep', 'arguments': [str(sleep_seconds)]}
+                                         if kind == 'execute_job' else {'script_body': f'sleep {sleep_seconds}'})
+                            deadline = time.monotonic() + 20
                             result = run_client(base + ['submit_workflow', '--stages', json.dumps(stage)],
-                                                capture_output=True, text=True, timeout=10)
+                                                **client_options)
                             self.assertEqual(result.returncode, 0, result.stderr)
                             sleeping = json.loads(result.stdout)['results'][0]['result']['workflow_id']
-                            deadline = time.monotonic() + 10
                             while True:
                                 result = run_client(base + ['list_workflows', '--workflow-id', str(sleeping)],
-                                                    capture_output=True, text=True, timeout=10)
+                                                    **client_options)
                                 self.assertEqual(result.returncode, 0, result.stderr)
                                 record = json.loads(result.stdout)['results'][0]['result'][0]
+                                self.assertLessEqual(time.monotonic(), deadline, f'Sleep job did not become active: {record}')
                                 if record['api_status'] == 'active':
                                     break
                                 self.assertNotEqual(record['workflow_status'], 'FAILED', record)
-                                if time.monotonic() > deadline:
-                                    self.fail('Sleep process did not become active')
                                 time.sleep(.1)
-                            started = time.monotonic()
+                            deadline = time.monotonic() + 20
                             result = run_client(base + ['cancel_workflow', '--workflow-id', str(sleeping)],
-                                                capture_output=True, text=True, timeout=10)
+                                                **client_options)
                             self.assertEqual(result.returncode, 0, result.stderr)
                             while True:
                                 result = run_client(base + ['list_workflows', '--workflow-id', str(sleeping)],
-                                                    capture_output=True, text=True, timeout=10)
+                                                    **client_options)
                                 self.assertEqual(result.returncode, 0, result.stderr)
                                 record = json.loads(result.stdout)['results'][0]['result'][0]
+                                self.assertLessEqual(time.monotonic(), deadline, f'Cancellation did not complete: {record}')
                                 if record['workflow_status'] == 'CANCELED':
                                     break
-                                if time.monotonic() - started > 10:
-                                    self.fail('Cancellation waited for the sleep process to finish')
                                 time.sleep(.1)
 
                         # Help must expose fields from both stage and operation
                         # variants without any hand-maintained CLI argument list.
-                        result = run_client(base + ['submit_workflow', '--help'],
-                                            capture_output=True, text=True, timeout=10)
+                        result = run_client(base + ['submit_workflow', '--help'], **client_options)
                         self.assertEqual(result.returncode, 0, result.stderr)
                         for text in ('batch_script', 'execute_job', 'globus_transfer', 'write_file', 'submission-key'):
                             self.assertIn(text, result.stdout)

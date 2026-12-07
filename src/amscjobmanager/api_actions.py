@@ -3,9 +3,10 @@
 from dataclasses import field
 from abc import ABC, abstractmethod
 import base64
-from typing import Annotated, Literal
+from typing import Annotated, Literal, dataclass_transform
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr, field_serializer, field_validator
+from pydantic.alias_generators import to_snake
 from pydantic.dataclasses import dataclass, is_pydantic_dataclass
 import io
 from pathlib import Path
@@ -24,10 +25,11 @@ from .local_api import localCopyFile
 class APIActionStageBase(ABC):
     """An in-process, replay-safe operation in an APIAction sequence.
 
-    Define registered Pydantic dataclasses in importable modules, with a unique
-    literal type tag and pickleable fields. Workers share process globals, but
-    those globals are not persisted. Return values are ignored; exceptions fail
-    the action. Registration must occur before loading stored custom operations.
+    Define registered operations in importable modules with pickleable fields.
+    The registration decorator supplies a unique type tag. Workers share
+    process globals, which are lost on restart. Return values are ignored and
+    exceptions fail the action. Register custom operations before loading them
+    from storage.
     """
 
     @abstractmethod
@@ -39,18 +41,34 @@ _api_operation_schema = RegisteredSchema(APIActionStageBase, 'type', 'API operat
 """Strict registered-operation union shared by validation, serialization and schema generation."""
 
 
-def registerAPIOperation(operation_type: type[APIActionStageBase]) -> type[APIActionStageBase]:
-    """Register a Pydantic API operation class and return operation_type unchanged.
+@dataclass_transform(field_specifiers=(field, Field))
+def registerAPIOperation[OperationType: APIActionStageBase](
+    operation_type: type[OperationType],
+) -> type[OperationType]:
+    """Create and register a Pydantic dataclass for an API operation.
 
-    Apply above @dataclass. operation_type must derive from APIActionStageBase
-    and declare a unique literal string type tag. Its fields then participate
-    in Python/JSON validation, serialization and advertised schemas. Import
-    trusted custom operations before server discovery and database recovery;
-    registering an operation makes it available for APIAction submission.
+    operation_type is an APIActionStageBase subclass. Return the registered
+    class. When applied directly, the decorator adds a keyword-only literal
+    type field defaulting to the snake_case class name unless explicitly declared,
+    then creates a Pydantic dataclass that rejects extra fields. An existing
+    Pydantic dataclass must declare its own literal type tag and retains its
+    configuration. Registered classes support Python and JSON workflow submission.
     """
-    if not is_pydantic_dataclass(operation_type) or not issubclass(operation_type, APIActionStageBase):
-        raise ValueError('API operations must be Pydantic dataclasses derived from APIActionStageBase')
-    return _api_operation_schema.register(operation_type)
+    if not isinstance(operation_type, type) or not issubclass(operation_type, APIActionStageBase):
+        raise ValueError('API operations must derive from APIActionStageBase')
+
+    # Add the discriminator before Pydantic builds its dataclass fields and schema.
+    if not is_pydantic_dataclass(operation_type):
+        if '__dataclass_fields__' in vars(operation_type):
+            raise ValueError('Apply registerAPIOperation directly or above a Pydantic dataclass')
+        if 'type' not in operation_type.__annotations__:
+            tag = to_snake(operation_type.__name__)
+            operation_type.__annotations__['type'] = Literal[tag]
+            setattr(operation_type, 'type', field(default=tag, kw_only=True))
+        operation_type = dataclass(operation_type, config=ConfigDict(extra='forbid'))
+
+    _api_operation_schema.register(operation_type)
+    return operation_type
 
 
 class BinaryContent(BaseModel):
@@ -61,7 +79,6 @@ class BinaryContent(BaseModel):
 
 
 @registerAPIOperation
-@dataclass(config=ConfigDict(extra="forbid"))
 class MakeDirectory(APIActionStageBase):
     """Ensure a directory exists; successful replay leaves it unchanged.
 
@@ -73,8 +90,6 @@ class MakeDirectory(APIActionStageBase):
     machine: StrictStr
     path: StrictStr
     create_parents: StrictBool = True
-
-    type: Literal["make_directory"] = field(default="make_directory", kw_only=True)
 
     def execute(self, workflow_id: int) -> None:
         """Ensure the directory for positive workflow workflow_id (int); return None."""
@@ -88,7 +103,6 @@ class MakeDirectory(APIActionStageBase):
 
 
 @registerAPIOperation
-@dataclass(config=ConfigDict(extra="forbid"))
 class WriteFile(APIActionStageBase):
     """Write complete contents, overwriting a partial destination on replay.
 
@@ -102,8 +116,6 @@ class WriteFile(APIActionStageBase):
     machine: StrictStr
     path: StrictStr
     content: StrictStr | bytes | BinaryContent
-
-    type: Literal["write_file"] = field(default="write_file", kw_only=True)
 
     @field_validator('content')
     @classmethod
@@ -137,7 +149,6 @@ class WriteFile(APIActionStageBase):
 
 
 @registerAPIOperation
-@dataclass(config=ConfigDict(extra="forbid"))
 class UploadFile(APIActionStageBase):
     """Upload a small manager-host file, overwriting its destination on replay.
 
@@ -152,8 +163,6 @@ class UploadFile(APIActionStageBase):
     dest_path: StrictStr
     source_path: StrictStr
 
-    type: Literal["upload_file"] = field(default="upload_file", kw_only=True)
-
     def execute(self, workflow_id: int) -> None:
         """Upload the file for positive workflow workflow_id (int); return None."""
         api.uploadSmallFile(self.machine, replaceWorkflowIdSubstring(self.dest_path, workflow_id),
@@ -162,7 +171,6 @@ class UploadFile(APIActionStageBase):
 
 
 @registerAPIOperation
-@dataclass(config=ConfigDict(extra="forbid"))
 class DownloadFile(APIActionStageBase):
     """Download a file synchronously to a checked manager-host destination.
 
@@ -177,8 +185,6 @@ class DownloadFile(APIActionStageBase):
     dest_path: StrictStr
     source_path: StrictStr
 
-    type: Literal["download_file"] = field(default="download_file", kw_only=True)
-
     def execute(self, workflow_id: int) -> None:
         """Download the file for positive workflow workflow_id (int); return None."""
         api.downloadFile(self.machine, replaceWorkflowIdSubstring(self.dest_path, workflow_id),
@@ -186,7 +192,6 @@ class DownloadFile(APIActionStageBase):
 
 
 @registerAPIOperation
-@dataclass(config=ConfigDict(extra="forbid"))
 class CopyFile(APIActionStageBase):
     """Copy a file on the manager host using the local API's sandbox checks.
 
@@ -199,8 +204,6 @@ class CopyFile(APIActionStageBase):
     dest_path: StrictStr
     source_path: StrictStr
 
-    type: Literal["copy_file"] = field(default="copy_file", kw_only=True)
-
     def execute(self, workflow_id: int) -> None:
         """Copy the file for positive workflow workflow_id (int); return None."""
         localCopyFile(replaceWorkflowIdSubstring(self.dest_path, workflow_id),
@@ -208,7 +211,6 @@ class CopyFile(APIActionStageBase):
 
 
 @registerAPIOperation
-@dataclass(config=ConfigDict(extra="forbid"))
 class RunLocal(APIActionStageBase):
     """Run a short, trusted, replay-safe program on the manager host.
 
@@ -226,8 +228,6 @@ class RunLocal(APIActionStageBase):
     arguments: list[StrictStr]
     cwd: StrictStr
     timeout: Annotated[float, Field(strict=True, gt=0, allow_inf_nan=False)] = 60
-
-    type: Literal["run_local"] = field(default="run_local", kw_only=True)
 
     def execute(self, workflow_id: int) -> None:
         """Run for positive workflow workflow_id (int); return None on exit code zero.

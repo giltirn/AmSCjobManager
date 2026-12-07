@@ -29,14 +29,12 @@ OBSERVED = []
 
 
 @registerAPIOperation
-@validated_dataclass
 class RecordOperation(APIActionStageBase):
     """Persist text and observe process state using importable, pickleable fields."""
 
     path: str
     text: str
     fail: bool = False
-    type: Literal['record_operation'] = field(default='record_operation', kw_only=True)
 
     def execute(self, workflow_id):
         """Record workflow_id/process/thread in shared state and write captured text."""
@@ -174,7 +172,7 @@ class APIExtensionTests(unittest.TestCase):
 
     def test_registration_rejects_duplicate_and_invalid_classes(self):
         """Reject invalid, conflicting and non-JSON schemas without replacing registered operations."""
-        with self.assertRaisesRegex(ValueError, 'Pydantic dataclasses'):
+        with self.assertRaisesRegex(ValueError, 'derive from APIActionStageBase'):
             registerAPIOperation(object)
         with self.assertRaisesRegex(ValueError, 'Duplicate API operation'):
             @validated_dataclass
@@ -204,14 +202,17 @@ class APIExtensionTests(unittest.TestCase):
                               ValidatedOperation)
 
     def test_python_instances_and_builtin_json_schema(self):
-        """Accept registered extensions in Python/JSON and advertise their complete schemas."""
+        """Round-trip inferred tags, explicit tags, and built-in operations through Python and JSON."""
         operation = ValidatedOperation('captured')
-        action = APIAction([operation, WriteFile('local', '/tmp/example', b'\xff')])
+        inferred_operation = RecordOperation('/tmp/example', 'registered with an inferred tag')
+        self.assertEqual(inferred_operation.type, 'record_operation')
+        action = APIAction([operation, WriteFile('local', '/tmp/example', b'\xff'), inferred_operation])
         self.assertIs(action.operations[0], operation)
         self.assertIs(workflow_adapter.validate_python([action])[0].operations[0], operation)
         encoded = json.loads(workflow_adapter.dump_json([action]))
         self.assertEqual(encoded[0]['operations'][0], {'message': 'captured', 'type': 'validated_operation'})
         self.assertEqual(encoded[0]['operations'][1]['content'], {'base64': '/w=='})
+        self.assertEqual(encoded[0]['operations'][2]['type'], 'record_operation')
         # Nested filters reach the concrete operation's serializer through the
         # same shared registry hook used by action/execution inspection.
         filtered = workflow_adapter.dump_python([action], exclude={0: {'operations': {0: {'message'}}}})
@@ -225,6 +226,7 @@ class APIExtensionTests(unittest.TestCase):
                                            'record_operation', 'validated_operation'})
         restored = workflow_adapter.validate_json(workflow_adapter.dump_json([action]))
         self.assertIsInstance(restored[0].operations[0], ValidatedOperation)
+        self.assertEqual(restored[0].operations[2], inferred_operation)
         for value in (object(), lambda workflow_id: None):
             with self.assertRaises(ValidationError):
                 APIAction([value])

@@ -66,23 +66,18 @@ MCP submission through their `type` tags.
 
 ## Application-defined Python operations
 
-Subclass `APIActionStageBase`, use Pydantic's `@dataclass`, and apply
-`@registerAPIOperation` above it. Declare a unique literal string `type` tag and
-implement `execute(workflow_id)`. For example, define this class in an importable
-application module:
+Subclass `APIActionStageBase`, apply `@registerAPIOperation`, and implement
+`execute(workflow_id)`. The decorator creates a Pydantic dataclass and adds a
+literal `type` field derived from the class name in snake case. For example,
+define this class in an importable application module:
 
 ```python
-from dataclasses import field
-from typing import Literal
-from pydantic.dataclasses import dataclass
 from amscjobmanager.api_actions import APIAction, APIActionStageBase, registerAPIOperation
 
 @registerAPIOperation
-@dataclass
 class CollectResult(APIActionStageBase):
     source_path: str
     dest_path: str
-    type: Literal["collect_result"] = field(default="collect_result", kw_only=True)
 
     def execute(self, workflow_id: int) -> None:
         """Replay-safe copy for workflow database ID workflow_id."""
@@ -91,6 +86,12 @@ class CollectResult(APIActionStageBase):
 
 action = APIAction([CollectResult("/tmp/source.txt", "/tmp/result.txt")])
 ```
+
+JSON and MCP requests identify this operation with `"type": "collect_result"`.
+Tags must be unique. Declare a literal `type` field explicitly to choose a
+different tag or retain a tag after renaming the class. If you need a custom
+Pydantic dataclass configuration, apply `@registerAPIOperation` above
+`@dataclass` and declare the literal field explicitly.
 
 Built-ins register automatically. Python instances, dictionaries and JSON all
 use the registered operation union. Unregistered operations, including subclasses

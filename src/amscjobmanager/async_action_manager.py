@@ -2,6 +2,7 @@ import uuid
 """Database-backed management of asynchronous compute and transfer actions."""
 
 import math
+import sqlite3
 import time
 from typing import Literal
 from .actions_base import ActionClass, ActionDefinition

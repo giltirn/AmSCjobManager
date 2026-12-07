@@ -4,12 +4,10 @@
 
 ## Requirements
 
-Use Python 3.12 or newer: the source uses Python 3.12 f-string syntax. The package
-metadata does not currently declare a `requires-python` constraint or a tested
-version matrix.
+Use Python 3.12 or newer.
 
-The [package metadata](../pyproject.toml) declares its dependencies, including
-`globus_sdk`, `authlib`, `httpx`, and Pydantic. Install from this repository:
+The [package metadata](../pyproject.toml) declares its runtime dependencies.
+Install from this repository:
 
 ```bash
 python -m venv .venv
@@ -19,6 +17,7 @@ python -m pip install -e .
 
 An editable installation makes source changes available without reinstalling.
 Use `python -m pip install .` for a non-editable installation.
+Install `.[server]` to use the MCP server and CLI utilities.
 
 Local execution uses Linux/Unix utilities including Bash, `whoami`, `file`,
 `mkdir`, `cp`, `chmod`, `stat`, and `/proc/sys/kernel/random/uuid`. The current local runner is

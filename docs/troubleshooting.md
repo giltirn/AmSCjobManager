@@ -7,7 +7,7 @@
 | Symptom | What to check |
 | --- | --- |
 | `ModuleNotFoundError: amscjobmanager` | Install into the interpreter running the application with `python -m pip install -e .`. |
-| Syntax error while importing | Use Python 3.12 or newer. The package currently has no declared Python-version installer constraint. |
+| Syntax error while importing | Use Python 3.12 or newer, as required by the package metadata. |
 | Real IRI behavior when SPOOF was expected | Set `AMSC_JOB_MANAGER_API_IMPL` before any package import, then restart the process/kernel. |
 | “setupWorkflowAgent has not been called” | Call `setupManager(config)` or `api.setupWorkflowAgentFromConfig(config)` before path/API operations. |
 | Unknown machine or implementation | Check configured providers and names returned by `getKnownMachines()`. A provider tag, machine name, and collection UUID are different targets. |

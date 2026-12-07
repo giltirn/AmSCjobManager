@@ -47,6 +47,10 @@ class IRILazySetupTests(unittest.TestCase):
         self.assertIn("aurora", resources.getKnownMachines())
         self.assertIn("perlmutter", resources.getKnownMachines())
         self.assertTrue(resources.getMachineQueues("perlmutter"))
+        self.assertEqual(resources.getMachineQueues("LOCAL"), [])
+        self.assertEqual(resources.getUserAccountProjects("LOCAL"), [])
+        with self.assertRaisesRegex(ValueError, "Cannot specify an IRI implementation"):
+            resources.getUserAccountProjects("local", implementation="nersc")
         self.assertEqual(manager_globals.remote_workdir["aurora"], [manager_globals.SandboxDirectory("/sandbox/alcf")])
         self.assertEqual(self.work_dirs, {'perlmutter': ['/sandbox/nersc'], 'aurora': ['/sandbox/alcf']})
         self.login.assert_not_called()

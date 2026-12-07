@@ -156,8 +156,8 @@ signal. See [workflows](workflows.md) for parameter meanings.
 | --- | --- |
 | `api.getKnownMachines()` | List of machine names available through configured providers, plus `local`. |
 | `api.queryMachineStatus(machine, rtype="compute")` | Boolean for `current_status == "up"`; local is `True`. Storage selection can require a path unavailable in this convenience signature; use resource discovery/`getResource` when necessary. |
-| `api.getMachineQueues(machine)` | Configured `(name, description)` pairs; discovery does not fill queue definitions. |
-| `api.getUserAccountProjects(machine)` | Configured account/project names plus unique discovered names, merged in memory. IRI also supports querying by `implementation=`. Without discovery or configured names, raises configuration guidance. |
+| `api.getMachineQueues(machine)` | Configured `(name, description)` pairs, or an empty list for `local`. Discovery leaves queue definitions to the configuration. |
+| `api.getUserAccountProjects(machine)` | Configured account/project names plus unique discovered names, merged in memory. Returns an empty list for `local`. IRI also supports querying by `implementation=`. Without discovery or configured names for a remote target, raises configuration guidance. |
 | `api.getProjectAllocation(machine, project_name)` | List of allocation dictionaries returned for a discovered project ID. Fields depend on the provider; configured account names alone cannot supply this query. |
 | `api.getUsername(machine=None, *, implementation=None)` | Username; exactly one target is required. `machine="local"` runs `whoami`; remote IRI needs API v2. |
 | `api.listSpecialGlobusEndpoints()` | Configured endpoint tags. |

@@ -1,6 +1,7 @@
 from pathlib import Path
 import sqlite3
 from pydantic import BaseModel, Field, StrictBool, ValidationError
+from . import api_general
 from .workflow import CancellationReason
 from .actions_base import ActionDefinition, ActionClass, actionClass, evaluateDependencies
 from .globus_transfer_action import GlobusDataTransfers
@@ -10,7 +11,7 @@ from .database import DatabaseClosed, DatabaseFailed, LockedConnection
 from .action_manager import ActionManager, ActionStatus, ActionStatusGroup, SimulatedCrash, _unser
 from .logging import wfmanLog
 from .globals import addSandboxDirs, getSandboxDirs, removeSandboxDirs
-from .manager_functions import EmptyFunctionResult, FunctionArguments, FunctionDefinition, FunctionError
+from .manager_functions import ConfiguredMachineArguments, EmptyFunctionResult, FunctionArguments, FunctionDefinition, FunctionError
 from .action_info import ActionInfo, ActionSummaryInfo
 from .manager_config_models import ResourceLimits
 from .manager_models import (
@@ -18,6 +19,7 @@ from .manager_models import (
     SubmitWorkflowArguments, WorkflowIdArguments, WorkflowListing, WorkflowReceipt, WorkflowSummary,
     RestartWorkflowArguments, WorkflowActionListing,
     WorkflowDependencyFilter, WorkflowDependencyListing, WorkflowDependencySummary,
+    MachineListing, MachineQueue, MachineQueueListing, MachineAccountListing,
 )
 import time
 import json
@@ -301,6 +303,30 @@ class WorkflowData:
             """
             return SandboxDirectoryListing(result=getSandboxDirs(args.machine))
 
+        def _list_machines(workflows: WorkflowData, args: FunctionArguments) -> MachineListing:
+            """Return MachineListing from backend configuration without contacting providers.
+
+            workflows supplies the registry owner. args is the empty FunctionArguments model.
+            """
+            return MachineListing(result=list(dict.fromkeys(api_general.getKnownMachines())))
+
+        def _list_machine_queues(workflows: WorkflowData, args: ConfiguredMachineArguments) -> MachineQueueListing:
+            """Return configured queues for args.machine, or an empty list for local.
+
+            workflows supplies the registry owner. args is the validated machine selection.
+            """
+            queues = api_general.getMachineQueues(args.machine)
+            return MachineQueueListing(result=[MachineQueue(name=name, description=description)
+                                               for name, description in queues])
+
+        def _list_machine_accounts(workflows: WorkflowData, args: ConfiguredMachineArguments) -> MachineAccountListing:
+            """Return accounts for args.machine, discovering them when supported and uncached.
+
+            workflows supplies the registry owner. args selects a configured machine.
+            Local returns an empty list. During discovery the caller holds the manager lock.
+            """
+            return MachineAccountListing(result=api_general.getUserAccountProjects(args.machine))
+
         def _list_dependency_groups(workflows: WorkflowData, args: WorkflowDependencyFilter) -> WorkflowDependencyListing:
             """Read connected groups from workflows (WorkflowData) selected by args (WorkflowDependencyFilter).
 
@@ -329,6 +355,9 @@ class WorkflowData:
             FunctionDefinition('list_workflows', 'List all workflows, or select one by its positive workflow_id.', _list_workflows, read_only=True, idempotent=True),
             FunctionDefinition('list_workflow_dependency_groups', 'List connected workflow dependency groups, or the full group containing one workflow_id. Includes all declared AND/OR alternatives, future stages and historical workflows; reads recorded state without polling.', _list_dependency_groups, read_only=True, idempotent=True),
             FunctionDefinition('list_sandbox_directories', 'List registered sandbox directories for all machines or one selected machine.', _list_sandboxes, read_only=True, idempotent=True),
+            FunctionDefinition('list_machines', 'List configured machines including local.', _list_machines, read_only=True, idempotent=True),
+            FunctionDefinition('list_machine_queues', 'List configured scheduler queues and descriptions for a machine. Local has no queues.', _list_machine_queues, read_only=True, idempotent=True),
+            FunctionDefinition('list_machine_accounts', 'List configured and discovered accounts for a machine. The first lookup may contact the provider or request authentication. Local has no accounts.', _list_machine_accounts, read_only=True, idempotent=True),
         )
 
     def listWorkflowActions(self, workflow_id: int) -> list[dict]:

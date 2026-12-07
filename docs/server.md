@@ -92,6 +92,27 @@ failure while the request was waiting. Tool discovery remains available.
 The server does not automatically restart a failed manager. Manager instances
 are single-use; recovery requires a new manager/server using the same database.
 
+## List machines, queues, and accounts
+
+```bash
+python utilities/manager_client.py list_machines
+python utilities/manager_client.py list_machine_queues --machine perlmutter
+python utilities/manager_client.py list_machine_accounts --machine perlmutter
+```
+
+The same command names are available as MCP tools. `list_machines` lists
+configured machines, including `local`. Queue results contain `name` and
+`description` from the machine configuration. Queue and account listings
+are empty for `local`.
+
+Account results include configured names and any accounts discovered from the
+provider. The first lookup for an implementation that supports discovery may
+contact the provider or request authentication. Successful discovery is cached
+for the server session, and machines on the same implementation share that cache.
+Workflow progression waits while the lookup holds the manager lock. If it
+prompts for authentication, use the [user-query commands](#answer-user-questions)
+from another client request.
+
 ## List sandbox directories
 
 The read-only MCP tool `list_sandbox_directories(machine=None)` lists registered

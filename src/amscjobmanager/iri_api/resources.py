@@ -142,29 +142,36 @@ def getKnownMachines():
         for machine in IRI_IMPLEMENTATIONS[implementation]["machines"]
     ] + ["local"]
 
-def getMachineQueues(machine)->List[ Tuple[str,str] ]:
-    """
-    Provide a list of queues and associated information for a given machine
-    
-    Return: a list of string tuples, with the first tuple entry being the queue name and the second relevant information about the queue
+def getMachineQueues(machine: str) -> List[Tuple[str, str]]:
+    """Return configured queue names and descriptions for a case-insensitive machine.
+
+    Each pair contains the queue name followed by its description. Return an
+    empty list for 'local'. No provider calls occur.
     """
     machine = machine.lower()
+    if machine == 'local':
+        return []
     implementation = getMachineImplementation(machine)
     machine_specification = IRI_IMPLEMENTATIONS[implementation]["machines"][machine]
     return machine_specification["queues"]
 
 
 
-def getUserAccountProjects(machine=None, *, implementation=None):
+def getUserAccountProjects(machine: str | None = None, *, implementation: str | None = None) -> list[str]:
     """Return configured account names supplemented by available project discovery.
 
-    machine or implementation selects a provider. Configured names come first;
+    machine or implementation selects a provider. Use machine='local' alone
+    to get an empty list without authentication. Configured names come first;
     discovered names are appended without duplicates and retained in memory for
     this process. The user JSON is not modified. If discovery fails, use known
     names and log the failure; with no names, raise an error explaining the
     accounts configuration. Names are returned unchanged; Perlmutter's GPU
     account suffix is applied only when preparing compute submissions.
     """
+    if machine is not None and machine.lower() == 'local':
+        if implementation is not None:
+            raise ValueError("Cannot specify an IRI implementation for machine='local'")
+        return []
     implementation = resolveImplementation(machine=machine, implementation=implementation)
     discovery_supported = IRI_IMPLEMENTATIONS[implementation].get("supports_account_discovery", True)
     discovery_error = None

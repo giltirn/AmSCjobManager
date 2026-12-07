@@ -272,7 +272,10 @@ def queryMachineStatus(machine: str, rtype="compute")-> bool:
 def getKnownMachines():
     return list(globals.remote_workdir.keys()) + ["local"]
 
-def getUserAccountProjects(machine):
+def getUserAccountProjects(machine: str) -> list[str]:
+    """Return simulated account names for machine (str), or [] for case-insensitive local."""
+    if machine.lower() == 'local':
+        return []
     if machine not in getKnownMachines():
         raise Exception(f"Invalid machine: {machine}")
     
@@ -284,12 +287,13 @@ def getProjectAllocation(machine: str, project_name: str) -> List[dict]:
         raise Exception(f"Invalid project {project_name!r} for machine {machine!r}")
     return [{"allocation": 100000, "usage": 0, "unit": "node_hours"}]
 
-def getMachineQueues(machine)->List[ Tuple[str,str] ]:
+def getMachineQueues(machine: str) -> List[Tuple[str, str]]:
+    """Return simulated queue name and description pairs for machine (str).
+
+    Match 'local' case-insensitively and return an empty list for that target.
     """
-    Provide a list of queues and associated information for a given machine
-    
-    Return: a list of string tuples, with the first tuple entry being the queue name and the second relevant information about the queue
-    """
+    if machine.lower() == 'local':
+        return []
     return [ ("debug", "max runtime 0.5 hours, max nodes 8"), ("regular", "use for regular production jobs or those that are unsuitable for debug") ]
 
 

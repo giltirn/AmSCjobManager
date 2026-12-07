@@ -104,6 +104,31 @@ class MachineFilter(FunctionArguments):
     machine: StrictStr | None = Field(default=None, description='Optional case-insensitive machine filter; omit for all machines.')
 
 
+class MachineListing(BaseModel):
+    """result (list[str]) lists configured machine names, including local."""
+
+    result: list[str] = Field(description='Configured machine names, including local.')
+
+
+class MachineQueue(BaseModel):
+    """name (str) identifies a scheduler queue; description (str) is its configured description."""
+
+    name: str
+    description: str
+
+
+class MachineQueueListing(BaseModel):
+    """result (list[MachineQueue]) holds configured queues in configuration order."""
+
+    result: list[MachineQueue] = Field(description='Configured queues and descriptions; empty for local.')
+
+
+class MachineAccountListing(BaseModel):
+    """result (list[str]) holds configured account names followed by discovered names."""
+
+    result: list[str] = Field(description='Account or project names available for the selected machine; empty for local.')
+
+
 class SandboxArguments(ConfiguredMachineArguments):
     """Configured machine (str) and exact path (nonempty str) identify a sandbox registration."""
 

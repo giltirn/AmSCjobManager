@@ -37,6 +37,7 @@ import runpy
 import shlex
 import signal
 from pathlib import Path
+from types import SimpleNamespace
 from support import REPOSITORY_ROOT
 import socket
 import subprocess
@@ -613,6 +614,58 @@ class MCPToolTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(any(tool.name in ('enable_wallet', 'disable_wallet', 'recharge_wallet') for tool in tools.tools))
         submit.assert_not_called()
 
+    async def test_machine_listing_queries_discover_and_cache_accounts(self):
+        """Exercise all three MCP tools, including first-use account lookup under the manager lock."""
+        from amscjobmanager.iri_api import resources, state
+        from amscjobmanager.manager import WorkflowManager
+        from amscjobmanager.server.cli import parse_function_arguments
+        from amscjobmanager.server.runner import ManagerHTTPServer
+
+        self.enterContext(patch.dict(state._implementation_credentials, {'nersc': None, 'olcf': None}, clear=True))
+        self.enterContext(patch.dict(state._implementation_accounts,
+                                     {'nersc': ['configured'], 'olcf': ['frontier_project']}, clear=True))
+        self.enterContext(patch.object(resources, 'getImplementationClient', return_value=SimpleNamespace(project_map={})))
+        manager = WorkflowManager(_test_auto_start=False)
+
+        def discover(*, suburl, implementation):
+            """Return a fake project for the account endpoint on implementation (str)."""
+            self.assertTrue(manager._lock.locked())
+            self.assertEqual((suburl, implementation), ('account/projects', 'nersc'))
+            return [{'name': 'discovered', 'id': 'project-id'}]
+
+        provider = self.enterContext(patch.object(resources, 'get', side_effect=discover))
+        server = ManagerHTTPServer(lambda: manager, port=0,
+                                   log_path=Path(tempfile.gettempdir()) / 'amsc-machine-list.log')
+        self.addCleanup(server.runtime.stop)
+        server.runtime.start()
+        await asyncio.to_thread(server.runtime._startup_worker.future.result, 3)
+
+        async with Client(server.mcp_server, cache=None) as client:
+            machines = await call_mcp(client, 'list_machines')
+            self.assertEqual(machines.structured_content,
+                             {'result': ['perlmutter', 'perlmutter_login', 'frontier', 'local']})
+            tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+            for name in ('list_machines', 'list_machine_queues', 'list_machine_accounts'):
+                self.assertTrue(tools[name].annotations.read_only_hint)
+            request = parse_function_arguments(tools['list_machine_queues'], ['--machine', 'PERLMUTTER'])
+            queues = await call_mcp(client, 'list_machine_queues', request)
+            self.assertEqual(queues.structured_content['result'][0],
+                             {'name': 'debug', 'description': 'max time 0.5 hours, max nodes 8'})
+            for name in ('list_machine_queues', 'list_machine_accounts'):
+                local = await call_mcp(client, name, {'machine': 'LOCAL'})
+                self.assertEqual(local.structured_content, {'result': []})
+                unknown = await call_mcp(client, name, {'machine': 'missing'})
+                self.assertTrue(unknown.is_error)
+            provider.assert_not_called()
+
+            # Both NERSC machines share the implementation's discovery cache.
+            for machine in ('PERLMUTTER', 'perlmutter_login'):
+                accounts = await call_mcp(client, 'list_machine_accounts', {'machine': machine})
+                self.assertEqual(accounts.structured_content, {'result': ['configured', 'discovered']})
+            frontier = await call_mcp(client, 'list_machine_accounts', {'machine': 'frontier'})
+            self.assertEqual(frontier.structured_content, {'result': ['frontier_project']})
+            provider.assert_called_once_with(suburl='account/projects', implementation='nersc')
+
     async def test_sandbox_listing_groups_filters_and_never_validates_directories(self):
         """Query the real MCP tool without probes, exposing paths rather than internal flags.
 
@@ -713,7 +766,7 @@ class MCPToolTests(unittest.IsolatedAsyncioTestCase):
         async with Client(server.mcp_server, cache=None) as client:
             tools = await call_mcp(client)
             self.assertEqual({tool.name for tool in tools.tools},
-                             {'get_action_info', 'retry_action_worker', 'list_workflow_actions', 'list_workflows', 'list_workflow_dependency_groups', 'list_sandbox_directories', 'list_compute_wallets', 'list_active_and_past_compute_actions', 'list_user_queries', 'respond_to_user_query', 'submit_workflow', 'restart_workflow', 'cancel_workflow'})
+                             {'get_action_info', 'retry_action_worker', 'list_workflow_actions', 'list_workflows', 'list_workflow_dependency_groups', 'list_sandbox_directories', 'list_machines', 'list_machine_queues', 'list_machine_accounts', 'list_compute_wallets', 'list_active_and_past_compute_actions', 'list_user_queries', 'respond_to_user_query', 'submit_workflow', 'restart_workflow', 'cancel_workflow'})
             result = await call_mcp(client, 'list_workflows', {})
             self.assertEqual(result.structured_content, {'result': []})
             action = ExecuteJobComputeAction(
@@ -1245,7 +1298,7 @@ class MCPSubprocessTests(unittest.TestCase):
                 self.assertEqual(completed.returncode, 0, completed.stderr)
                 tools = json.loads(completed.stdout)['results'][0]['result']
                 self.assertEqual({tool['name'] for tool in tools},
-                                 {'get_action_info', 'retry_action_worker', 'list_workflow_actions', 'list_workflows', 'list_workflow_dependency_groups', 'list_sandbox_directories', 'list_compute_wallets', 'list_active_and_past_compute_actions', 'list_user_queries', 'respond_to_user_query', 'submit_workflow', 'restart_workflow', 'cancel_workflow'})
+                                 {'get_action_info', 'retry_action_worker', 'list_workflow_actions', 'list_workflows', 'list_workflow_dependency_groups', 'list_sandbox_directories', 'list_machines', 'list_machine_queues', 'list_machine_accounts', 'list_compute_wallets', 'list_active_and_past_compute_actions', 'list_user_queries', 'respond_to_user_query', 'submit_workflow', 'restart_workflow', 'cancel_workflow'})
 
                 # stdin accepts the same request format as an inline string
                 # or file. Broken JSON must instead return a JSON error envelope.

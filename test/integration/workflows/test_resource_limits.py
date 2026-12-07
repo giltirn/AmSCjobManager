@@ -22,19 +22,21 @@ class ResourceLimitsTests(unittest.TestCase):
     """Inspect admission separately from worker execution and use real SQLite state."""
 
     def test_setup_from_filename_loads_config_and_sets_default_limits(self):
-        """Load actual JSON from a filename and verify the API and scheduler receive its settings."""
+        """Load JSON using both filename types and verify the API and scheduler settings."""
         config = ManagerConfig(iri_implementations={}, sandbox_directories={'local': ['/tmp']},
                                resource_limits=ResourceLimits(compute={'local': 2}))
-        with tempfile.TemporaryDirectory() as directory, \
-             patch.object(manager_config, '_default_resource_limits', ResourceLimits()), \
-             patch.object(manager_config, 'setupWorkflowAgentFromConfig') as setup_api:
+        with tempfile.TemporaryDirectory() as directory:
             filename = Path(directory) / 'manager-config.json'
             filename.write_text(config.model_dump_json())
-            manager_config.setupManager(str(filename))
-            setup_api.assert_called_once_with(config)
-            workflows = WorkflowData()
-            self.addCleanup(workflows.conn.close)
-            self.assertEqual(workflows.getManager(ActionClass.COMPUTE).resource_limits, config.resource_limits)
+            for path in (str(filename), filename):
+                with self.subTest(path_type=type(path)), \
+                     patch.object(manager_config, '_default_resource_limits', ResourceLimits()), \
+                     patch.object(manager_config, 'setupWorkflowAgentFromConfig') as setup_api:
+                    manager_config.setupManager(path)
+                    setup_api.assert_called_once_with(config)
+                    workflows = WorkflowData()
+                    self.addCleanup(workflows.conn.close)
+                    self.assertEqual(workflows.getManager(ActionClass.COMPUTE).resource_limits, config.resource_limits)
 
     def test_setup_defaults_and_explicit_overrides_are_copied_at_construction(self):
         """Check configured limits, explicit overrides, and isolation across manager instances.

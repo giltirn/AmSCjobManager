@@ -9,15 +9,15 @@ _default_resource_limits = ResourceLimits()
 
 
 if globals.api_impl in ("SPOOF", "IRI"):
-    def setupManager(config: ManagerConfig | str) -> None:
+    def setupManager(config: ManagerConfig | str | Path) -> None:
         """Configure the API and set resource limits for future workflow managers.
 
-        config is a validated ManagerConfig or a string naming a JSON config
-        file to read and validate. Return None. Publish a copy of the resource
-        limits once API setup succeeds.
+        config is a validated ManagerConfig or the path to a JSON config file
+        as a string or pathlib.Path. Read and validate file inputs. Return None.
+        Publish a copy of the resource limits once API setup succeeds.
         """
         global _default_resource_limits
-        if isinstance(config, str):
+        if isinstance(config, (str, Path)):
             config = readManagerConfigFile(config)
         setupWorkflowAgentFromConfig(config)
         _default_resource_limits = config.resource_limits.model_copy(deep=True)

@@ -13,11 +13,11 @@ from amscjobmanager.manager_config import setupManager
 setupManager("manager-config.json")
 ```
 
-`setupManager()` accepts a JSON filename or a validated `ManagerConfig`. Use
-`readManagerConfigFile()` to load the object separately if you need to inspect
-or modify it before setup. `setupManager()` configures the selected
-implementation, sets the default resource limits for future managers, and
-returns `None`. For API-only use, call
+`setupManager()` accepts a validated `ManagerConfig` or a JSON filename given as
+a string or `pathlib.Path`. Use `readManagerConfigFile()` to load the object
+separately if you need to inspect or modify it before setup. `setupManager()`
+configures the selected implementation, sets the default resource limits for
+future managers, and returns `None`. For API-only use, call
 `api_general.setupWorkflowAgentFromConfig(config)` to configure the API and get
 the sandbox mapping.
 

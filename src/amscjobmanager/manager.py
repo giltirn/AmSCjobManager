@@ -23,8 +23,10 @@ class WorkflowManager:
 
         filename (str | None) is the persistent SQLite path, or None for a
         memory-only database. poll_freq (float, default 30) is seconds between
-        provider status polls/recovery attempts. resource_limits provides admission
-        limits or None for defaults. _test_auto_start (bool, default True)
+        provider status polls/recovery attempts. resource_limits (ResourceLimits |
+        None) overrides the admission limits from setupManager. With None the
+        manager uses the current configured or built-in defaults.
+        _test_auto_start (bool, default True)
         automatically marks dependency-ready PENDING actions as WAITING. Set it
         to False in tests to require manual scheduling of pending actions through
         WorkflowData.startWorkflows().

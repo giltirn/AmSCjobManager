@@ -18,7 +18,7 @@ the library does not expand paths using the manager host's username.
 | `ManagerConfig(...)` in `manager_config_models` | Validates configuration fields; use `model_validate_json(text)` for JSON text. |
 | `ManagerConfig.write_template_json(output_path="manager-config-template.json")` | Writes a starter JSON file if absent; returns its `Path`. Does not overwrite an existing file. |
 | `readManagerConfigFile(filename)` in `manager_config` | Loads and validates a JSON file; returns `ManagerConfig`. |
-| `setupManager(config)` in `manager_config` | Initializes the selected implementation; returns `None`. |
+| `setupManager(config)` in `manager_config` | Accepts a `ManagerConfig` or a JSON filename string. Initializes the selected implementation and sets default resource limits for future manager instances. Returns `None`. |
 | `api.setupWorkflowAgentFromConfig(config)` | Initializes from `ManagerConfig`; returns a sandbox mapping. |
 | `api.setupWorkflowAgent(iri_implementations, iriapi_transfer_key_path, work_dir, globus_personal_endpoint_config=None, iri_config_cache_directory=None)` | Field-based setup; `work_dir` is the machine-to-sandbox mapping. |
 | `globals.getSandboxDirs(machine=None)` | Returns a copied machine-to-path-list mapping, optionally filtered by case-insensitive machine name. Includes unvalidated roots and empty lists; an unmatched name returns `{}`. Performs no directory probes. |

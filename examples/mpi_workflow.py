@@ -35,7 +35,7 @@ from amscjobmanager import globals as manager_globals
 from amscjobmanager.api_actions import APIAction, MakeDirectory, UploadFile
 from amscjobmanager.compute_actions import ExecuteJobComputeAction
 from amscjobmanager.local_api import setStatusManagerDatabasePath
-from amscjobmanager.manager_config import readManagerConfigFile
+from amscjobmanager.manager_config import setupManager
 
 
 def create_parser() -> argparse.ArgumentParser:
@@ -95,9 +95,9 @@ def main(argv: list[str] | None = None) -> int:
     # Honor environment overrides, but require IRI so this example runs real work.
     if manager_globals.api_impl != "IRI":
         raise RuntimeError("The live MPI example requires the IRI backend; check AMSC_JOB_MANAGER_API_IMPL")
-    config = readManagerConfigFile(args.config)
     expected_ranks = args.nodes * args.ranks_per_node
-    sandboxes = api.setupWorkflowAgentFromConfig(config)
+    setupManager(args.config)
+    sandboxes = manager_globals.getSandboxDirs()
     if args.sandbox_directory is None and not sandboxes.get(args.machine):
         parser.error(f"Configure a sandbox for {args.machine!r} or supply --sandbox-directory")
 
@@ -161,7 +161,7 @@ def main(argv: list[str] | None = None) -> int:
                 "build_profile": profile, "nodes": args.nodes, "ranks_per_node": args.ranks_per_node}
     manifest_path = state_directory / "run.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
-    manager = WorkflowManager(filename=str(state_directory / "workflow.sqlite"), poll_freq=args.poll_interval, resource_limits=config.resource_limits)
+    manager = WorkflowManager(filename=str(state_directory / "workflow.sqlite"), poll_freq=args.poll_interval)
     workflow_id = None
     status = None
     try:

@@ -86,20 +86,19 @@ def main(argv=None) -> int:
         manager_logging.api_log_func = partial(print, file=log, flush=True)
         try:
             manager_logging.wfmanLog('Starting AmSC Job Manager MCP server')
-            from amscjobmanager.manager_config import readManagerConfigFile, setupManager
+            from amscjobmanager.manager_config import setupManager
             from amscjobmanager.manager import WorkflowManager
             from amscjobmanager.server.runner import ManagerHTTPServer
 
             def initialize_manager() -> WorkflowManager:
                 """Configure the API and construct a manager on the startup worker.
 
-                Take no arguments; use the parsed config/database/poll settings.
+                Take no arguments; use the config filename, database path and poll interval.
                 Return WorkflowManager. Configuration and constructor recovery can
                 ask questions while the already-running listener serves replies.
                 """
-                config = readManagerConfigFile(args.config)
-                setupManager(config)
-                return WorkflowManager(args.database, poll_freq=args.poll_interval, resource_limits=config.resource_limits)
+                setupManager(args.config)
+                return WorkflowManager(args.database, poll_freq=args.poll_interval)
 
             server = ManagerHTTPServer(initialize_manager, port=args.port, log_path=log_path,
                                        admin_socket=args.admin_socket, admin_password=password)

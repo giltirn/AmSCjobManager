@@ -62,7 +62,7 @@ See [troubleshooting](troubleshooting.md).
 | Parameter | Meaning |
 | --- | --- |
 | `filename=None` | In-memory workflow DB. Use an on-disk filename for remote recovery. |
-| `resource_limits=None` | Resource admission policy. Defaults to 10 compute slots per machine and five transfer slots per collection. API actions share the local compute pool. |
+| `resource_limits=None` | Resource admission policy. Uses the defaults set by `setupManager`, or 10 compute slots per machine and five transfer slots per collection before setup. API actions share the local compute pool. |
 | `poll_freq=30` | Worker delay in seconds between provider API status requests or recovery attempts. `0` uses a 0.01-second minimum delay. Set at manager construction; recorded-status reads do not change it. It is not an API request timeout. |
 
 The manager loop also sleeps between workflow passes. API requests and blocking

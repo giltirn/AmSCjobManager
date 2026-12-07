@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from amscjobmanager import WorkflowManager, manager_config
 from amscjobmanager.action_manager import ActionStatus, SimulatedCrash
 from amscjobmanager.actions_base import ActionClass
 from amscjobmanager.api_actions import APIAction
@@ -19,6 +20,63 @@ from support.action_manager_helpers import DirectComputeActions, DirectGlobusAct
 
 class ResourceLimitsTests(unittest.TestCase):
     """Inspect admission separately from worker execution and use real SQLite state."""
+
+    def test_setup_from_filename_loads_config_and_sets_default_limits(self):
+        """Load actual JSON from a filename and verify the API and scheduler receive its settings."""
+        config = ManagerConfig(iri_implementations={}, sandbox_directories={'local': ['/tmp']},
+                               resource_limits=ResourceLimits(compute={'local': 2}))
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(manager_config, '_default_resource_limits', ResourceLimits()), \
+             patch.object(manager_config, 'setupWorkflowAgentFromConfig') as setup_api:
+            filename = Path(directory) / 'manager-config.json'
+            filename.write_text(config.model_dump_json())
+            manager_config.setupManager(str(filename))
+            setup_api.assert_called_once_with(config)
+            workflows = WorkflowData()
+            self.addCleanup(workflows.conn.close)
+            self.assertEqual(workflows.getManager(ActionClass.COMPUTE).resource_limits, config.resource_limits)
+
+    def test_setup_defaults_and_explicit_overrides_are_copied_at_construction(self):
+        """Check configured limits, explicit overrides, and isolation across manager instances.
+
+        Mock API setup to isolate the process default. Verify that config changes
+        and failed setup cannot alter the policy used by subsequent constructors.
+        """
+        config = ManagerConfig(iri_implementations={}, sandbox_directories={},
+                               resource_limits=ResourceLimits(compute={'local': 2}, default_transfers=3))
+        override = ResourceLimits(compute={'local': 1})
+        with patch.object(manager_config, '_default_resource_limits', ResourceLimits()), \
+             patch.object(manager_config, 'setupWorkflowAgentFromConfig') as setup_api:
+            original = WorkflowData()
+            self.addCleanup(original.conn.close)
+            manager_config.setupManager(config)
+            manager = WorkflowManager()
+            self.addCleanup(manager.stop, wait_until_done=False, close_database=True)
+            explicit = WorkflowData(resource_limits=override)
+            self.addCleanup(explicit.conn.close)
+
+            # Mutation of caller-owned models must not change the stored copies.
+            config.resource_limits.compute['local'] = 8
+            override.compute['local'] = 9
+            setup_api.side_effect = RuntimeError('API setup failed')
+            with self.assertRaisesRegex(RuntimeError, 'API setup failed'):
+                manager_config.setupManager(config)
+            inherited = WorkflowData()
+            self.addCleanup(inherited.conn.close)
+
+            # A config without limits restores the built-in defaults for new instances.
+            setup_api.side_effect = None
+            manager_config.setupManager(ManagerConfig(iri_implementations={}, sandbox_directories={}))
+            reset = WorkflowData()
+            self.addCleanup(reset.conn.close)
+            for action_class in (ActionClass.COMPUTE, ActionClass.API):
+                self.assertEqual(original.getManager(action_class).resource_limits, ResourceLimits())
+                self.assertEqual(manager.workflow_data.getManager(action_class).resource_limits.compute, {'local': 2})
+                self.assertEqual(inherited.getManager(action_class).resource_limits.compute, {'local': 2})
+                self.assertEqual(explicit.getManager(action_class).resource_limits.compute, {'local': 1})
+                self.assertEqual(reset.getManager(action_class).resource_limits, ResourceLimits())
+            self.assertEqual(manager.workflow_data.getManager(ActionClass.TRANSFER).resource_limits.default_transfers, 3)
+            self.assertEqual(explicit.getManager(ActionClass.TRANSFER).resource_limits.default_transfers, 5)
 
     def test_compute_and_api_share_local_capacity_while_other_machines_progress(self):
         """Cap local compute and API together, then admit a later stage after the slot frees."""

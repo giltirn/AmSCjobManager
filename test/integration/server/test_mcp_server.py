@@ -479,12 +479,9 @@ class MCPToolTests(unittest.IsolatedAsyncioTestCase):
             None when awaited: Checks report failures through unittest assertions.
         """
         from amscjobmanager.server.runner import ManagerHTTPServer
-        from amscjobmanager.manager_config_models import ManagerConfig, ResourceLimits
 
         script = REPOSITORY_ROOT / 'utilities' / 'manager_server.py'
         main = runpy.run_path(str(script))['main']
-        limits = ResourceLimits(compute={'local': 2})
-        config = ManagerConfig(iri_implementations={}, sandbox_directories={}, resource_limits=limits)
         previous_hooks = (manager_logging.wfman_log_func, manager_logging.api_log_func, manager_logging.api_query_user_func)
         for fail in (False, True):
             with self.subTest(listener_fails=fail), tempfile.TemporaryDirectory() as directory:
@@ -511,8 +508,7 @@ class MCPToolTests(unittest.IsolatedAsyncioTestCase):
                         raise RuntimeError('listener failure')
                     server.started = True
 
-                with patch('amscjobmanager.manager_config.readManagerConfigFile', return_value=config), \
-                     patch('amscjobmanager.manager_config.setupManager', side_effect=lambda config: manager_logging.wfapiLog('setup API message')), \
+                with patch('amscjobmanager.manager_config.setupManager', side_effect=lambda config: manager_logging.wfapiLog('setup API message')) as setup, \
                      patch('amscjobmanager.manager.WorkflowManager') as manager, \
                      patch.object(ManagerHTTPServer, 'run', listener), redirect_stdout(output):
                     # Exercise the default without creating state in the working
@@ -526,7 +522,8 @@ class MCPToolTests(unittest.IsolatedAsyncioTestCase):
                             main(arguments)
                     else:
                         self.assertEqual(main(arguments), 0)
-                    manager.assert_called_once_with(database, poll_freq=20, resource_limits=limits)
+                    setup.assert_called_once_with('unused.json')
+                    manager.assert_called_once_with(database, poll_freq=20)
                     manager.return_value.stop.assert_called_once_with(wait_until_done=False, close_database=True)
                 log = log_path.read_text()
                 self.assertTrue(log.startswith('existing log\n'))

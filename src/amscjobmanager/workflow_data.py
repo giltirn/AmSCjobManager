@@ -13,6 +13,7 @@ from .logging import wfmanLog
 from .globals import addSandboxDirs, getSandboxDirs, removeSandboxDirs
 from .manager_functions import ConfiguredMachineArguments, EmptyFunctionResult, FunctionArguments, FunctionDefinition, FunctionError
 from .action_info import ActionInfo, ActionSummaryInfo
+from .manager_config import getDefaultResourceLimits
 from .manager_config_models import ResourceLimits
 from .manager_models import (
     ListWorkflowArguments, MachineFilter, SandboxArguments, SandboxDirectoryListing,
@@ -64,7 +65,8 @@ class WorkflowData:
         """Initialize workflow storage and recover unfinished action workers.
 
         filename (str | None) is the SQLite path, or None for memory-only storage.
-        resource_limits supplies manager admission capacity, or None for defaults.
+        resource_limits (ResourceLimits | None) supplies admission capacity.
+        Copy explicit limits or use the defaults current at construction.
         _test_auto_start (bool, default True) automatically marks dependency-ready
         PENDING actions as WAITING. Set it to False in tests to require manual
         scheduling of pending actions through startWorkflows().
@@ -76,6 +78,7 @@ class WorkflowData:
         """
         if filename is not None and "~" in str(filename):
             raise ValueError("Database paths containing '~' are not supported")
+        limits = getDefaultResourceLimits() if resource_limits is None else resource_limits.model_copy(deep=True)
         db_path = ":memory:" if filename is None else str(Path(filename))
         self._test_auto_start = _test_auto_start
         connection = sqlite3.connect(db_path, check_same_thread=False)
@@ -144,7 +147,7 @@ class WorkflowData:
 
         self.action_man: dict[ActionClass, ActionManager] = {
             action_class: factory(self.conn, _test_crash_at=self._test_crash_at,
-                                  action_class=action_class, resource_limits=resource_limits,
+                                  action_class=action_class, resource_limits=limits,
                                   **({} if action_class == ActionClass.API else {"poll_freq": poll_freq}))
             for action_class, factory in manager_factories.items()
         }

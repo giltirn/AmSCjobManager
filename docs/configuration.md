@@ -8,16 +8,18 @@ Configuration is JSON validated by the Pydantic
 [`ManagerConfig`](../src/amscjobmanager/manager_config_models.py) model.
 
 ```python
-from amscjobmanager.manager_config import readManagerConfigFile, setupManager
+from amscjobmanager.manager_config import setupManager
 
-config = readManagerConfigFile("manager-config.json")
-setupManager(config)
+setupManager("manager-config.json")
 ```
 
-`readManagerConfigFile()` returns a `ManagerConfig`. `setupManager()` configures
-the selected implementation and returns `None`. The lower-level
-`api_general.setupWorkflowAgentFromConfig(config)` returns the configured sandbox
-mapping instead. Use either setup entry point; calling both is unnecessary.
+`setupManager()` accepts a JSON filename or a validated `ManagerConfig`. Use
+`readManagerConfigFile()` to load the object separately if you need to inspect
+or modify it before setup. `setupManager()` configures the selected
+implementation, sets the default resource limits for future managers, and
+returns `None`. For API-only use, call
+`api_general.setupWorkflowAgentFromConfig(config)` to configure the API and get
+the sandbox mapping.
 
 Use absolute paths in configuration. Relative token, cache, or database paths
 otherwise depend on the application's working directory. Paths containing `~`
@@ -80,9 +82,11 @@ transfer slots.
 Limits are nonnegative integers. A zero limit pauses admission to that pool.
 Resource keys are case-insensitive. Use machine names for compute and collection
 UUIDs for transfers. A transfer needs one slot at each distinct collection it
-uses. The server passes these settings through automatically. In Python, pass
-`resource_limits=config.resource_limits` when constructing `WorkflowManager`
-or `WorkflowData`.
+uses. New `WorkflowManager` and `WorkflowData` instances use the limits from the
+most recent successful `setupManager(config)` call in the process. Pass an
+explicit `resource_limits` object to replace that policy for one instance.
+Before setup, or when the config omits `resource_limits`, the built-in defaults
+are 10 compute slots per machine and five transfer slots per collection.
 
 To enable local MPI, add `"local_mpi_launcher": "mpiexec"` at the top level.
 This value is one executable name/path, without command-line options; spaces

@@ -45,6 +45,7 @@ from amscjobmanager import globals as manager_globals
 from amscjobmanager import spoof_api
 from amscjobmanager.compute_actions import ExecuteJobComputeAction
 from amscjobmanager.globus_transfer_action import GlobusTransfer
+from amscjobmanager.manager_config import setupManager
 from amscjobmanager.manager_config_models import ManagerConfig
 
 
@@ -99,7 +100,7 @@ def main() -> None:
                 "staging_directory_local": str(local_dir),
             },
         )
-        api.setupWorkflowAgentFromConfig(config)
+        setupManager(config)
 
         # 1. Initial metadata and filesystem setup, before managed execution.
         print("\nSPOOF example: all remote filesystem and execution activity is simulated.")
@@ -172,8 +173,7 @@ def main() -> None:
 
         # 3. Run the actual background WorkflowManager. Its database is real and
         # on disk here; use a persistent filename to retain state in an application.
-        manager = WorkflowManager(filename=str(local_dir / "workflow.sqlite"), poll_freq=0,
-                             resource_limits=config.resource_limits)
+        manager = WorkflowManager(filename=str(local_dir / "workflow.sqlite"), poll_freq=0)
         try:
             with manager as workflows:
                 workflow_id = workflows.enqueueWorkflow(workflow)

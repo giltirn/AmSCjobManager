@@ -15,7 +15,7 @@ from support.action_manager_helpers import startWorkflows
 from support.action_manager_helpers import advanceWorkers
 from support.action_manager_helpers import DirectAPIActions, DirectComputeActions, DirectGlobusActions
 from amscjobmanager import spoof_api
-from amscjobmanager.iri_api import state
+from amscjobmanager.api_implementations.iri import state
 from amscjobmanager.action_manager import ActionStatus
 from amscjobmanager.actions_base import ActionClass
 from amscjobmanager.compute_actions import ExecuteBatchScriptComputeAction

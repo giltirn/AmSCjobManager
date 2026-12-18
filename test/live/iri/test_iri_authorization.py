@@ -15,9 +15,9 @@ that requires a protected API request such as the existing smoke test.
 
 import argparse
 
-from amscjobmanager.iri_api.auth import setupIRIapiCompute
-from amscjobmanager.iri_api.config import IRI_IMPLEMENTATIONS
-from amscjobmanager.iri_api.discovery import configureImplementation, loadCachedImplementations
+from amscjobmanager.api_implementations.iri.auth import setupIRIapiCompute
+from amscjobmanager.api_implementations.iri.config import IRI_IMPLEMENTATIONS
+from amscjobmanager.api_implementations.iri.discovery import configureImplementation, loadCachedImplementations
 from amscjobmanager.manager_config import readManagerConfigFile
 
 

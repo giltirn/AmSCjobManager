@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from amscjobmanager import globals as manager_globals
-from amscjobmanager.iri_api import globus, state
+from amscjobmanager.api_implementations.iri import globus, state
 
 
 HOME_ENDPOINT = "9032dd3a-e841-4687-a163-2720da731b5b"

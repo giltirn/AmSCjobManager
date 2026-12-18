@@ -11,9 +11,9 @@ from unittest.mock import patch
 import httpx
 from pydantic import ValidationError
 
-from amscjobmanager.iri_api import compute, discovery, filesystem, resources, rest, state
-from amscjobmanager.iri_api.config import IRI_IMPLEMENTATIONS, MACHINE_IMPLEMENTATIONS
-from amscjobmanager.iri_api.discovery import DiscoveredImplementation
+from amscjobmanager.api_implementations.iri import compute, discovery, filesystem, resources, rest, state
+from amscjobmanager.api_implementations.iri.config import IRI_IMPLEMENTATIONS, MACHINE_IMPLEMENTATIONS
+from amscjobmanager.api_implementations.iri.discovery import DiscoveredImplementation
 
 
 class IRIQueryTests(unittest.TestCase):
@@ -474,7 +474,7 @@ class IRIQueryTests(unittest.TestCase):
                 ("test_iri_api_smoke.py", ["cached-machine"]),
                 ("test_iri_compute_execution.py", ["perlmutter", "test-account"]),
             ):
-                with self.subTest(script=script), patch("sys.argv", [script, "unused.json", *arguments]), patch("amscjobmanager.manager_config.readManagerConfigFile", return_value=config), patch("amscjobmanager.iri_api.setupWorkflowAgentFromConfig", side_effect=RuntimeError("stop before remote operations")) as setup:
+                with self.subTest(script=script), patch("sys.argv", [script, "unused.json", *arguments]), patch("amscjobmanager.manager_config.readManagerConfigFile", return_value=config), patch("amscjobmanager.api_implementations.iri.setupWorkflowAgentFromConfig", side_effect=RuntimeError("stop before remote operations")) as setup:
                     with self.assertRaisesRegex(RuntimeError, "stop before remote operations"):
                         runpy.run_path(str(Path(__file__).resolve().parents[1] / 'live' / 'iri' / script))
                     setup.assert_called_once_with(config)

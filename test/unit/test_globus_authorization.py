@@ -9,7 +9,7 @@ from unittest.mock import Mock, call, patch
 import globus_sdk
 import requests
 
-from amscjobmanager.iri_api import auth, globus, state
+from amscjobmanager.api_implementations.iri import auth, globus, state
 
 
 class GlobusAuthorizationTests(unittest.TestCase):

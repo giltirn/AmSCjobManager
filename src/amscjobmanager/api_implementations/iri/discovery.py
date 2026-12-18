@@ -29,7 +29,7 @@ import tempfile
 from pathlib import Path, PurePosixPath
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
-from ..logging import wfapiLog, wfapiUserQuery
+from ...logging import wfapiLog, wfapiUserQuery
 
 from .config import IRI_IMPLEMENTATIONS, registerImplementation
 from .configuration_models import DiscoveredImplementation, ImplementationCache

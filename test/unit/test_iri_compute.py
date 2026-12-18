@@ -7,8 +7,8 @@ from unittest.mock import patch
 
 from pydantic import ValidationError
 
-from amscjobmanager.iri_api import compute
-from amscjobmanager.iri_api.configuration_models import DiscoveredMachine
+from amscjobmanager.api_implementations.iri import compute
+from amscjobmanager.api_implementations.iri.configuration_models import DiscoveredMachine
 
 
 class IRIComputePayloadTests(unittest.TestCase):

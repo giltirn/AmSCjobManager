@@ -9,7 +9,7 @@ from unittest.mock import call, patch
 import httpx
 
 from amscjobmanager import globals as manager_globals
-from amscjobmanager.iri_api import auth, globus, resources, rest, state
+from amscjobmanager.api_implementations.iri import auth, globus, resources, rest, state
 
 
 class IRILazySetupTests(unittest.TestCase):

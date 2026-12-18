@@ -25,7 +25,7 @@ flowchart TD
     Manager --> Workflows[WorkflowData: workflows and head actions]
     Workflows --> Actions[ActionManager interface: individual actions]
     Actions --> Action[Action object: resource query and submission]
-    Action --> API[api_general: selected implementation]
+    Action --> API[api_general: machine-based dispatch]
     Actions --> API
     API --> IRI[IRI compute and filesystem APIs]
     API --> Globus[IRI movement API and Globus Transfer API]
@@ -43,8 +43,9 @@ flowchart TD
 | `AsyncActionManager` | Implements action persistence and its supervision loop for submission/cancellation recovery, remote identifiers, polling, and retries. Compute and Globus subclasses supply the remote control operations. |
 | `APIActions` | Runs each ordered API sequence directly on its worker, using its own table and a checkpoint for the next unfinished operation. Interrupted operations must be replay-safe. |
 | Action objects | Describe the requested work. `queryResourceStatus()` supplies an availability signal; `initiateAction()` submits and returns a remote identifier. |
-| `api_general` | Selects IRI or SPOOF at import time and supplies shared convenience functions. |
-| IRI modules | Implement authentication, provider/resource discovery, compute, filesystem, and transfer requests. Several operations dispatch to local execution when `machine="local"`. |
+| `api_general` | Routes machine operations to the corresponding backend and supplies shared convenience functions. The process-wide SPOOF option selects simulated operations for existing callers. |
+| Local backend | Adapts the manager host's filesystem and process functions to the general API. |
+| IRI modules | Implement authentication, provider/resource discovery, compute, filesystem, and transfer requests. |
 
 Low-level filesystem and compute calls can also be used directly through
 `api_general`. Direct compute/transfer submissions are not registered as managed

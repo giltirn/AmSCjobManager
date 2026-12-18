@@ -613,7 +613,7 @@ class MCPToolTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_machine_listing_queries_discover_and_cache_accounts(self):
         """Exercise all three MCP tools, including first-use account lookup under the manager lock."""
-        from amscjobmanager.iri_api import resources, state
+        from amscjobmanager.api_implementations.iri import resources, state
         from amscjobmanager.manager import WorkflowManager
         from amscjobmanager.server.cli import parse_function_arguments
         from amscjobmanager.server.runner import ManagerHTTPServer

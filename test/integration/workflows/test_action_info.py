@@ -351,7 +351,7 @@ class ActionInfoTests(unittest.TestCase):
         """
         self.workflows.enqueueWorkflow(self.stages)
         transfers = self.workflows.getManager(ActionClass.TRANSFER)
-        with patch('amscjobmanager.iri_api.globus._resolve_transfer_path',
+        with patch('amscjobmanager.api_implementations.iri.globus._resolve_transfer_path',
                    side_effect=lambda endpoint, path, path_type: (endpoint, path)):
             admitAction(transfers, 3)
         api = self.workflows.getManager(ActionClass.API)

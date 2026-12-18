@@ -34,7 +34,7 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
 
     # Keep --help and module import free of backend initialization and requests.
-    from amscjobmanager.iri_api.discovery import discoverImplementation
+    from amscjobmanager.api_implementations.iri.discovery import discoverImplementation
     from amscjobmanager.manager_config import readManagerConfigFile
 
     config = readManagerConfigFile(args.config)

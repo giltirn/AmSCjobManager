@@ -206,7 +206,7 @@ registered for use.
 ## Provider discovery
 
 The packaged provider definitions are JSON files in
-[`iri_api/implementations/`](../src/amscjobmanager/iri_api/implementations/).
+[`api_implementations/iri/implementations/`](../src/amscjobmanager/api_implementations/iri/implementations/).
 These defaults are loaded automatically, including in installed distributions.
 To configure another
 provider, supply its tag, `api_url`, `api_version`, credentials, and a cache
@@ -309,9 +309,9 @@ providers or submit jobs.
 To refresh a provider after setup:
 
 ```python
-from amscjobmanager import iri_api
+from amscjobmanager.api_implementations import iri
 
-definition = iri_api.discoverImplementation("my_provider", refresh=True)
+definition = iri.discoverImplementation("my_provider", refresh=True)
 ```
 
 Review changes to machine names, filesystem mounts, and configured sandboxes

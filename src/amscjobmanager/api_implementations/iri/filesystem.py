@@ -6,12 +6,13 @@ import json
 import pathlib
 import re
 import shutil
-from datetime import datetime, timezone
 from typing import List
 
-from .. import local_api
-from ..globals import checkSafePath
-from ..logging import wfapiLog
+from ... import local_api
+from ..local import withLocalFallback
+from ...globals import checkSafePath
+from ...logging import wfapiLog
+from ...utils import parseStatOutput
 from .config import IRI_IMPLEMENTATIONS, getImplementationAPIVersion
 from .state import getMachineImplementation, requireGlobusFallback
 from .rest import get, post, put, submitTask
@@ -114,6 +115,7 @@ def _require_filesystem_operation(machine: str, operation: str) -> None:
 
 
 
+@withLocalFallback
 def remoteLs(machine: str, path: str)-> List[str]:
     """
     Query the contents of a path on a given machine
@@ -130,9 +132,6 @@ def remoteLs(machine: str, path: str)-> List[str]:
     """
     machine = machine.lower()
     wfapiLog(f"Listing contents of directory {machine}:{path}")
-    if machine == "local":
-        return local_api.localLs(path)
-
     _require_filesystem_operation(machine, "remoteLs")
     if getFilesystemOperationHandling(machine, "remoteLs") == "globus":
         return remoteLsGlobus(machine, path)
@@ -158,6 +157,7 @@ def remoteLs(machine: str, path: str)-> List[str]:
 
 
 
+@withLocalFallback
 def remoteChmod(machine: str, path : str, mode : str, allow_unsafe = False):
     """Change path permissions on machine, returning None on success.
 
@@ -167,9 +167,6 @@ def remoteChmod(machine: str, path : str, mode : str, allow_unsafe = False):
     """
     machine = machine.lower()
     wfapiLog(f"Changing permissions of file {machine}:{path} to {mode}")
-    if machine == "local":
-        return local_api.localChmod(path, mode, allow_unsafe=allow_unsafe)
-
     _require_filesystem_operation(machine, "remoteChmod")
     
     if not allow_unsafe and not checkSafePath(machine, path):
@@ -194,6 +191,7 @@ def remoteChmod(machine: str, path : str, mode : str, allow_unsafe = False):
 
 
     
+@withLocalFallback
 def remoteMkdir(machine: str, path: str, create_parents = True, allow_unsafe = False):
     """
     Create a directory on the remote machine. This is an unsafe action as it is not confined to the sandbox directory, and thus should not be exposed as a tool without safeguards
@@ -201,9 +199,6 @@ def remoteMkdir(machine: str, path: str, create_parents = True, allow_unsafe = F
            allow_unsafe - Allow uploading to directories other than within the sandbox
     """
     machine = machine.lower()
-    if machine == "local":
-        return local_api.localMkdir(path, create_parents, allow_unsafe)
-
     _require_filesystem_operation(machine, "remoteMkdir")
     if getFilesystemOperationHandling(machine, "remoteMkdir") == "globus":
         return remoteMkdirGlobus(machine, path, create_parents, allow_unsafe)
@@ -233,6 +228,7 @@ def remoteMkdir(machine: str, path: str, create_parents = True, allow_unsafe = F
         raise Exception(f"Directory creation failed, response: {json.dumps(j, indent=2)}")
 
 
+@withLocalFallback
 def pathStat(machine: str, remote_path: str, dereference=True, *, raw=False) -> dict | str:
     """Inspect path metadata locally or through the configured IRI/Globus backend.
 
@@ -250,54 +246,33 @@ def pathStat(machine: str, remote_path: str, dereference=True, *, raw=False) -> 
     machine = machine.lower()
     if "~" in remote_path:
         raise ValueError("Paths containing '~' are not supported; use an explicit path")
-    if machine == "local":
-        output = local_api.localPathStat(remote_path, dereference=dereference)
-    else:
-        _require_filesystem_operation(machine, "pathStat")
-        if getFilesystemOperationHandling(machine, "pathStat") == "globus":
-            if raw:
-                raise NotImplementedError("Raw stat output is unavailable through Globus")
-            return pathStatGlobus(machine, remote_path, dereference=dereference)
-        if not pathlib.Path(remote_path).is_absolute():
-            raise ValueError("Path must be absolute")
-        rid = getResourceID(machine, rtype="storage", path=remote_path)
+    _require_filesystem_operation(machine, "pathStat")
+    if getFilesystemOperationHandling(machine, "pathStat") == "globus":
+        if raw:
+            raise NotImplementedError("Raw stat output is unavailable through Globus")
+        return pathStatGlobus(machine, remote_path, dereference=dereference)
+    if not pathlib.Path(remote_path).is_absolute():
+        raise ValueError("Path must be absolute")
+    rid = getResourceID(machine, rtype="storage", path=remote_path)
 
-        def submit_stat_task() -> str:
-            response = get(
-                machine, f"filesystem/stat/{rid}",
-                params={"path": remote_path, "dereference": dereference},
-            )
-            return response["task_id"]
+    def submit_stat_task() -> str:
+        response = get(
+            machine, f"filesystem/stat/{rid}",
+            params={"path": remote_path, "dereference": dereference},
+        )
+        return response["task_id"]
 
-        task = submitTask(machine, submit_stat_task)
-        if task["status"] != "completed":
-            raise RuntimeError(f"Stat failed: {json.dumps(task, indent=2)}")
-        output = task["result"]["output"]
+    task = submitTask(machine, submit_stat_task)
+    if task["status"] != "completed":
+        raise RuntimeError(f"Stat failed: {json.dumps(task, indent=2)}")
+    output = task["result"]["output"]
     if raw:
         return output
 
-    # Extract only metadata also available through Globus; keep native output
-    # available explicitly rather than inventing fields absent from either API.
-    size = re.search(r"Size:\s*(\d+).*?IO Block:\s*\d+\s+([^\n]+)", output, re.IGNORECASE)
-    mode = re.search(r"Access:\s*\(([0-7]+)/", output)
-    owners = re.search(r"Uid:\s*\(\s*\d+/\s*([^)]*)\)\s+Gid:\s*\(\s*\d+/\s*([^)]*)\)", output)
-    modified = re.search(r"^Modify:\s*(.+)$", output, re.MULTILINE)
-    if not all((size, mode, owners, modified)):
-        raise ValueError("Unrecognized native stat output; use raw=True to inspect it")
-    kind = size[2].strip()
-    kinds = {"directory": "dir", "regular file": "file", "regular empty file": "file",
-             "symbolic link": "link", "character special file": "chr",
-             "block special file": "blk", "fifo": "pipe", "socket": "other"}
-    return {
-        "type": kinds.get(kind, "other"),
-        "size": int(size[1]),
-        "permissions": mode[1].zfill(4),
-        "user": owners[1].strip(),
-        "group": owners[2].strip(),
-        "last_modified": datetime.fromisoformat(modified[1].strip()).astimezone(timezone.utc).isoformat(),
-    }
+    return parseStatOutput(output)
 
 
+@withLocalFallback
 def pathType(machine: str, remote_path: str)->str:
     """
     Run 'file' on the provided path, identifying whether a file or directory
@@ -306,9 +281,6 @@ def pathType(machine: str, remote_path: str)->str:
        remote_path - The absolute path on the remote machine
     """
     machine = machine.lower()    
-
-    if machine == "local":
-        return local_api.localPathType(remote_path)
 
     _require_filesystem_operation(machine, "pathType")
     if getFilesystemOperationHandling(machine, "pathType") == "globus":
@@ -333,6 +305,7 @@ def pathType(machine: str, remote_path: str)->str:
     
 
 
+@withLocalFallback
 def uploadBytes(machine: str, remote_path: str, content: io.BytesIO, allow_unsafe = False):
     """
     Upload file contents as bytes to a remote path (max 5242880 Bytes)
@@ -343,9 +316,6 @@ def uploadBytes(machine: str, remote_path: str, content: io.BytesIO, allow_unsaf
        allow_unsafe - Allow uploading to directories other than within the sandbox
     """
     machine = machine.lower()
-    if machine == "local":
-        return local_api.writeBytes(remote_path, content, allow_unsafe)
-
     wfapiLog(f"Uploading binary data to {machine}:{remote_path}")
     
     if not allow_unsafe and not checkSafePath(machine, remote_path):
@@ -386,6 +356,7 @@ def uploadBytes(machine: str, remote_path: str, content: io.BytesIO, allow_unsaf
         raise Exception(f"Upload failed, status: {j["status"]},  response: {json.dumps(j,indent=2)}")        
 
 
+@withLocalFallback
 def downloadFileContents(machine: str, remote_path: str)->str:
     """
     Download a (small) remote file. Returns the file contents as a string (base64 or plaintext encoded, depending on the file)
@@ -400,17 +371,6 @@ def downloadFileContents(machine: str, remote_path: str)->str:
     if "~" in remote_path:
         raise ValueError("Paths containing '~' are not supported; use an explicit path")
     machine = machine.lower()
-
-    if machine == "local":
-        local_path = local_api.getAbsoluteLocalPath(remote_path)
-        contents = local_api.readFileBinary(local_path)
-        file_description = local_api.localPathType(local_path).lower()
-        if "text" in file_description or "empty" in file_description:
-            try:
-                return contents.decode("utf-8")
-            except UnicodeDecodeError:
-                pass
-        return base64.b64encode(contents).decode("ascii")
 
     _require_filesystem_operation(machine, "downloadFileContents")
 
@@ -447,6 +407,7 @@ def downloadFileContents(machine: str, remote_path: str)->str:
     else:
         raise Exception(f"Download failed, response: { json.dumps(j,indent=2)}")        
 
+@withLocalFallback
 def downloadFile(machine: str, local_path_out: str, remote_path_in: str, *,
                  allow_unsafe=False)->str:
     """Download a source file to a local filename or existing directory.
@@ -455,11 +416,9 @@ def downloadFile(machine: str, local_path_out: str, remote_path_in: str, *,
     or copying data, unless allow_unsafe=True. A Globus fallback also permits
     its configured staging directory. Return the final local filename.
     """
-    from ..api_general import isDirectory
+    from ...api_general import isDirectory
 
-    if machine.lower() != "local" and getFilesystemOperationHandling(
-        machine, "downloadFile"
-    ) == "globus":
+    if getFilesystemOperationHandling(machine, "downloadFile") == "globus":
         requireGlobusFallback(machine, "downloadFile")
         return downloadFileGlobus(
             machine, local_path_out, remote_path_in, allow_unsafe=allow_unsafe
@@ -474,20 +433,16 @@ def downloadFile(machine: str, local_path_out: str, remote_path_in: str, *,
     if not allow_unsafe and not checkSafePath("local", local_path_out):
         raise ValueError("Local download destination is outside the sandbox directories and /tmp")
 
-    if machine.lower() == "local":
-        wfapiLog(f"Copying local file {remote_path_in} to {local_path_out}")    
-        local_api.localCopyFile(local_path_out, remote_path_in, allow_unsafe=allow_unsafe)
+    content = downloadFileContents(machine, remote_path_in)
+    #Need to manually identify whether it is text or base64-binary encoded
+    if re.match(r'^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{2}==)?$', content[:4096]):
+        wfapiLog(f"Writing *binary* file contents to {local_path_out}")
+        with open(local_path_out, 'wb') as f:
+            f.write(base64.b64decode(content))
     else:
-        content = downloadFileContents(machine, remote_path_in)
-        #Need to manually identify whether it is text or base64-binary encoded
-        if re.match(r'^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{2}==)?$', content[:4096]):
-            wfapiLog(f"Writing *binary* file contents to {local_path_out}")    
-            with open(local_path_out, 'wb') as f:
-                f.write(base64.b64decode(content))
-        else:
-            wfapiLog(f"Writing *plaintext* file contents to {local_path_out}")    
-            with open(local_path_out, 'w') as f:
-                f.write(content)
+        wfapiLog(f"Writing *plaintext* file contents to {local_path_out}")
+        with open(local_path_out, 'w') as f:
+            f.write(content)
     return local_path_out
 
 

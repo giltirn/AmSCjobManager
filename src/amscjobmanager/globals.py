@@ -133,7 +133,7 @@ def addSandboxDirs(dirs: Dict[str,str | List[str]], warn_unavailable=True, *,
                 raise ValueError("Sandbox paths containing '~' are not supported")
     configured_machines = None
     if api_impl == "IRI":
-        from .iri_api.resources import getKnownMachines
+        from .api_implementations.iri.resources import getKnownMachines
         configured_machines = set(getKnownMachines())
     with _sandbox_lock:
         if replace:

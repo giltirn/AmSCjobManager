@@ -32,7 +32,7 @@ def main(argv=None) -> int:
     parser.add_argument("--queue", default="debug", help="Aurora queue (default: debug)")
     args = parser.parse_args(argv)
 
-    from amscjobmanager import iri_api as api
+    from amscjobmanager.api_implementations import iri as api
     from amscjobmanager.manager_config import readManagerConfigFile
 
     # Use the normal configuration and sandbox checks, with an isolated run directory.

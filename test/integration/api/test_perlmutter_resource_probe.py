@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, call, patch
 
-from amscjobmanager.iri_api import compute
+from amscjobmanager.api_implementations.iri import compute
 from support import REPOSITORY_ROOT
 
 

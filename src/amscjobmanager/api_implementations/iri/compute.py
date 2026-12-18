@@ -10,10 +10,10 @@ import shlex
 import uuid
 from typing import Callable, List
 
-from .. import local_api
-from ..job_state import JobState, TERMINAL_JOB_STATES
-from ..globals import checkSafePath
-from ..logging import wfapiLog
+from ..local import withLocalFallback
+from ...job_state import JobState, TERMINAL_JOB_STATES
+from ...globals import checkSafePath
+from ...logging import wfapiLog
 from .config import IRI_IMPLEMENTATIONS
 from .resources import getResourceID
 from .rest import delete, get, post
@@ -96,8 +96,8 @@ def _prepareComputeJobArguments(submit: Callable[..., str]) -> Callable[..., str
     its public signature and documentation. Bind positional/keyword arguments
     and defaults, normalize machine, and deep-copy the other job parameters.
     A configured snippet can modify those parameters before the original call;
-    machine and allow_unsafe are not exposed for modification. Local targets
-    skip snippets. Preparation errors propagate before path checks or API work.
+    machine and allow_unsafe are not exposed for modification. Preparation
+    errors propagate before path checks or API work.
     """
     call_signature = signature(submit)
     job_parameters = tuple(name for name in call_signature.parameters if name not in {'machine', 'allow_unsafe'})
@@ -119,12 +119,11 @@ def _prepareComputeJobArguments(submit: Callable[..., str]) -> Callable[..., str
 
         # Machine policy runs once at the public entry point, before the
         # original function performs sandbox checks or contacts a provider.
-        if machine != 'local':
-            implementation = getMachineImplementation(machine)
-            specification = IRI_IMPLEMENTATIONS[implementation]['machines'][machine]
-            if snippet := specification.get('prepare_compute_arguments'):
-                code = compile(snippet, f'<{implementation}:{machine}:prepare_compute_arguments>', 'exec')
-                exec(code, {'machine': machine, 'job_args': job_args})
+        implementation = getMachineImplementation(machine)
+        specification = IRI_IMPLEMENTATIONS[implementation]['machines'][machine]
+        if snippet := specification.get('prepare_compute_arguments'):
+            code = compile(snippet, f'<{implementation}:{machine}:prepare_compute_arguments>', 'exec')
+            exec(code, {'machine': machine, 'job_args': job_args})
 
         # Only declared job parameters can be changed by the snippet; retain
         # the original sandbox-bypass control and normalized target machine.
@@ -136,6 +135,7 @@ def _prepareComputeJobArguments(submit: Callable[..., str]) -> Callable[..., str
     return _submitPrepared
 
 
+@withLocalFallback
 @_prepareComputeJobArguments
 def executeJob(machine: str, executable: str, arguments: List[str], nodes: int, ranks_per_node: int,
                gpus_per_rank: int, time: str, queue: str, account: str,
@@ -159,16 +159,6 @@ def executeJob(machine: str, executable: str, arguments: List[str], nodes: int, 
     """
     if "~" in job_run_dir or "~" in executable:
         raise ValueError("Paths containing '~' are not supported; use an explicit path")
-    if machine == "local":
-        if type(nodes) is not int or nodes != 1:
-            raise ValueError("Local execution requires nodes=1")
-        if type(ranks_per_node) is not int or ranks_per_node < 1:
-            raise ValueError("Local ranks_per_node must be a positive integer")
-        return local_api.executeJob(
-            executable, arguments, job_run_dir, allow_unsafe=allow_unsafe, name=name,
-            ranks=ranks_per_node,
-            pre_launch=pre_launch, post_launch=post_launch,
-        )
 
     wfapiLog(
         f"Executing job on machine {machine} with nodes:{nodes}, "
@@ -260,6 +250,7 @@ def executeJob(machine: str, executable: str, arguments: List[str], nodes: int, 
     )
 
 
+@withLocalFallback
 @_prepareComputeJobArguments
 def executeBatchJobCompat(machine: str, script_body: str,
                     nodes : int, ranks_per_node : int, gpus_per_rank : int,
@@ -298,10 +289,6 @@ def _submitPreparedBatchJob(machine: str, script_body: str,
     """
     if "~" in job_run_dir:
         raise ValueError("Paths containing '~' are not supported; use an explicit path")
-    if machine == "local":
-        return local_api.executeJobScript(
-            script_body, job_run_dir, allow_unsafe, name=name
-        )
 
     wfapiLog(f"Executing batch job on machine {machine} with nodes:{nodes}, ranks/node:{ranks_per_node}, gpus/rank:{gpus_per_rank}, time:{time}, queue:{queue}, account:{account}")
     
@@ -370,6 +357,7 @@ def _submitPreparedBatchJob(machine: str, script_body: str,
     else:        
         raise Exception(f"Job submission failed, status: {status}, reason: { json.dumps(j,indent=2)}")
     
+@withLocalFallback
 def getJobState(machine: str, jobid: str) -> JobState:
     """Return state and available terminal process details for provider jobid (str).
 
@@ -378,8 +366,6 @@ def getJobState(machine: str, jobid: str) -> JobState:
     seconds or, for local jobs, the time the worker observed process termination.
     """
     machine = machine.lower()
-    if machine == "local":
-        return local_api.getJobState(jobid)
 
     rid = getResourceID(machine, rtype="compute")
     status = get(machine, f"compute/status/{rid}/{jobid}", params={"historical": True})['status']
@@ -397,11 +383,10 @@ def getJobState(machine: str, jobid: str) -> JobState:
     return result
 
 
+@withLocalFallback
 def findJobByName(machine: str, name: str) -> str | None:
     """Return the remote job ID with an exact JobSpec name, if present."""
     machine = machine.lower()
-    if machine == "local":
-        return local_api.findJobByName(name)
 
     rid = getResourceID(machine, rtype="compute")
     offset = 0
@@ -422,13 +407,12 @@ def findJobByName(machine: str, name: str) -> str | None:
         offset += limit
     
     
+@withLocalFallback
 def cancelJob(machine: str, jobid: str):
     """Cancel a compute job; local jobs stop their subprocess group."""
     machine = machine.lower()
 
     wfapiLog(f"Canceling job {machine}:{jobid}")
-    if machine == "local":
-        return local_api.cancelJob(jobid)
     rid = getResourceID(machine, rtype="compute")
     j, status = delete(machine, f"compute/cancel/{rid}/{jobid}")
     if status != 204:

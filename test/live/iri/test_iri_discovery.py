@@ -25,8 +25,8 @@ import json
 from pathlib import Path
 import sys
 
-from amscjobmanager.iri_api.config import IRI_IMPLEMENTATIONS, MACHINE_IMPLEMENTATIONS
-from amscjobmanager.iri_api.discovery import discoverImplementation, loadCachedImplementation, loadCachedImplementations
+from amscjobmanager.api_implementations.iri.config import IRI_IMPLEMENTATIONS, MACHINE_IMPLEMENTATIONS
+from amscjobmanager.api_implementations.iri.discovery import discoverImplementation, loadCachedImplementation, loadCachedImplementations
 from amscjobmanager.manager_config import readManagerConfigFile
 
 

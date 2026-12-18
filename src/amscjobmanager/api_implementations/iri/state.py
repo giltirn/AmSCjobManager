@@ -9,10 +9,10 @@ from typing import TYPE_CHECKING, Union
 import httpx
 from .config import MACHINE_IMPLEMENTATIONS,IRI_IMPLEMENTATIONS
 from .discovery import configureImplementation, loadCachedImplementations
-from ..globals import addSandboxDirs
+from ...globals import addSandboxDirs
 
 if TYPE_CHECKING:
-    from ..manager_config_models import ManagerConfig
+    from ...manager_config_models import ManagerConfig
 
 tokens = { "iriapi_transfer_base" : None, "globus_transfer" : None }
 
@@ -279,7 +279,7 @@ def setupWorkflowAgent(iri_implementations: dict, iriapi_transfer_key_path: str 
            local jobs. None resets local execution to single-rank only.
     """    
     global _transfer_token_path, _configuration_cache_directory
-    from ..local_api import configureMPILauncher
+    from ...local_api import configureMPILauncher
 
     configureMPILauncher(local_mpi_launcher)
     _configuration_cache_directory = iri_config_cache_directory

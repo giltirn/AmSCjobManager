@@ -11,7 +11,7 @@ from unittest.mock import patch
 from pydantic import ValidationError
 
 from amscjobmanager import globals as manager_globals
-from amscjobmanager.iri_api import resources, state
+from amscjobmanager.api_implementations.iri import resources, state
 from amscjobmanager.manager_config import readManagerConfigFile
 from amscjobmanager.manager_config_models import ManagerConfig, IRIImplementationConfig
 

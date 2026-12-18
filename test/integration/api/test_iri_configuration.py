@@ -8,8 +8,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from amscjobmanager.iri_api import config, discovery, state
-from amscjobmanager.iri_api.configuration_models import ImplementationCache
+from amscjobmanager.api_implementations.iri import config, discovery, state
+from amscjobmanager.api_implementations.iri.configuration_models import ImplementationCache
 
 
 class IRIConfigurationTests(unittest.TestCase):
@@ -36,7 +36,7 @@ class IRIConfigurationTests(unittest.TestCase):
     def test_packaged_defaults_preserve_operational_settings(self):
         """Load packaged JSON with the shared schema and retain routing/auth fields."""
         for name in ("nersc", "alcf", "olcf"):
-            resource = files("amscjobmanager.iri_api").joinpath("implementations", f"{name}.json")
+            resource = files("amscjobmanager.api_implementations.iri").joinpath("implementations", f"{name}.json")
             definition = ImplementationCache.fromFile(resource).configuration.model_dump()
             self.assertEqual(config.IRI_IMPLEMENTATIONS[name], definition)
         nersc = config.IRI_IMPLEMENTATIONS["nersc"]

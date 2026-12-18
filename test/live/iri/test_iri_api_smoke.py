@@ -15,7 +15,7 @@ from pathlib import PurePosixPath
 import sys
 import uuid
 
-from amscjobmanager import iri_api
+from amscjobmanager.api_implementations import iri as iri_api
 from amscjobmanager.manager_config import readManagerConfigFile
 from amscjobmanager.manager_config_models import ManagerConfig
 

@@ -42,9 +42,15 @@ def localUsername() -> str:
     return result.stdout.strip()
 
 
-def localMkdir(path: str, create_parents = True, allow_unsafe = False):        
+def localMkdir(path: str, create_parents=True, allow_unsafe=False, *, machine: str = "local") -> int | None:
+    """Create path (str) on the manager host under the named machine's sandbox.
+
+    create_parents and allow_unsafe are booleans controlling parent creation
+    and sandbox bypass. machine (str) selects the sandbox. Return 1 if the
+    directory already exists or None after creating it.
+    """
     path = getAbsoluteLocalPath(path)
-    if not allow_unsafe and not checkSafePath("local", path):
+    if not allow_unsafe and not checkSafePath(machine, path, allow_tmp=machine.lower() == "local"):
         raise Exception("Path is not a subdirectory of the sandbox path")
 
     if os.path.isdir(path):
@@ -79,16 +85,17 @@ def localLs(path: str) -> list[str]:
     return sorted(str(child) for child in directory.iterdir())
 
 
-def localChmod(path: str, mode: str, allow_unsafe=False) -> None:
+def localChmod(path: str, mode: str, allow_unsafe=False, *, machine: str = "local") -> None:
     """Change a local path's permissions, returning None on success.
 
     path may be absolute or relative and symlinks are followed. mode is a chmod
     permission string, such as '700' or 'u+x'. Unless allow_unsafe is True, the
-    resolved target must be inside a configured local sandbox or /tmp. Invalid
+    resolved target must be inside the named machine's sandbox. machine (str)
+    defaults to 'local', which also permits /tmp. Invalid
     modes and filesystem failures raise subprocess exceptions.
     """
     path = getAbsoluteLocalPath(path)
-    if not allow_unsafe and not checkSafePath("local", path):
+    if not allow_unsafe and not checkSafePath(machine, path, allow_tmp=machine.lower() == "local"):
         raise ValueError("Path is not a subdirectory of the sandbox path")
     subprocess.run(["chmod", "--", mode, path], text=True, capture_output=True, check=True)
 
@@ -136,17 +143,19 @@ def localPathType(path: str):
         
     return result.stdout.strip()
 
-def writeBytes(path: str, content: io.BytesIO, allow_unsafe = False):
+def writeBytes(path: str, content: io.BytesIO, allow_unsafe = False, *, machine: str = "local"):
     """
     Write contents as bytes
     Args:
        path - The path to write to
        content - The file contents as binary
-       allow_unsafe - Allow copying to directories other than within the sandbox    
+       allow_unsafe - Allow writing to directories outside the sandbox
+       machine - Machine name (str) whose sandbox governs this local write
+    Return None after writing the bytes.
     """
     
     path = getAbsoluteLocalPath(path)
-    if not allow_unsafe and not checkSafePath("local", path):
+    if not allow_unsafe and not checkSafePath(machine, path, allow_tmp=machine.lower() == "local"):
         raise Exception("Path is not a subdirectory of the sandbox path")
 
     try:
@@ -155,12 +164,13 @@ def writeBytes(path: str, content: io.BytesIO, allow_unsafe = False):
     except Exception as e:
          raise Exception(f"File write to path {path} failed: {e}")
 
-def localCopyFile(path_to: str, path_from: str, allow_unsafe = False):
+def localCopyFile(path_to: str, path_from: str, allow_unsafe = False, *, machine: str = "local"):
     """Copy a local source file into a checked destination file or directory.
 
     Resolve directory destinations and symlinks before checking the final file.
-    Configured local sandboxes and /tmp are allowed unless allow_unsafe bypasses
-    the check. The source is not sandbox-restricted. Return None on success.
+    Check the sandbox of machine (str). The default 'local' also allows /tmp.
+    allow_unsafe (bool) bypasses the destination check. The source is not
+    sandbox-restricted. Return None on success.
     """
     from .api_general import isDirectory
 
@@ -172,7 +182,7 @@ def localCopyFile(path_to: str, path_from: str, allow_unsafe = False):
         destination /= source.name
     source = source.resolve()
     destination = destination.resolve()
-    if not allow_unsafe and not checkSafePath("local", destination):
+    if not allow_unsafe and not checkSafePath(machine, destination, allow_tmp=machine.lower() == "local"):
         raise Exception("Path is not a subdirectory of the sandbox path")
 
     if destination == source:
@@ -360,14 +370,15 @@ def executeJob(
     ranks: int = 1,
     pre_launch: str | None = None,
     post_launch: str | None = None,
+    machine: str = "local",
 ) -> str:
     """Start a local executable with optional Bash hooks; return its job ID.
 
     executable is a command name or path; arguments is its literal argument
     list, without shell expansion. job_run_dir is the initial working directory
     and location of the generated wrapper and combined output log. name is
-    optional metadata for job discovery. Unless allow_unsafe is True, generated
-    output paths must be inside a local sandbox or /tmp.
+    optional metadata for job discovery. machine (str) selects the sandbox for
+    generated output unless allow_unsafe is True. The default 'local' permits /tmp.
 
     pre_launch runs before the executable in the same shell, preserving exports
     and directory changes. A nonzero final pre-launch status stops the job.
@@ -406,7 +417,7 @@ fi
 {post_launch or ':'}
 )
 """
-    return _startLocalJob(script_body, job_run_dir, allow_unsafe=allow_unsafe, name=name)
+    return _startLocalJob(script_body, job_run_dir, allow_unsafe=allow_unsafe, name=name, machine=machine)
 
 
 def executeJobScript(
@@ -414,20 +425,23 @@ def executeJobScript(
     job_run_dir: str,
     allow_unsafe=False,
     name: str | None = None,
+    *,
+    machine: str = "local",
 ) -> str:
     """
     Start a local job asynchronously and return its job ID as a string.
     script_body: The content of the batch script. If you are executing an existing script, use "source /path/to/script"    
     job_run_dir: Existing directory containing the generated wrapper and log.
     name: Optional job name recorded with the local job metadata.
-    allow_unsafe: Bypass local output path checks; otherwise the run directory,
-        wrapper and log must resolve within a local sandbox or /tmp.
+    allow_unsafe: Bypass local output path checks.
+    machine: Sandbox name (str) for the run directory, wrapper and log.
+        The default 'local' also permits /tmp.
 
     A worker thread waits for a Bash subprocess in its own process group.
     Runtime handles are kept in memory for cancelJob; they do not survive a
     restart. Execution errors mark the job failed and release its handles.
     """
-    return _startLocalJob(script_body, job_run_dir, allow_unsafe=allow_unsafe, name=name)
+    return _startLocalJob(script_body, job_run_dir, allow_unsafe=allow_unsafe, name=name, machine=machine)
 
 
 def _startLocalJob(
@@ -435,12 +449,15 @@ def _startLocalJob(
     job_run_dir: str,
     allow_unsafe=False,
     name: str | None = None,
+    *,
+    machine: str = "local",
 ) -> str:
     """Check outputs and start a cancelable local Bash job; return its ID.
 
     script_body is the complete wrapper source. job_run_dir receives
     exec_wrap.sh and run.<jobid>.log. allow_unsafe bypasses output sandbox
-    membership checks, and name is recorded for discovery. Shared by executable
+    membership checks, machine (str) selects the sandbox, and name is recorded
+    for discovery. Shared by executable
     and arbitrary-script submissions: creates the job record, registers the
     worker and subprocess, records completion/failure, and releases handles.
     The worker owns completion, failure, and cancellation, waking immediately
@@ -452,15 +469,16 @@ def _startLocalJob(
 
     job_run_dir = getAbsoluteLocalPath(job_run_dir)
     wrapper_path = Path(job_run_dir) / "exec_wrap.sh"
+    allow_tmp = machine.lower() == "local"
     # Reject unsafe outputs before recording a job or starting its worker.
     if not allow_unsafe and (
-        not checkSafePath("local", job_run_dir)
-        or not checkSafePath("local", wrapper_path)
+        not checkSafePath(machine, job_run_dir, allow_tmp=allow_tmp)
+        or not checkSafePath(machine, wrapper_path, allow_tmp=allow_tmp)
     ):
         raise ValueError("Local job output is not below a sandbox directory or /tmp")
     jobid = subprocess.run(["cat", "/proc/sys/kernel/random/uuid"], capture_output=True, text=True).stdout.strip()
     logfile = Path(job_run_dir) / f"run.{jobid}.log"
-    if not allow_unsafe and not checkSafePath("local", logfile):
+    if not allow_unsafe and not checkSafePath(machine, logfile, allow_tmp=allow_tmp):
         raise ValueError("Local job log is not below a sandbox directory or /tmp")
     with statusMan() as m:
         m.enqueueJob(jobid, name=name)

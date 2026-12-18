@@ -2,8 +2,8 @@
 
 [Documentation home](../README.md#documentation)
 
-Use `from amscjobmanager import api_general as api` for the selected IRI/SPOOF
-implementation. The top-level package exports `WorkflowManager`, `WorkflowData`, and
+Use `from amscjobmanager import api_general as api` for machine-based dispatch.
+The top-level package exports `WorkflowManager`, `WorkflowData`, and
 `ActionStatus`. The interfaces below describe the current Python API; provider
 support and sandbox enforcement are detailed in the linked guides.
 
@@ -162,12 +162,13 @@ signal. See [workflows](workflows.md) for parameter meanings.
 | `api.getUsername(machine=None, *, implementation=None)` | Username; exactly one target is required. `machine="local"` runs `whoami`; remote IRI needs API v2. |
 | `api.listSpecialGlobusEndpoints()` | Configured endpoint tags. |
 
-The IRI-specific API additionally exports `getResources(...)`,
+Import `iri` from `amscjobmanager.api_implementations` for provider-specific
+operations. It exports `getResources(...)`,
 `getResource(resource_id, *, machine=None, implementation=None)`,
 `getResourceID(machine, rtype="compute", path=None)`, `getMountedFilesystems(machine)`,
 and `getStorageResourcePaths(machine)`. See their source in
-[`resources.py`](../src/amscjobmanager/iri_api/resources.py) and
-[`filesystem.py`](../src/amscjobmanager/iri_api/filesystem.py) for filter and
+[`resources.py`](../src/amscjobmanager/api_implementations/iri/resources.py) and
+[`filesystem.py`](../src/amscjobmanager/api_implementations/iri/filesystem.py) for filter and
 provider/version constraints. They are not a uniform SPOOF interface.
 
 ## Filesystem operations

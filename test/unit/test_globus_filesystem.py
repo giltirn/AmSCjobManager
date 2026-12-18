@@ -7,7 +7,7 @@ import globus_sdk
 import requests
 
 from amscjobmanager import api_general, globals as manager_globals
-from amscjobmanager.iri_api import filesystem, globus, state
+from amscjobmanager.api_implementations.iri import filesystem, globus, state
 
 
 class GlobusFilesystemTests(unittest.TestCase):

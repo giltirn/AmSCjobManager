@@ -94,7 +94,7 @@ class GlobusDataTransfers(AsyncActionManager):
         for endpoint, path, path_type in ((action.source_endpoint, action.source_path, action.source_path_type),
                                           (action.dest_endpoint, action.dest_path, action.dest_path_type)):
             if api_impl == 'IRI':
-                from .iri_api.globus import _resolve_transfer_path
+                from .api_implementations.iri.globus import _resolve_transfer_path
                 path = replaceWorkflowIdSubstring(path, workflow_id)
                 endpoint, _ = _resolve_transfer_path(endpoint, path, path_type)
             endpoints.add(endpoint.lower())

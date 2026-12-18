@@ -7,7 +7,7 @@ from pathlib import PurePosixPath
 import time
 from uuid import uuid4
 
-from amscjobmanager import iri_api
+from amscjobmanager.api_implementations import iri as iri_api
 from amscjobmanager.job_state import TERMINAL_JOB_STATES
 from amscjobmanager.manager_config import readManagerConfigFile
 

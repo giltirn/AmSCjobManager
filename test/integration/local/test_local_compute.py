@@ -12,7 +12,7 @@ from pydantic import ValidationError
 
 from amscjobmanager import ActionStatus, WorkflowData, api_general as api, globals as manager_globals, local_api
 from amscjobmanager.compute_actions import ExecuteJobComputeAction
-from amscjobmanager.iri_api import compute, state
+from amscjobmanager.api_implementations.iri import compute, state
 from amscjobmanager.manager_config_models import ManagerConfig
 from amscjobmanager.server.functions import FunctionRegistry
 
@@ -325,7 +325,8 @@ raise SystemExit(0 if all(status == 0 for status in statuses) else 1)
         self.assertEqual(local_api.getJobState(jobid)["state"], "canceled")
         self.assertFalse((directory / "post-ran").exists())
 
-    def test_iri_dispatch_passes_structured_execution_to_local_api(self):
+    def test_general_dispatch_passes_structured_execution_to_local_api(self):
+        """Route a case-insensitive local target to the local structured job launcher."""
         with patch.object(local_api, "executeJob", return_value="local-id") as submit, \
              patch.object(local_api, "executeJobScript") as script:
             result = api.executeJob(
@@ -338,7 +339,7 @@ raise SystemExit(0 if all(status == 0 for status in statuses) else 1)
             submit.assert_called_once_with(
                 "/bin/echo", ["a b"], str(self.directory), allow_unsafe=True,
                 name="job-name", pre_launch="echo pre", post_launch="echo post",
-                ranks=4,
+                ranks=4, machine="local",
             )
             script.assert_not_called()
 

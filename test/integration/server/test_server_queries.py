@@ -17,7 +17,7 @@ from amscjobmanager import logging as manager_logging
 from amscjobmanager.action_manager import ActionStatus
 from amscjobmanager.api_actions import APIAction, WriteFile
 from amscjobmanager.database import DatabaseClosed
-from amscjobmanager.iri_api import auth
+from amscjobmanager.api_implementations.iri import auth
 from amscjobmanager.manager import WorkflowManager
 from amscjobmanager.user_queries import QueryResponseError, UserQueryQueue
 from amscjobmanager.server.runtime import ServerRuntime

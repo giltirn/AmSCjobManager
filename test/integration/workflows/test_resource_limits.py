@@ -12,7 +12,7 @@ from amscjobmanager.api_actions import APIAction
 from amscjobmanager.compute_action_manager import ComputeActionFilter
 from amscjobmanager.compute_actions import ExecuteJobComputeAction
 from amscjobmanager.globus_transfer_action import GlobusTransfer
-from amscjobmanager.iri_api.globus import special_globus_endpoints
+from amscjobmanager.api_implementations.iri.globus import special_globus_endpoints
 from amscjobmanager.manager_config_models import ManagerConfig, ResourceLimits
 from amscjobmanager.workflow_data import WorkflowData
 from support.action_manager_helpers import DirectComputeActions, DirectGlobusActions

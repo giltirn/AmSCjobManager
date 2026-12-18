@@ -1,6 +1,7 @@
 """Exercise local filesystem API dispatch without remote credentials or services."""
 
 import base64
+import io
 from pathlib import Path
 import stat
 import subprocess
@@ -9,7 +10,8 @@ import unittest
 from unittest.mock import patch
 
 from amscjobmanager import api_general as api, globals as manager_globals, local_api
-from amscjobmanager.iri_api import filesystem
+from amscjobmanager.api_implementations import local, spoof
+from amscjobmanager.api_implementations.iri import filesystem
 
 
 class LocalFilesystemTests(unittest.TestCase):
@@ -37,6 +39,32 @@ class LocalFilesystemTests(unittest.TestCase):
         with self.assertRaises(NotADirectoryError):
             api.remoteLs("local", str(self.directory / "a file.txt"))
 
+    def test_registered_machine_uses_its_own_backend_and_sandbox(self):
+        """Route named local and SPOOF targets while keeping the IRI default available."""
+        sandbox = self.directory / "sandbox"
+        sandbox.mkdir()
+        target = sandbox / "data"
+        outside = self.directory / "outside"
+        permissions = {
+            "fixture": [manager_globals.SandboxDirectory(str(sandbox), validated=True)],
+        }
+        with patch.dict(api._machine_backends, {"fixture": local, "simulated": spoof}), \
+             patch.object(manager_globals, "remote_workdir", permissions), \
+             patch.object(api._default_backend, "getMachineQueues", return_value=[("remote", "IRI queue")]) as queues:
+            api.uploadBytes("FIXTURE", str(target), io.BytesIO(b"payload"))
+            self.assertEqual(target.read_bytes(), b"payload")
+            with self.assertRaisesRegex(Exception, "sandbox"):
+                api.uploadBytes("fixture", str(outside), io.BytesIO(b"denied"))
+            with self.assertRaisesRegex(ValueError, "sandbox"):
+                api.executeBatchJobCompat("fixture", "true", 1, 1, 0, "60", "", "", str(self.directory))
+            self.assertFalse(outside.exists())
+
+            self.assertEqual(api.getMachineQueues("fixture"), [])
+            self.assertEqual(api.getMachineQueues("simulated")[0][0], "debug")
+            queues.assert_not_called()
+            self.assertEqual(api.getMachineQueues("PERLMUTTER"), [("remote", "IRI queue")])
+            queues.assert_called_once_with("perlmutter")
+
     def test_chmod_applies_numeric_and_symbolic_permissions(self):
         target = self.directory / "file"
         target.touch()
@@ -58,7 +86,7 @@ class LocalFilesystemTests(unittest.TestCase):
         # Disable /tmp's built-in exemption to exercise a real sandbox escape.
         with patch.object(manager_globals, "remote_workdir", {
                 "local": [manager_globals.SandboxDirectory(str(sandbox), validated=True)]}), \
-             patch.object(local_api, "checkSafePath", side_effect=lambda machine, path:
+             patch.object(local_api, "checkSafePath", side_effect=lambda machine, path, **options:
                           manager_globals.checkSafePath(machine, path, allow_tmp=False)):
             with self.assertRaisesRegex(ValueError, "sandbox"):
                 api.remoteChmod("local", str(link), "700")

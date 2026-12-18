@@ -5,8 +5,8 @@ import pathlib
 from typing import List, Optional, Tuple
 from urllib.parse import quote
 
-from ..logging import wfapiLog
-from .. import local_api
+from ...logging import wfapiLog
+from ..local import withLocalFallback
 from .config import IRI_IMPLEMENTATIONS, getImplementationAPIVersion
 from .rest import get
 from .state import (
@@ -90,6 +90,7 @@ def getResource(
     )
 
 
+@withLocalFallback
 def getUsername(machine: str | None = None, *, implementation: str | None = None) -> str:
     """Return the authenticated caller's username for a machine or implementation.
 
@@ -98,10 +99,6 @@ def getUsername(machine: str | None = None, *, implementation: str | None = None
     machine='local' runs local whoami without IRI setup or authentication;
     an implementation cannot also be specified for the local machine.
     """
-    if machine is not None and machine.lower() == "local":
-        if implementation is not None:
-            raise ValueError("Cannot specify an IRI implementation for machine='local'")
-        return local_api.localUsername()
     implementation = resolveImplementation(machine=machine, implementation=implementation)
     if getImplementationAPIVersion(implementation) != 2:
         raise NotImplementedError(f"getUsername requires IRI API v2; {implementation!r} uses API v1")
@@ -142,6 +139,7 @@ def getKnownMachines():
         for machine in IRI_IMPLEMENTATIONS[implementation]["machines"]
     ] + ["local"]
 
+@withLocalFallback
 def getMachineQueues(machine: str) -> List[Tuple[str, str]]:
     """Return configured queue names and descriptions for a case-insensitive machine.
 
@@ -149,14 +147,13 @@ def getMachineQueues(machine: str) -> List[Tuple[str, str]]:
     empty list for 'local'. No provider calls occur.
     """
     machine = machine.lower()
-    if machine == 'local':
-        return []
     implementation = getMachineImplementation(machine)
     machine_specification = IRI_IMPLEMENTATIONS[implementation]["machines"][machine]
     return machine_specification["queues"]
 
 
 
+@withLocalFallback
 def getUserAccountProjects(machine: str | None = None, *, implementation: str | None = None) -> list[str]:
     """Return configured account names supplemented by available project discovery.
 
@@ -168,10 +165,6 @@ def getUserAccountProjects(machine: str | None = None, *, implementation: str | 
     accounts configuration. Names are returned unchanged; Perlmutter's GPU
     account suffix is applied only when preparing compute submissions.
     """
-    if machine is not None and machine.lower() == 'local':
-        if implementation is not None:
-            raise ValueError("Cannot specify an IRI implementation for machine='local'")
-        return []
     implementation = resolveImplementation(machine=machine, implementation=implementation)
     discovery_supported = IRI_IMPLEMENTATIONS[implementation].get("supports_account_discovery", True)
     discovery_error = None
@@ -351,6 +344,7 @@ def getResourceID(machine, rtype="compute", path: Optional[str] = None):
     return resource[resource_name]
 
 
+@withLocalFallback
 def queryMachineStatus(machine: str, rtype="compute")-> bool:
     """
     Query the status of a machine
@@ -361,8 +355,6 @@ def queryMachineStatus(machine: str, rtype="compute")-> bool:
        A bool indicating whether the machine up (True) or down (False)
     """
     machine = machine.lower()
-    if machine == "local":
-        return True
     rid = getResourceID(machine, rtype)
     j = getResource(rid, machine=machine)
     wfapiLog(f"Query status of machine {machine} returned {j['current_status']}")

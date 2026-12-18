@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import mock_open, patch
 
 from amscjobmanager import globals as manager_globals, local_api
-from amscjobmanager.iri_api import filesystem
+from amscjobmanager.api_implementations.iri import filesystem
 
 
 class LocalWriteSandboxTests(unittest.TestCase):

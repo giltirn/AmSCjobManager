@@ -12,7 +12,7 @@
 | `actions_base.py`, `compute_actions.py`, `globus_transfer_action.py` | Action descriptions and API wrappers |
 | `api_general.py` | Implementation selection and shared convenience API |
 | `globals.py` | Registered sandboxes and path policy |
-| `iri_api/` | Provider definitions, discovery, authentication, resource/filesystem/compute/transfer requests |
+| `api_implementations/iri/` | Provider definitions, discovery, authentication, resource/filesystem/compute/transfer requests |
 | `local_api.py`, `spoof_api.py` | Local execution and simulated service behavior |
 | `manager_config_models.py`, `manager_config.py` | Configuration schema and setup |
 | `examples/` | Runnable usage examples |

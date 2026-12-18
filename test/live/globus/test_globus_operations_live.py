@@ -84,7 +84,7 @@ def main(argv=None) -> int:
     if not (0 < args.timeout < float("inf")) or not (0 < args.poll_interval < float("inf")):
         parser.error("--timeout and --poll-interval must be finite positive numbers")
 
-    from amscjobmanager import iri_api as api
+    from amscjobmanager.api_implementations import iri as api
     from amscjobmanager.manager_config import readManagerConfigFile
 
     config = readManagerConfigFile(args.config)

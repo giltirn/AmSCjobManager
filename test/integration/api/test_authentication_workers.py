@@ -16,7 +16,7 @@ import unittest
 from unittest.mock import Mock, call, patch
 
 from amscjobmanager import logging as manager_logging
-from amscjobmanager.iri_api import auth, state
+from amscjobmanager.api_implementations.iri import auth, state
 from amscjobmanager.workers import Workers
 
 

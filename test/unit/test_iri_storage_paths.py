@@ -4,8 +4,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from amscjobmanager import iri_api
-from amscjobmanager.iri_api import resources
+from amscjobmanager.api_implementations import iri as iri_api
+from amscjobmanager.api_implementations.iri import resources
 
 
 class IRIStoragePathTests(unittest.TestCase):

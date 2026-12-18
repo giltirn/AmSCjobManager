@@ -11,10 +11,10 @@ from typing import Literal
 
 import globus_sdk
 
-from .. import globals as manager_globals
-from ..globals import checkSafePath
-from ..local_api import getAbsoluteLocalPath
-from ..logging import wfapiLog
+from ... import globals as manager_globals
+from ...globals import checkSafePath
+from ...local_api import getAbsoluteLocalPath
+from ...logging import wfapiLog
 from .config import MACHINE_IMPLEMENTATIONS, TRANSFER_API_BASE
 from .filesystem import getMountedFilesystems, getUnmountedFilesystemError
 from .state import (
@@ -387,7 +387,7 @@ def downloadFileGlobus(machine: str, local_filesystem_path: str, remote_path: st
     overlapping namespaces. Staging and renaming are automatic. Returns the
     local file path.
     """
-    from ..api_general import isDirectory
+    from ...api_general import isDirectory
 
     staging = getPersonalStagingConfiguration()
     output_filesystem_path = Path(getAbsoluteLocalPath(local_filesystem_path))

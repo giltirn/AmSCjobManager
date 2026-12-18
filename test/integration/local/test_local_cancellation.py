@@ -17,7 +17,7 @@ from support.action_manager_helpers import startWorkflows
 from support.action_manager_helpers import DirectComputeActions, advanceWorkers
 from amscjobmanager.action_manager import ActionStatus
 from amscjobmanager.compute_actions import ExecuteBatchScriptComputeAction
-from amscjobmanager.iri_api import compute
+from amscjobmanager.api_implementations.iri import compute
 from amscjobmanager.workflow_data import WorkflowData
 
 

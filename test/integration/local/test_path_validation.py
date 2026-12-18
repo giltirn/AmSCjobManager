@@ -10,7 +10,7 @@ from unittest.mock import patch
 from pydantic import ValidationError
 
 from amscjobmanager import api_general, globals as manager_globals, local_api
-from amscjobmanager.iri_api import auth, compute, discovery, filesystem, globus, resources, state
+from amscjobmanager.api_implementations.iri import auth, compute, discovery, filesystem, globus, resources, state
 from amscjobmanager.workflow_data import WorkflowData
 from amscjobmanager.manager_config import readManagerConfigFile
 from amscjobmanager.manager_config_models import ManagerConfig

@@ -5,8 +5,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from amscjobmanager import iri_api, spoof_api
-from amscjobmanager.iri_api import state
+from amscjobmanager import spoof_api
+from amscjobmanager.api_implementations import iri as iri_api
+from amscjobmanager.api_implementations.iri import state
 from amscjobmanager.manager_config_models import ManagerConfig
 
 
@@ -36,7 +37,7 @@ class IRIPublicAPITests(unittest.TestCase):
 
     def test_star_import_exposes_only_the_declared_public_api(self):
         namespace = {}
-        exec("from amscjobmanager.iri_api import *", namespace)
+        exec("from amscjobmanager.api_implementations.iri import *", namespace)
         self.assertEqual(set(namespace) - {"__builtins__"}, set(iri_api.__all__))
         for name in ("json", "Path", "httpx", "tokens", "iri_compute_clients",
                      "setupImplementationClient", "setupIRIapiCompute",

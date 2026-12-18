@@ -15,12 +15,12 @@ from globus_sdk.exc import GlobusAPIError
 from globus_sdk.scopes import TransferScopes
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from ..logging import wfapiLog, wfapiUserQuery
+from ...logging import wfapiLog, wfapiUserQuery
 from .config import IRI_IMPLEMENTATIONS
 from .state import IRIComputeClient, getConfiguredImplementations, tokens
 from .state import special_globus_endpoints
 from .filesystem import getMountedFilesystems
-from ..workers import Workers, WorkerInterrupted, checkForThreadCurrentWorkerInterruption
+from ...workers import Workers, WorkerInterrupted, checkForThreadCurrentWorkerInterruption
 
 _authentication_workers = Workers(blocking=True)
 

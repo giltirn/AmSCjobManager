@@ -6,8 +6,8 @@ from typing import Callable
 
 import httpx
 
-from ..logging import wfapiLog
-from ..workers import WorkerInterrupted
+from ...logging import wfapiLog
+from ...workers import WorkerInterrupted
 from .config import IRI_IMPLEMENTATIONS
 from .state import getImplementationClient, resolveImplementation
 

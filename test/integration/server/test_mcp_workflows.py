@@ -352,7 +352,7 @@ class MCPWorkflowTests(unittest.IsolatedAsyncioTestCase):
             shutil.copyfile(source_path, Path(dest_path) / Path(source_path).name)
             return 'fake-transfer-id'
 
-        with patch('amscjobmanager.iri_api.globus._resolve_transfer_path',
+        with patch('amscjobmanager.api_implementations.iri.globus._resolve_transfer_path',
                    side_effect=lambda endpoint, path, path_type: (endpoint, path)), \
              patch('amscjobmanager.globus_transfer_action.globusCopy', side_effect=transfer) as submitted, \
              patch('amscjobmanager.globus_transfer_action.globusTransferStatus', return_value='SUCCEEDED'), \

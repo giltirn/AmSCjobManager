@@ -3,6 +3,7 @@ import pickle
 import json
 from abc import ABC, abstractmethod
 from contextlib import nullcontext
+from dataclasses import replace
 from enum import Enum
 from threading import RLock
 from typing import Callable, Literal
@@ -10,7 +11,7 @@ import time
 from pydantic import TypeAdapter
 
 from .action_summaries import ActionSummaryType
-from .actions_base import ActionClass, ActionDefinition, actionClass
+from .actions_base import ActionClass, ActionDefinition, ComputeActionBase, actionClass
 from .manager_config_models import ResourceLimits
 from .database import DatabaseClosed, DatabaseFailed, LockedConnection
 from .action_info import ManagedActionDetails, ManagedActionSummary, hasActionSchema, WorkerFailure
@@ -137,11 +138,67 @@ class ActionManager(ABC):
                     action_status TEXT NOT NULL,
                     depends_on TEXT,
                     producer_key TEXT,
+                    api_impl TEXT,
                     details BLOB NOT NULL,
                     manager_held_reason TEXT,
                     last_status_change INTEGER NOT NULL
                 )
             """)
+            # Upgrade before workers recover. Version 1 stored routes as impl;
+            # version 0 may still need them inferred. Commit the column, saved
+            # definitions and format version together.
+            version = conn.execute('PRAGMA user_version').fetchone()[0]
+            if version > 2:
+                raise ValueError(f'Workflow database format {version} is newer than supported format 2')
+            if version < 2:
+                from .api_actions import APIAction, MachineAPIOperation
+                from .local_api import getMPILauncher
+
+                conn.execute('BEGIN')
+                columns = {column[1] for column in conn.execute('PRAGMA table_info(actions)')}
+                if 'impl' in columns:
+                    # SQLite cannot rewrite the column reference through
+                    # workflow_action_records. The async managers recreate
+                    # their execution views before recovering any workers.
+                    conn.execute('DROP VIEW IF EXISTS computes_execution')
+                    conn.execute('DROP VIEW IF EXISTS transfers_execution')
+                    conn.execute('ALTER TABLE actions RENAME COLUMN impl TO api_impl')
+                elif 'api_impl' not in columns:
+                    conn.execute('ALTER TABLE actions ADD COLUMN api_impl TEXT')
+
+                local_mpi_configured = getMPILauncher() is not None
+                # Snapshot IDs so updates do not change the scan and only one
+                # potentially large serialized definition is loaded at a time.
+                routes = conn.execute('SELECT action_id, api_impl FROM actions WHERE action_class IN (?, ?) '
+                                      'ORDER BY action_id', (ActionClass.COMPUTE.name, ActionClass.API.name)).fetchall()
+                for action_id, api_impl in routes:
+                    details = conn.execute('SELECT details FROM actions WHERE action_id = ?', (action_id,)).fetchone()[0]
+                    action = _unser(details)
+                    if isinstance(action, ComputeActionBase):
+                        if api_impl is None:
+                            api_impl = action.api_impl or getattr(action, 'impl', None)
+                            if api_impl is None:
+                                api_impl = 'iri'
+                                if action.machine.lower() == 'local':
+                                    needs_mpi = getattr(action, 'ranks_per_node', 1) > 1
+                                    api_impl = 'mpi' if local_mpi_configured or needs_mpi else 'exec'
+                        conn.execute('UPDATE actions SET api_impl = ?, details = ? WHERE action_id = ?',
+                                     (api_impl, _ser(replace(action, api_impl=api_impl)), action_id))
+                    elif isinstance(action, APIAction):
+                        # Local filesystem operations have no launcher dependency.
+                        operations = list(action.operations)
+                        changed = False
+                        for index, operation in enumerate(operations):
+                            if isinstance(operation, MachineAPIOperation) and operation.api_impl is None:
+                                api_impl = getattr(operation, 'impl', None)
+                                if api_impl is None:
+                                    api_impl = 'exec' if operation.machine.lower() == 'local' else 'iri'
+                                operations[index] = replace(operation, api_impl=api_impl)
+                                changed = True
+                        if changed:
+                            conn.execute('UPDATE actions SET details = ? WHERE action_id = ?',
+                                         (_ser(replace(action, operations=operations)), action_id))
+                conn.execute('PRAGMA user_version = 2')
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS action_resources (
                     action_id INTEGER NOT NULL REFERENCES actions(action_id),
@@ -177,9 +234,10 @@ class ActionManager(ABC):
         condition = action.depends_on
         return conn.execute(
             'INSERT INTO actions(action_class, action_type, action_status, '
-            'depends_on, producer_key, details, last_status_change) VALUES (?, ?, ?, ?, ?, ?, ?)',
+            'depends_on, producer_key, api_impl, details, last_status_change) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
             (self.action_class.name, type(action).__name__, ActionStatus.PENDING.name,
-             None if condition is None else json.dumps(condition), action.producer_key, _ser(action), int(time.time())),
+             None if condition is None else json.dumps(condition), action.producer_key, getattr(action, 'api_impl', None),
+             _ser(action), int(time.time())),
         ).lastrowid
 
     def scheduleAction(self, conn: sqlite3.Connection, action_id: int) -> None:
@@ -643,8 +701,9 @@ class ActionManager(ABC):
                              (int(time.time()), action_id))
             else:
                 conn.execute("UPDATE actions SET action_status = 'PENDING', last_status_change = ?, "
-                             'action_class = ?, action_type = ?, details = ? WHERE action_id = ?',
-                             (int(time.time()), actionClass(replacement).name, type(replacement).__name__, _ser(replacement), action_id))
+                             'action_class = ?, action_type = ?, api_impl = ?, details = ? WHERE action_id = ?',
+                             (int(time.time()), actionClass(replacement).name, type(replacement).__name__,
+                              getattr(replacement, 'api_impl', None), _ser(replacement), action_id))
             if worker is not None:
                 worker.stop.set()
             with self._worker_failure_lock:

@@ -18,6 +18,7 @@ from support.action_manager_helpers import advanceWorkers
 from support.action_manager_helpers import DirectComputeActions
 from amscjobmanager.action_info import WorkerFailure
 from amscjobmanager.action_manager import ActionStatus, SimulatedCrash, _unser
+from amscjobmanager.api_implementations import iri
 from amscjobmanager.actions_base import ActionClass
 from amscjobmanager.compute_actions import ExecuteJobComputeAction
 from amscjobmanager.manager_config_models import ResourceLimits
@@ -30,6 +31,7 @@ class ComputeWalletTests(unittest.TestCase):
 
     def setUp(self):
         """Create an isolated database, virtual clock, and named remote-job registry."""
+        self.enterContext(patch.dict(iri.MACHINE_IMPLEMENTATIONS, {'other': 'nersc'}))
         temporary = self.enterContext(tempfile.TemporaryDirectory())
         self.path = Path(temporary) / 'wallet.sqlite'
         self.now = 1000
@@ -39,8 +41,8 @@ class ComputeWalletTests(unittest.TestCase):
         self.enterContext(patch('amscjobmanager.compute_action_manager.time.time', side_effect=lambda: self.now))
         self.enterContext(patch('amscjobmanager.api_general.queryMachineStatus', return_value=True))
         self.submit = self.enterContext(patch('amscjobmanager.compute_actions.executeJob', side_effect=self.submitJob))
-        self.enterContext(patch('amscjobmanager.compute_action_manager.findJobByName', side_effect=lambda machine, name: self.remote.get(name)))
-        self.poll = self.enterContext(patch('amscjobmanager.compute_action_manager.getJobState', side_effect=lambda *args: {'state': self.status}))
+        self.enterContext(patch('amscjobmanager.compute_action_manager.findJobByName', side_effect=lambda machine, name, *, api_impl=None: self.remote.get(name)))
+        self.poll = self.enterContext(patch('amscjobmanager.compute_action_manager.getJobState', side_effect=lambda *args, **kwargs: {'state': self.status}))
         self.cancel = self.enterContext(patch('amscjobmanager.compute_action_manager.cancelJob'))
         self.workflows = self.openDatabase()
 
@@ -427,7 +429,7 @@ class ComputeWalletTests(unittest.TestCase):
                 else:
                     # Model cancellation acceptance persisting at the provider
                     # even if its local status/settlement write never happened.
-                    self.cancel.side_effect = lambda *args: setattr(self, 'status', 'canceled')
+                    self.cancel.side_effect = lambda *args, **kwargs: setattr(self, 'status', 'canceled')
                     with self.assertRaises(SimulatedCrash):
                         self.workflows.cancelWorkflow(workflow)
                 self.workflows.conn.close()
@@ -458,7 +460,7 @@ class ComputeWalletTests(unittest.TestCase):
         self.workflows._syncWorkflowStatuses()
         self.assertAlmostEqual(self.computes.getWallets('local')['local']['available_node_hours'], 3400 / 3600)
         self.assertEqual(self.submit.call_count, 1)
-        self.poll.side_effect = lambda *args: {'state': self.status}
+        self.poll.side_effect = lambda *args, **kwargs: {'state': self.status}
         advanceWorkers(self.workflows)
         self.workflows._syncWorkflowStatuses()
         self.assertEqual(self.workflows.headActionStatus(workflow), ActionStatus.ACTIVE)

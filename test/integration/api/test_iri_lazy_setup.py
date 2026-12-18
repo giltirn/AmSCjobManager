@@ -8,7 +8,7 @@ from unittest.mock import call, patch
 
 import httpx
 
-from amscjobmanager import globals as manager_globals
+from amscjobmanager import api_general, globals as manager_globals
 from amscjobmanager.api_implementations.iri import auth, globus, resources, rest, state
 
 
@@ -43,14 +43,17 @@ class IRILazySetupTests(unittest.TestCase):
         )
 
     def test_setup_and_configuration_queries_do_not_authenticate_or_probe(self):
+        """Query IRI configuration and local machine metadata without opening a connection."""
         self.assertEqual(set(state.getConfiguredImplementations()), {"nersc", "alcf"})
         self.assertIn("aurora", resources.getKnownMachines())
         self.assertIn("perlmutter", resources.getKnownMachines())
+        self.assertNotIn("local", resources.getKnownMachines())
+        self.assertIn("local", api_general.getKnownMachines())
         self.assertTrue(resources.getMachineQueues("perlmutter"))
-        self.assertEqual(resources.getMachineQueues("LOCAL"), [])
-        self.assertEqual(resources.getUserAccountProjects("LOCAL"), [])
-        with self.assertRaisesRegex(ValueError, "Cannot specify an IRI implementation"):
-            resources.getUserAccountProjects("local", implementation="nersc")
+        self.assertEqual(api_general.getMachineQueues("LOCAL", api_impl="exec"), [])
+        self.assertEqual(api_general.getUserAccountProjects("LOCAL", api_impl="exec"), [])
+        with self.assertRaisesRegex(TypeError, "implementation"):
+            api_general.getUserAccountProjects("local", api_impl="exec", implementation="nersc")
         self.assertEqual(manager_globals.remote_workdir["aurora"], [manager_globals.SandboxDirectory("/sandbox/alcf")])
         self.assertEqual(self.work_dirs, {'perlmutter': ['/sandbox/nersc'], 'aurora': ['/sandbox/alcf']})
         self.login.assert_not_called()

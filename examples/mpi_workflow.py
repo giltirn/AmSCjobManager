@@ -97,6 +97,10 @@ def main(argv: list[str] | None = None) -> int:
         raise RuntimeError("The live MPI example requires the IRI backend; check AMSC_JOB_MANAGER_API_IMPL")
     expected_ranks = args.nodes * args.ranks_per_node
     setupManager(args.config)
+    filesystem_api_impl = "exec" if args.machine == "local" else "iri"
+    compute_api_impl = "mpi" if args.machine == "local" else "iri"
+    if args.machine == "local" and compute_api_impl not in api.getMachineImplementations(args.machine):
+        raise RuntimeError("The local MPI workflow requires a launcher. Set local_mpi_launcher in the manager configuration.")
     sandboxes = manager_globals.getSandboxDirs()
     if args.sandbox_directory is None and not sandboxes.get(args.machine):
         parser.error(f"Configure a sandbox for {args.machine!r} or supply --sandbox-directory")
@@ -118,7 +122,7 @@ def main(argv: list[str] | None = None) -> int:
     if output_directory.exists() and (not output_directory.is_dir() or any(output_directory.iterdir())):
         parser.error("Output directory must be absent or empty; choose a new directory for this run")
     state_directory = local_base / f"mpi-state-{run_id}"
-    api.remoteMkdir("local", str(state_directory))
+    api.remoteMkdir("local", str(state_directory), api_impl="exec")
     if args.machine == "local":
         # Local asynchronous compute uses a separate status database, configured
         # before the manager starts submitting work.
@@ -136,9 +140,9 @@ def main(argv: list[str] | None = None) -> int:
     remote_executable = run_directory / "mpi_reduction"
     remote_result = run_directory / "result.json"
     preparation = APIAction([
-        MakeDirectory("local", str(output_directory)),
-        MakeDirectory(args.machine, str(run_directory)),
-        UploadFile(args.machine, str(remote_source), str(example_directory / remote_source.name)),
+        MakeDirectory("local", str(output_directory), api_impl="exec"),
+        MakeDirectory(args.machine, str(run_directory), api_impl=filesystem_api_impl),
+        UploadFile(args.machine, str(remote_source), str(example_directory / remote_source.name), api_impl=filesystem_api_impl),
     ])
 
     # 6. Describe the compute action without executing it yet. Pre-launch sets
@@ -150,7 +154,7 @@ def main(argv: list[str] | None = None) -> int:
         machine=args.machine, account=args.account or "", queue=args.queue or "", time=str(args.time),
         executable=str(remote_executable), arguments=[str(expected_ranks), str(remote_result)],
         rundir=str(run_directory), nodes=args.nodes, ranks_per_node=args.ranks_per_node,
-        gpus_per_rank=args.gpus_per_rank, pre_launch=pre_launch,
+        gpus_per_rank=args.gpus_per_rank, pre_launch=pre_launch, api_impl=compute_api_impl,
     )
 
     # 7. Persist and enqueue the ordered stages. Successful API preparation is
@@ -215,7 +219,8 @@ def main(argv: list[str] | None = None) -> int:
 
     # 8. Retrieve results only after successful workflow completion. Validate the
     # MPI communicator size and reduction output as evidence the calculation ran.
-    downloaded = api.downloadFile(args.machine, str(output_directory / "result.json"), str(remote_result))
+    downloaded = api.downloadFile(args.machine, str(output_directory / "result.json"), str(remote_result),
+                                  api_impl=filesystem_api_impl)
     result = json.loads(Path(downloaded).read_text())
     if (type(result.get("sum")) is not int or type(result.get("ranks")) is not int
             or result["sum"] != expected_ranks or result["ranks"] != expected_ranks

@@ -33,6 +33,11 @@ def configureMPILauncher(launcher: str | None) -> None:
     _mpi_launcher = launcher
 
 
+def getMPILauncher() -> str | None:
+    """Return the configured local launcher command or None when MPI is unavailable."""
+    return _mpi_launcher
+
+
 def localUsername() -> str:
     """Return the local operating-system username by executing whoami.
 
@@ -178,7 +183,7 @@ def localCopyFile(path_to: str, path_from: str, allow_unsafe = False, *, machine
         raise ValueError("Paths containing '~' are not supported; use an explicit path")
     source = Path(path_from)
     destination = Path(path_to)
-    if isDirectory("local", str(destination), check_exists=True):
+    if isDirectory("local", str(destination), check_exists=True, api_impl="exec"):
         destination /= source.name
     source = source.resolve()
     destination = destination.resolve()
@@ -384,7 +389,7 @@ def executeJob(
     and directory changes. A nonzero final pre-launch status stops the job.
     post_launch runs in a subshell only if pre-launch and the executable both
     succeed. A nonzero status from any stage stops execution and marks the job
-    failed. ranks must be a positive integer. With a configured MPI launcher,
+    failed. ranks must be a positive integer. With a configured launcher,
     execute launcher -n ranks executable arguments, even for one rank. Without
     a launcher, only ranks=1 is supported and execution is direct. The launcher
     and literal argument list are fixed at submission; executable lookup uses
@@ -396,12 +401,26 @@ def executeJob(
     if type(ranks) is not int or ranks < 1:
         raise ValueError("Local ranks must be a positive integer")
     command = [executable, *arguments]
-    if _mpi_launcher is None:
-        if ranks != 1:
-            raise ValueError("Multiple local ranks require local_mpi_launcher in the manager configuration")
-    else:
-        command = [_mpi_launcher, "-n", str(ranks), *command]
+    launcher = getMPILauncher()
+    if launcher is not None:
+        command = [launcher, "-n", str(ranks), *command]
+    elif ranks != 1:
+        raise ValueError("Direct local execution requires exactly one rank")
+    return executeCommand(command, job_run_dir, allow_unsafe=allow_unsafe, name=name,
+                          pre_launch=pre_launch, post_launch=post_launch, machine=machine)
 
+
+def executeCommand(command: list[str], job_run_dir: str, *, allow_unsafe=False,
+                   name: str | None = None, pre_launch: str | None = None,
+                   post_launch: str | None = None, machine: str = "local") -> str:
+    """Run a prepared argument vector with Bash hooks and return the local job ID.
+
+    command is the executable and its literal arguments. job_run_dir (str)
+    is the working directory and holds the wrapper and log. machine (str)
+    selects the sandbox, and allow_unsafe (bool) bypasses the output checks.
+    name labels the job. pre_launch and post_launch are optional shell
+    commands. The wrapper stops after a failed pre-launch or command.
+    """
     # Preserve hook environment changes while keeping executable arguments literal.
     script_body = f"""#!/bin/bash
 {pre_launch or ':'}

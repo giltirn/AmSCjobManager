@@ -391,7 +391,7 @@ def downloadFileGlobus(machine: str, local_filesystem_path: str, remote_path: st
 
     staging = getPersonalStagingConfiguration()
     output_filesystem_path = Path(getAbsoluteLocalPath(local_filesystem_path))
-    if isDirectory("local", str(output_filesystem_path), check_exists=True):
+    if isDirectory("local", str(output_filesystem_path), check_exists=True, api_impl="exec"):
         output_filesystem_path /= pathlib.PurePosixPath(remote_path).name
     output_filesystem_path = output_filesystem_path.resolve()
     staged_globus_path = _staging_globus_path(output_filesystem_path, staging)

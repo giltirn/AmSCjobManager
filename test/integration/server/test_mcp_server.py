@@ -612,7 +612,8 @@ class MCPToolTests(unittest.IsolatedAsyncioTestCase):
         submit.assert_not_called()
 
     async def test_machine_listing_queries_discover_and_cache_accounts(self):
-        """Exercise all three MCP tools, including first-use account lookup under the manager lock."""
+        """Check machine metadata without provider calls and exercise cached account discovery."""
+        from amscjobmanager import local_api
         from amscjobmanager.api_implementations.iri import resources, state
         from amscjobmanager.manager import WorkflowManager
         from amscjobmanager.server.cli import parse_function_arguments
@@ -622,6 +623,7 @@ class MCPToolTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.dict(state._implementation_accounts,
                                      {'nersc': ['configured'], 'olcf': ['frontier_project']}, clear=True))
         self.enterContext(patch.object(resources, 'getImplementationClient', return_value=SimpleNamespace(project_map={})))
+        self.enterContext(patch.object(local_api, '_mpi_launcher', None))
         manager = WorkflowManager(_test_auto_start=False)
 
         def discover(*, suburl, implementation):
@@ -639,12 +641,33 @@ class MCPToolTests(unittest.IsolatedAsyncioTestCase):
 
         async with Client(server.mcp_server, cache=None) as client:
             machines = await call_mcp(client, 'list_machines')
-            self.assertEqual(machines.structured_content,
-                             {'result': ['perlmutter', 'perlmutter_login', 'frontier', 'local']})
+            self.assertEqual(machines.structured_content, {
+                'result': ['perlmutter', 'perlmutter_login', 'frontier', 'local'],
+                'implementations': {'perlmutter': ['iri'], 'perlmutter_login': ['iri'],
+                                    'frontier': ['iri'], 'local': ['exec']},
+            })
             tools = {tool.name: tool for tool in (await client.list_tools()).tools}
-            for name in ('list_machines', 'list_machine_queues', 'list_machine_accounts'):
+            for name in ('list_machines', 'list_machine_implementations', 'list_machine_queues', 'list_machine_accounts'):
                 self.assertTrue(tools[name].annotations.read_only_hint)
-            request = parse_function_arguments(tools['list_machine_queues'], ['--machine', 'PERLMUTTER'])
+
+            # Use the advertised schema to generate CLI help and select a
+            # machine. The dedicated tool must match the all-machines result.
+            implementation_tool = tools['list_machine_implementations']
+            help_text = parse_function_arguments(implementation_tool, ['--help'])
+            self.assertIn('--machine', help_text)
+            self.assertIn('Available general API implementation names', help_text)
+            for machine in ('LOCAL', 'PERLMUTTER'):
+                request = parse_function_arguments(implementation_tool, ['--machine', machine])
+                implementations = await call_mcp(client, 'list_machine_implementations', request)
+                self.assertEqual(implementations.structured_content,
+                                 {'result': machines.structured_content['implementations'][machine.lower()]})
+            with patch.object(local_api, '_mpi_launcher', 'mpiexec'):
+                implementations = await call_mcp(client, 'list_machine_implementations', {'machine': 'local'})
+                self.assertEqual(implementations.structured_content, {'result': ['exec', 'mpi']})
+            unknown = await call_mcp(client, 'list_machine_implementations', {'machine': 'missing'})
+            self.assertTrue(unknown.is_error)
+
+            request = parse_function_arguments(tools['list_machine_queues'], ['--machine', 'PERLMUTTER', '--api-impl', 'iri'])
             queues = await call_mcp(client, 'list_machine_queues', request)
             self.assertEqual(queues.structured_content['result'][0],
                              {'name': 'debug', 'description': 'max time 0.5 hours, max nodes 8'})
@@ -763,7 +786,7 @@ class MCPToolTests(unittest.IsolatedAsyncioTestCase):
         async with Client(server.mcp_server, cache=None) as client:
             tools = await call_mcp(client)
             self.assertEqual({tool.name for tool in tools.tools},
-                             {'get_action_info', 'retry_action_worker', 'list_workflow_actions', 'list_workflows', 'list_workflow_dependency_groups', 'list_sandbox_directories', 'list_machines', 'list_machine_queues', 'list_machine_accounts', 'list_compute_wallets', 'list_active_and_past_compute_actions', 'list_user_queries', 'respond_to_user_query', 'submit_workflow', 'restart_workflow', 'cancel_workflow'})
+                             {'get_action_info', 'retry_action_worker', 'list_workflow_actions', 'list_workflows', 'list_workflow_dependency_groups', 'list_sandbox_directories', 'list_machines', 'list_machine_implementations', 'list_machine_queues', 'list_machine_accounts', 'list_compute_wallets', 'list_active_and_past_compute_actions', 'list_user_queries', 'respond_to_user_query', 'submit_workflow', 'restart_workflow', 'cancel_workflow'})
             result = await call_mcp(client, 'list_workflows', {})
             self.assertEqual(result.structured_content, {'result': []})
             action = ExecuteJobComputeAction(
@@ -1295,7 +1318,7 @@ class MCPSubprocessTests(unittest.TestCase):
                 self.assertEqual(completed.returncode, 0, completed.stderr)
                 tools = json.loads(completed.stdout)['results'][0]['result']
                 self.assertEqual({tool['name'] for tool in tools},
-                                 {'get_action_info', 'retry_action_worker', 'list_workflow_actions', 'list_workflows', 'list_workflow_dependency_groups', 'list_sandbox_directories', 'list_machines', 'list_machine_queues', 'list_machine_accounts', 'list_compute_wallets', 'list_active_and_past_compute_actions', 'list_user_queries', 'respond_to_user_query', 'submit_workflow', 'restart_workflow', 'cancel_workflow'})
+                                 {'get_action_info', 'retry_action_worker', 'list_workflow_actions', 'list_workflows', 'list_workflow_dependency_groups', 'list_sandbox_directories', 'list_machines', 'list_machine_implementations', 'list_machine_queues', 'list_machine_accounts', 'list_compute_wallets', 'list_active_and_past_compute_actions', 'list_user_queries', 'respond_to_user_query', 'submit_workflow', 'restart_workflow', 'cancel_workflow'})
 
                 # stdin accepts the same request format as an inline string
                 # or file. Broken JSON must instead return a JSON error envelope.

@@ -60,7 +60,7 @@ class SpoofFilesystemTests(unittest.TestCase):
                     self.assertEqual(api.isDirectory(
                         "perlmutter", "/remote/output/", check_exists=True,
                     ), expected)
-                    query.assert_called_with("perlmutter", "/remote/output/")
+                    query.assert_called_with("perlmutter", "/remote/output/", api_impl="spoof")
 
     def test_checked_local_directories_follow_actual_filesystem_state(self):
         # Local callers use the same interface and retain symlink-following

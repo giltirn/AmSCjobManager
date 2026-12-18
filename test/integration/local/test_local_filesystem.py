@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from amscjobmanager import api_general as api, globals as manager_globals, local_api
-from amscjobmanager.api_implementations import local, spoof
+from amscjobmanager.api_implementations.local import local_exec
 from amscjobmanager.api_implementations.iri import filesystem
 
 
@@ -48,7 +48,7 @@ class LocalFilesystemTests(unittest.TestCase):
         permissions = {
             "fixture": [manager_globals.SandboxDirectory(str(sandbox), validated=True)],
         }
-        with patch.dict(api._machine_backends, {"fixture": local, "simulated": spoof}), \
+        with patch.dict(api._machine_backends, {"fixture": {"exec": local_exec}}), \
              patch.object(manager_globals, "remote_workdir", permissions), \
              patch.object(api._default_backend, "getMachineQueues", return_value=[("remote", "IRI queue")]) as queues:
             api.uploadBytes("FIXTURE", str(target), io.BytesIO(b"payload"))
@@ -60,7 +60,7 @@ class LocalFilesystemTests(unittest.TestCase):
             self.assertFalse(outside.exists())
 
             self.assertEqual(api.getMachineQueues("fixture"), [])
-            self.assertEqual(api.getMachineQueues("simulated")[0][0], "debug")
+            self.assertEqual(api.getMachineQueues("simulated", api_impl="spoof")[0][0], "debug")
             queues.assert_not_called()
             self.assertEqual(api.getMachineQueues("PERLMUTTER"), [("remote", "IRI queue")])
             queues.assert_called_once_with("perlmutter")

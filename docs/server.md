@@ -92,18 +92,24 @@ failure while the request was waiting. Tool discovery remains available.
 The server does not automatically restart a failed manager. Manager instances
 are single-use; recovery requires a new manager/server using the same database.
 
-## List machines, queues, and accounts
+## List machines, implementations, queues, and accounts
 
 ```bash
 python utilities/manager_client.py list_machines
-python utilities/manager_client.py list_machine_queues --machine perlmutter
+python utilities/manager_client.py list_machine_implementations --machine local
+python utilities/manager_client.py list_machine_queues --machine perlmutter --api-impl iri
 python utilities/manager_client.py list_machine_accounts --machine perlmutter
 ```
 
-The same command names are available as MCP tools. `list_machines` lists
-configured machines, including `local`. Queue results contain `name` and
-`description` from the machine configuration. Queue and account listings
-are empty for `local`.
+The same command names are available as MCP tools. `list_machines` returns
+configured machine names under `result` and their general API implementations
+under `implementations`. `list_machine_implementations` returns the general API
+implementation names for one configured machine under `result`. For `local`, this includes `exec`
+and also `mpi` when a launcher is configured. SPOOF mode reports the same
+configured implementation names and simulates calls made with those names.
+Use `--api-impl` for queue or account queries when the
+machine has several routes. Queue results contain `name` and `description`.
+The local `exec` and `mpi` implementations return empty queue and account lists.
 
 Account results include configured names and any accounts discovered from the
 provider. The first lookup for an implementation that supports discovery may

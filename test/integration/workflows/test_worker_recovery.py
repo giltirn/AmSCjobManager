@@ -35,8 +35,8 @@ class WorkerRecoveryTests(unittest.TestCase):
         self.enterContext(patch.object(manager_logging, 'api_log_func', Mock()))
         self.enterContext(patch('amscjobmanager.api_general.queryMachineStatus', return_value=True))
         self.submit = self.enterContext(patch('amscjobmanager.compute_actions.executeJob', side_effect=self.submitJob))
-        self.enterContext(patch('amscjobmanager.compute_action_manager.findJobByName', side_effect=lambda machine, name: self.remote.get(name)))
-        self.enterContext(patch('amscjobmanager.compute_action_manager.getJobState', side_effect=lambda *args: {'state': self.remote_status}))
+        self.enterContext(patch('amscjobmanager.compute_action_manager.findJobByName', side_effect=lambda machine, name, *, api_impl=None: self.remote.get(name)))
+        self.enterContext(patch('amscjobmanager.compute_action_manager.getJobState', side_effect=lambda *args, **kwargs: {'state': self.remote_status}))
         self.cancel = self.enterContext(patch('amscjobmanager.compute_action_manager.cancelJob'))
         self.workflows = self.openDatabase()
         self.action = ExecuteJobComputeAction(machine='local', account='', queue='', time='60', nodes=1,
@@ -465,7 +465,7 @@ class WorkerRecoveryTests(unittest.TestCase):
                 dispatcher.progress()
             self.waitFor(lambda: owner.queryRecordedStatus(1)[0] == ActionStatus.ACTIVE, self.workflows)
 
-            def cancel_remote(*args):
+            def cancel_remote(*args, **kwargs):
                 """Mark the fake provider task canceled for arbitrary cancellation args; return None."""
                 self.remote_status = 'canceled'
 

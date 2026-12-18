@@ -183,7 +183,10 @@ class ActionInfoTests(unittest.TestCase):
                 wire, _ = registry.invoke(self.workflows, 'mcp', 'get_action_info', {'action_id': action_id})
                 full = self.workflows.getActionDetails(action_id)
             self.assertIsInstance(info, ActionSummaryInfo)
-            self.assertEqual(info.summary, action.getActionSummary())
+            self.assertEqual(info.summary, full.definition.getActionSummary())
+            if index < 2:
+                self.assertEqual(info.summary.api_impl, 'exec')
+                self.assertIsNone(action.api_impl)
             self.assertEqual(wire['result'], info.model_dump(mode='json'))
             self.assertFalse(wire['result']['detailed'])
             self.assertNotIn('definition', wire['result'])

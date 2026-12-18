@@ -20,7 +20,7 @@ from .manager_models import (
     SubmitWorkflowArguments, WorkflowIdArguments, WorkflowListing, WorkflowReceipt, WorkflowSummary,
     RestartWorkflowArguments, WorkflowActionListing,
     WorkflowDependencyFilter, WorkflowDependencyListing, WorkflowDependencySummary,
-    MachineListing, MachineQueue, MachineQueueListing, MachineAccountListing,
+    MachineListing, MachineImplementationListing, MachineQueue, MachineQueueListing, MachineAccountListing, MachineRouteArguments,
 )
 import time
 import json
@@ -145,16 +145,17 @@ class WorkflowData:
                     AND a.workflow_stage = CASE WHEN j.workflow_stage = -1 THEN 0 ELSE j.workflow_stage END
             """)
 
-        self.action_man: dict[ActionClass, ActionManager] = {
-            action_class: factory(self.conn, _test_crash_at=self._test_crash_at,
-                                  action_class=action_class, resource_limits=limits,
-                                  **({} if action_class == ActionClass.API else {"poll_freq": poll_freq}))
-            for action_class, factory in manager_factories.items()
-        }
-
-        # Deliver persisted cancellations before managers recover workers.
-        # Queued workflows wait for the normal progression pass.
+        self.action_man: dict[ActionClass, ActionManager] = {}
         try:
+            for action_class, factory in manager_factories.items():
+                self.action_man[action_class] = factory(
+                    self.conn, _test_crash_at=self._test_crash_at,
+                    action_class=action_class, resource_limits=limits,
+                    **({} if action_class == ActionClass.API else {"poll_freq": poll_freq}),
+                )
+
+            # Deliver persisted cancellations before managers recover workers.
+            # Queued workflows wait for the normal progression pass.
             self._syncWorkflowStatuses()
             self._performPendingCancellations(raise_errors=True)
             for manager in self.action_man.values():
@@ -311,24 +312,37 @@ class WorkflowData:
 
             workflows supplies the registry owner. args is the empty FunctionArguments model.
             """
-            return MachineListing(result=list(dict.fromkeys(api_general.getKnownMachines())))
+            machines = list(dict.fromkeys(api_general.getKnownMachines()))
+            return MachineListing(result=machines, implementations={
+                machine: api_general.getMachineImplementations(machine) for machine in machines
+            })
 
-        def _list_machine_queues(workflows: WorkflowData, args: ConfiguredMachineArguments) -> MachineQueueListing:
+        def _list_machine_implementations(workflows: WorkflowData,
+                                          args: ConfiguredMachineArguments) -> MachineImplementationListing:
+            """List configured implementations for args.machine without provider calls.
+
+            args (ConfiguredMachineArguments) selects the machine. workflows
+            (WorkflowData) supplies the registry owner. Return a
+            MachineImplementationListing containing names suitable for api_impl.
+            """
+            return MachineImplementationListing(result=api_general.getMachineImplementations(args.machine))
+
+        def _list_machine_queues(workflows: WorkflowData, args: MachineRouteArguments) -> MachineQueueListing:
             """Return configured queues for args.machine, or an empty list for local.
 
             workflows supplies the registry owner. args is the validated machine selection.
             """
-            queues = api_general.getMachineQueues(args.machine)
+            queues = api_general.getMachineQueues(args.machine, api_impl=args.api_impl)
             return MachineQueueListing(result=[MachineQueue(name=name, description=description)
                                                for name, description in queues])
 
-        def _list_machine_accounts(workflows: WorkflowData, args: ConfiguredMachineArguments) -> MachineAccountListing:
+        def _list_machine_accounts(workflows: WorkflowData, args: MachineRouteArguments) -> MachineAccountListing:
             """Return accounts for args.machine, discovering them when supported and uncached.
 
             workflows supplies the registry owner. args selects a configured machine.
             Local returns an empty list. During discovery the caller holds the manager lock.
             """
-            return MachineAccountListing(result=api_general.getUserAccountProjects(args.machine))
+            return MachineAccountListing(result=api_general.getUserAccountProjects(args.machine, api_impl=args.api_impl))
 
         def _list_dependency_groups(workflows: WorkflowData, args: WorkflowDependencyFilter) -> WorkflowDependencyListing:
             """Read connected groups from workflows (WorkflowData) selected by args (WorkflowDependencyFilter).
@@ -359,6 +373,7 @@ class WorkflowData:
             FunctionDefinition('list_workflow_dependency_groups', 'List connected workflow dependency groups, or the full group containing one workflow_id. Includes all declared AND/OR alternatives, future stages and historical workflows; reads recorded state without polling.', _list_dependency_groups, read_only=True, idempotent=True),
             FunctionDefinition('list_sandbox_directories', 'List registered sandbox directories for all machines or one selected machine.', _list_sandboxes, read_only=True, idempotent=True),
             FunctionDefinition('list_machines', 'List configured machines including local.', _list_machines, read_only=True, idempotent=True),
+            FunctionDefinition('list_machine_implementations', 'List available general API implementations for a configured machine.', _list_machine_implementations, read_only=True, idempotent=True),
             FunctionDefinition('list_machine_queues', 'List configured scheduler queues and descriptions for a machine. Local has no queues.', _list_machine_queues, read_only=True, idempotent=True),
             FunctionDefinition('list_machine_accounts', 'List configured and discovered accounts for a machine. The first lookup may contact the provider or request authentication. Local has no accounts.', _list_machine_accounts, read_only=True, idempotent=True),
         )
@@ -523,7 +538,13 @@ class WorkflowData:
 
             # Let each owning manager validate its stages before persistence;
             # retain the validated instances without knowing action-specific rules.
-            workflow = [self.getManager(actionClass(action)).validateAction(action) for action in workflow]
+            validated = []
+            for index, action in enumerate(workflow):
+                try:
+                    validated.append(self.getManager(actionClass(action)).validateAction(action))
+                except api_general.MachineRouteError as exc:
+                    raise ValueError(f'Workflow stage {index + 1} ({type(action).__name__}): {exc}') from exc
+            workflow = validated
 
             # Persist the validated chain atomically, including dependency checks
             # against producers inserted earlier in this transaction.

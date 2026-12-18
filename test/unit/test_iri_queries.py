@@ -11,6 +11,7 @@ from unittest.mock import patch
 import httpx
 from pydantic import ValidationError
 
+from amscjobmanager import api_general
 from amscjobmanager.api_implementations.iri import compute, discovery, filesystem, resources, rest, state
 from amscjobmanager.api_implementations.iri.config import IRI_IMPLEMENTATIONS, MACHINE_IMPLEMENTATIONS
 from amscjobmanager.api_implementations.iri.discovery import DiscoveredImplementation
@@ -132,15 +133,15 @@ class IRIQueryTests(unittest.TestCase):
             if request.url.path.endswith("/projects") else [{"entries": [{"allocation": 10}]}]
         ))
         self.assertEqual(resources.getUserAccountProjects(implementation="nersc"), ["example"])
-        self.assertEqual(resources.getUserAccountProjects("perlmutter"), ["example"])
+        self.assertEqual(api_general.getUserAccountProjects("PERLMUTTER"), ["example"])
         self.assertEqual(resources.getProjectAllocation(project_name="example", implementation="nersc"), [{"allocation": 10}])
-        self.assertEqual(resources.getProjectAllocation("perlmutter", "example_g"), [{"allocation": 10}])
+        self.assertEqual(api_general.getProjectAllocation("PERLMUTTER", "example_g", api_impl="iri"), [{"allocation": 10}])
 
     def test_username_uses_account_whoami_for_machine_and_implementation(self):
         self.response = lambda request: httpx.Response(200, json={"username": "remote-user"})
         self.assertEqual(resources.getUsername(implementation="ESNET"), "remote-user")
         with patch.dict(MACHINE_IMPLEMENTATIONS, {"esnet_compute": "esnet"}):
-            self.assertEqual(resources.getUsername("esnet_compute"), "remote-user")
+            self.assertEqual(api_general.getUsername("ESNET_COMPUTE", api_impl="iri"), "remote-user")
         self.assertEqual([request.url.path for request in self.requests], [
             "/api/v2/account/whoami", "/api/v2/account/whoami",
         ])
@@ -154,11 +155,22 @@ class IRIQueryTests(unittest.TestCase):
         self.assertEqual(self.requests, [])
 
     def test_local_username_needs_no_client_or_remote_request(self):
+        """Check that local username dispatch needs no IRI client or HTTP request."""
         with patch.dict(state.iri_compute_clients, {}, clear=True), patch("amscjobmanager.local_api.localUsername", return_value="local-user") as whoami:
-            self.assertEqual(resources.getUsername(machine="LOCAL"), "local-user")
+            self.assertEqual(api_general.getUsername(machine="LOCAL", api_impl="exec"), "local-user")
             whoami.assert_called_once_with()
-            with self.assertRaisesRegex(ValueError, "local"):
-                resources.getUsername(machine="local", implementation="esnet")
+        self.assertEqual(self.requests, [])
+
+    def test_general_queries_require_machine_and_reject_provider_argument(self):
+        """Reject provider-only and mixed targets before contacting an IRI client."""
+        for query in (api_general.getUsername, api_general.getUserAccountProjects, api_general.getProjectAllocation):
+            with self.subTest(query=query.__name__):
+                with self.assertRaisesRegex(TypeError, "machine"):
+                    query(implementation="nersc")
+                with self.assertRaisesRegex(TypeError, "implementation"):
+                    query("perlmutter", implementation="nersc")
+                with self.assertRaisesRegex(ValueError, "machine name"):
+                    query(None, api_impl="spoof")
         self.assertEqual(self.requests, [])
 
     def test_username_rejects_missing_or_incompatible_targets(self):

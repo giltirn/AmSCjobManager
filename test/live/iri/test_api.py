@@ -18,12 +18,10 @@ config = readManagerConfigFile(sys.argv[1])
 print(type(config))
 setupManager(config)
 
-implementation="esnet"
-#implementation="nersc"
-un = getUsername(implementation=implementation)
-#un="ckelly"
 machine="esnet_low_priority_compute"
 #machine="perlmutter"
+un = getUsername(machine)
+#un="ckelly"
 print(filesystem.getStorageResourcePaths(machine))
 #print(remoteLs(machine, f"/data/home"))
 print(remoteLs(machine, f"/data/home/{un}"))

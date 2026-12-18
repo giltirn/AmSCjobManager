@@ -152,6 +152,7 @@ class ComputeSummary(ActionSummary):
 
     summary_type: Literal['compute'] = 'compute'
     machine: str
+    api_impl: str | None = None
     account: str
     queue: str
     time: str = Field(description='Requested walltime in seconds, as a string.')
@@ -168,6 +169,8 @@ class ComputeActionBase(ActionDefinition):
     nodes (positive int, keyword-only) is the requested compute-node count.
     rundir (str, keyword-only) is the target-machine working directory, inside
     a configured sandbox; stored workflow placeholders remain unexpanded.
+    api_impl (str | None, keyword-only) selects the general API implementation. Submission
+    records the selected route; older actions can have no recorded route.
     Subclasses define execution fields and may implement provider operations.
     """
 
@@ -177,6 +180,7 @@ class ComputeActionBase(ActionDefinition):
     time : StrictStr
     nodes: Annotated[int, Field(strict=True, ge=1, description="Number of compute nodes; local requires one.")] = field(kw_only=True)
     rundir: Annotated[StrictStr, Field(description="Target working directory inside a configured sandbox.")] = field(kw_only=True)
+    api_impl: StrictStr | None = field(default=None, kw_only=True)
 
     def queryResourceStatus(self) -> bool:
         """Return whether this action's compute resource reports being up.
@@ -186,7 +190,7 @@ class ComputeActionBase(ActionDefinition):
         """
         from .api_general import queryMachineStatus
 
-        return queryMachineStatus(self.machine)
+        return queryMachineStatus(self.machine, api_impl=self.api_impl)
 
     def getActionSummary(self) -> ComputeSummary:
         """Return curated common compute resource information without inspecting derived fields.
@@ -195,7 +199,7 @@ class ComputeActionBase(ActionDefinition):
         (str; time is walltime in seconds) and nodes (positive int). No API calls occur and
         the returned model does not include scripts or execution options.
         """
-        return ComputeSummary(machine=self.machine, account=self.account, queue=self.queue,
+        return ComputeSummary(machine=self.machine, api_impl=self.api_impl, account=self.account, queue=self.queue,
                               time=self.time, nodes=self.nodes, rundir=self.rundir)
 
     def initiateAction(self, workflow_id, name: str | None = None)->str:

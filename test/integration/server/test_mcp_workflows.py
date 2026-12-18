@@ -273,6 +273,22 @@ class MCPWorkflowTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(response.is_error)
             self.assertEqual(server.runtime.manager(lambda workflows: workflows.listWorkflows()), [])
 
+    async def test_ambiguous_machine_route_returns_an_error_and_keeps_manager_running(self):
+        """Reject a stage with two possible routes, then accept its explicit retry through MCP."""
+        self.enterContext(patch.object(local_api, '_mpi_launcher', 'mpiexec'))
+        server = await self._startServer()
+        operation = {'type': 'write_file', 'machine': 'local',
+                     'path': str(self.root / 'output'), 'content': 'text'}
+        stages = [{'type': 'api', 'operations': [operation]}]
+        async with Client(server.mcp_server, cache=None) as client:
+            rejected = await client.call_tool('submit_workflow', {'stages': stages})
+            self.assertTrue(rejected.is_error)
+            self.assertIn('exec, mpi', str(rejected.structured_content))
+            self.assertEqual(server.runtime.manager(lambda workflows: workflows.listWorkflows()), [])
+            operation['api_impl'] = 'exec'
+            accepted = await client.call_tool('submit_workflow', {'stages': stages})
+            self.assertFalse(accepted.is_error)
+
     async def test_cancel_pending_retains_workflow_and_submission_key(self):
         """Cancel via MCP twice and retain the record/key without submitting compute work."""
         server = await self._startServer()

@@ -6,7 +6,6 @@ from typing import List, Optional, Tuple
 from urllib.parse import quote
 
 from ...logging import wfapiLog
-from ..local import withLocalFallback
 from .config import IRI_IMPLEMENTATIONS, getImplementationAPIVersion
 from .rest import get
 from .state import (
@@ -90,14 +89,11 @@ def getResource(
     )
 
 
-@withLocalFallback
 def getUsername(machine: str | None = None, *, implementation: str | None = None) -> str:
     """Return the authenticated caller's username for a machine or implementation.
 
     Remote queries require API v2 and use GET account/whoami with the configured
     client. API v1 raises NotImplementedError before authentication or HTTP I/O.
-    machine='local' runs local whoami without IRI setup or authentication;
-    an implementation cannot also be specified for the local machine.
     """
     implementation = resolveImplementation(machine=machine, implementation=implementation)
     if getImplementationAPIVersion(implementation) != 2:
@@ -132,19 +128,19 @@ def getUserProjectIDmap(machine=None, *, implementation=None):
         addImplementationAccount(implementation, name)
     return client.project_map[implementation]
 
-def getKnownMachines():
+def getKnownMachines() -> list[str]:
+    """Return machine names (str) advertised by configured IRI implementations."""
     return [
         machine
         for implementation in getConfiguredImplementations()
         for machine in IRI_IMPLEMENTATIONS[implementation]["machines"]
-    ] + ["local"]
+    ]
 
-@withLocalFallback
 def getMachineQueues(machine: str) -> List[Tuple[str, str]]:
     """Return configured queue names and descriptions for a case-insensitive machine.
 
-    Each pair contains the queue name followed by its description. Return an
-    empty list for 'local'. No provider calls occur.
+    Each pair contains the queue name followed by its description.
+    No provider calls occur.
     """
     machine = machine.lower()
     implementation = getMachineImplementation(machine)
@@ -153,12 +149,10 @@ def getMachineQueues(machine: str) -> List[Tuple[str, str]]:
 
 
 
-@withLocalFallback
 def getUserAccountProjects(machine: str | None = None, *, implementation: str | None = None) -> list[str]:
     """Return configured account names supplemented by available project discovery.
 
-    machine or implementation selects a provider. Use machine='local' alone
-    to get an empty list without authentication. Configured names come first;
+    machine or implementation selects a provider. Configured names come first;
     discovered names are appended without duplicates and retained in memory for
     this process. The user JSON is not modified. If discovery fails, use known
     names and log the failure; with no names, raise an error explaining the
@@ -344,7 +338,6 @@ def getResourceID(machine, rtype="compute", path: Optional[str] = None):
     return resource[resource_name]
 
 
-@withLocalFallback
 def queryMachineStatus(machine: str, rtype="compute")-> bool:
     """
     Query the status of a machine

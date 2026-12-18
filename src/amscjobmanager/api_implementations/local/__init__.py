@@ -2,32 +2,13 @@
 
 import base64
 import io
-from functools import wraps
 from pathlib import Path
-from typing import Callable
 
 from ... import local_api
 from ...globals import checkSafePath
 from ...job_state import JobState
 from ...logging import wfapiLog
 from ...utils import parseStatOutput
-
-
-def withLocalFallback(operation: Callable) -> Callable:
-    """Wrap an IRI operation for legacy direct calls with machine='local'.
-
-    operation takes a machine followed by operation-specific arguments. Return
-    a callable preserving its signature and routing only 'local' to this module.
-    """
-    local_operation = globals()[operation.__name__]
-
-    @wraps(operation)
-    def invoke(machine=None, *args, **kwargs):
-        """Pass the machine and the original operation arguments to the selected callable."""
-        backend_operation = local_operation if isinstance(machine, str) and machine.lower() == 'local' else operation
-        return backend_operation(machine, *args, **kwargs)
-
-    return invoke
 
 
 def remoteLs(machine: str, path: str) -> list[str]:
@@ -94,7 +75,7 @@ def downloadFile(machine: str, local_path_out: str, remote_path_in: str, *, allo
     if '~' in remote_path_in:
         raise ValueError("Paths containing '~' are not supported; use an explicit path")
     output = Path(local_api.getAbsoluteLocalPath(local_path_out))
-    if isDirectory('local', str(output), check_exists=True):
+    if isDirectory('local', str(output), check_exists=True, api_impl="exec"):
         output /= Path(remote_path_in).name
     destination = str(output.resolve())
     if not allow_unsafe and not checkSafePath('local', destination):
@@ -102,41 +83,6 @@ def downloadFile(machine: str, local_path_out: str, remote_path_in: str, *, allo
     wfapiLog(f'Copying local file {remote_path_in} to {destination}')
     local_api.localCopyFile(destination, remote_path_in, allow_unsafe=allow_unsafe)
     return destination
-
-
-def executeJob(machine: str, executable: str, arguments: list[str], nodes: int, ranks_per_node: int,
-               gpus_per_rank: int, time: str, queue: str, account: str, job_run_dir: str,
-               exclusive=True, allow_unsafe=False, name: str | None = None, *,
-               pre_launch: str | None = None, post_launch: str | None = None) -> str:
-    """Launch executable with arguments and optional shell phases on one local node.
-
-    Return the local job ID. ranks_per_node is the positive MPI rank count.
-    job_run_dir is checked unless allow_unsafe is True. name labels the job.
-    GPU count, walltime in seconds, queue, account, and exclusive are accepted
-    for API compatibility. machine identifies the local backend target.
-    """
-    if '~' in job_run_dir or '~' in executable:
-        raise ValueError("Paths containing '~' are not supported; use an explicit path")
-    if type(nodes) is not int or nodes != 1:
-        raise ValueError('Local execution requires nodes=1')
-    if type(ranks_per_node) is not int or ranks_per_node < 1:
-        raise ValueError('Local ranks_per_node must be a positive integer')
-    return local_api.executeJob(
-        executable, arguments, job_run_dir, allow_unsafe=allow_unsafe, name=name,
-        ranks=ranks_per_node, pre_launch=pre_launch, post_launch=post_launch, machine=machine,
-    )
-
-
-def executeBatchJobCompat(machine: str, script_body: str, nodes: int, ranks_per_node: int,
-                          gpus_per_rank: int, time: str, queue: str, account: str, job_run_dir: str,
-                          exclusive=True, allow_unsafe=False, name: str | None = None) -> str:
-    """Run script_body (str) in job_run_dir (str) and return the local job ID.
-
-    name labels the job and allow_unsafe bypasses the run-directory sandbox.
-    machine identifies the local target. Node/rank/GPU counts, walltime in
-    seconds, queue, account, and exclusive are accepted for API compatibility.
-    """
-    return local_api.executeJobScript(script_body, job_run_dir, allow_unsafe, name=name, machine=machine)
 
 
 def getJobState(machine: str, jobid: str) -> JobState:
@@ -160,17 +106,13 @@ def queryMachineStatus(machine: str, rtype='compute') -> bool:
     return True
 
 
-def getUsername(machine: str, *, implementation: str | None = None) -> str:
-    """Return the manager host username for machine; implementation must be None."""
-    if implementation is not None:
-        raise ValueError("Cannot specify an IRI implementation for machine='local'")
+def getUsername(machine: str) -> str:
+    """Return the manager host username for machine (str)."""
     return local_api.localUsername()
 
 
-def getUserAccountProjects(machine: str, *, implementation: str | None = None) -> list[str]:
-    """Return the local machine's empty project list; implementation must be None."""
-    if implementation is not None:
-        raise ValueError("Cannot specify an IRI implementation for machine='local'")
+def getUserAccountProjects(machine: str) -> list[str]:
+    """Return an empty project list for the local machine (str)."""
     return []
 
 
@@ -179,6 +121,6 @@ def getMachineQueues(machine: str) -> list[tuple[str, str]]:
     return []
 
 
-def getProjectAllocation(machine: str, project_name: str | None = None, *, implementation: str | None = None) -> list[dict]:
-    """Reject allocation queries for the local machine, which has no project accounting."""
+def getProjectAllocation(machine: str, project_name: str | None = None) -> list[dict]:
+    """Reject allocation queries for machine (str) and project_name (str | None) on the manager host."""
     raise NotImplementedError(f'Project allocation is unavailable for {machine!r}')

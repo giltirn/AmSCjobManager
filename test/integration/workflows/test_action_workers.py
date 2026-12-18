@@ -19,6 +19,7 @@ from unittest.mock import patch
 from amscjobmanager import logging as manager_logging
 from amscjobmanager.action_manager import ActionStatus, SimulatedCrash
 from amscjobmanager.actions_base import ActionClass
+from amscjobmanager.api_implementations import iri
 from amscjobmanager.api_actions import APIAction, WriteFile
 from amscjobmanager.compute_actions import ExecuteJobComputeAction
 from amscjobmanager.compute_action_manager import ComputeActions
@@ -30,6 +31,7 @@ from amscjobmanager.workers import Workers, WorkerInterrupted, getThreadCurrentW
 class ActionWorkerTests(unittest.TestCase):
     def setUp(self):
         """Create temporary durable state, capture logs, and initialize events."""
+        self.enterContext(patch.dict(iri.MACHINE_IMPLEMENTATIONS, {'machine': 'nersc'}))
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
@@ -240,7 +242,7 @@ class ActionWorkerTests(unittest.TestCase):
                 manager = WorkflowManager(database, poll_freq=.01)
                 actions = manager.workflow_data.action_man[ActionClass.COMPUTE]
                 self.assertEqual(actions.waitForAction(action_id, check_freq=.005), ActionStatus.COMPLETED)
-                poll.assert_called_once_with('local', 'remote-1')
+                poll.assert_called_once_with('local', 'remote-1', api_impl='exec')
                 self.assertFalse(manager.isAlive())
                 self.assertIsNone(manager._thread)
                 self.assertEqual(manager.workflow_data.workflowStatus(pending), ActionStatus.PENDING)
@@ -449,7 +451,7 @@ class ActionWorkerTests(unittest.TestCase):
             finally:
                 execution_finished.set()
 
-        def cancel(machine, key):
+        def cancel(machine, key, *, api_impl=None):
             """Cancel key (remote str ID) on machine (str) after execution has finished running."""
             self.assertTrue(execution_finished.is_set(), 'Cancellation overlapped execution')
             canceled.append(key)
@@ -551,7 +553,7 @@ class ActionWorkerTests(unittest.TestCase):
         challenge = Event()
         poll_questions = []
 
-        def status(machine, remote_id):
+        def status(machine, remote_id, *, api_impl=None):
             """Return active, or ask on the next poll and then return completed."""
             if challenge.is_set():
                 poll_questions.append(remote_id)
@@ -769,7 +771,7 @@ class ActionWorkerTests(unittest.TestCase):
         database = self.root / 'cancel-crash.sqlite'
         state = {'state': 'active'}
 
-        def cancel(machine, remote_id):
+        def cancel(machine, remote_id, *, api_impl=None):
             """Cancel remote_id (str) on machine (str), retaining the fake external effect."""
             state.update(state='canceled', exit_code=-15, exit_timestamp=1700000000.5)
 
@@ -777,7 +779,7 @@ class ActionWorkerTests(unittest.TestCase):
         action = ExecuteJobComputeAction('local', '', '', '60', '/bin/true', [], 1, 0, rundir=str(self.root), nodes=1)
         try:
             with patch('amscjobmanager.compute_actions.executeJob', return_value='remote-1'), \
-                 patch('amscjobmanager.compute_action_manager.getJobState', side_effect=lambda *args: state.copy()), \
+                 patch('amscjobmanager.compute_action_manager.getJobState', side_effect=lambda *args, **kwargs: state.copy()), \
                  patch('amscjobmanager.compute_action_manager.cancelJob', side_effect=cancel) as request:
                 workflow_id = workflows.enqueueWorkflow(action)
                 workflows.startWorkflows([workflow_id])
@@ -790,7 +792,7 @@ class ActionWorkerTests(unittest.TestCase):
                 self._progress_until(workflows, lambda: request.call_count == 1)
                 with self.assertRaises(SimulatedCrash):
                     manager.waitForAction(action_id, check_freq=.005)
-                request.assert_called_once_with('local', 'remote-1')
+                request.assert_called_once_with('local', 'remote-1', api_impl='exec')
                 self.assertEqual(manager.queryRecordedStatus(action_id)[0], ActionStatus.CANCELING)
                 self.assertIsNone(workflows.getActionDetails(action_id).execution.exit_timestamp)
         finally:
@@ -842,7 +844,7 @@ def submit(*args, **kwargs):
     """Persist the accepted remote name, returning its ID string."""
     (root / 'remote.json').write_text(json.dumps({'name': kwargs['name'], 'id': 'remote-1'}))
     return 'remote-1'
-def status(*args):
+def status(*args, **kwargs):
     """Ask during the initial status request, then return active."""
     if mode != 'active':
         logging.wfapiUserQuery('status', 'authenticate?')
@@ -900,7 +902,7 @@ os._exit(2)
                         manager_logging.wfapiUserQuery('write', 'allow?')
                     original(operation, workflow_id)
 
-                def status(machine, remote_id):
+                def status(machine, remote_id, *, api_impl=None):
                     """Return remote completion, with a fresh authorization question."""
                     manager_logging.wfapiUserQuery('status', 'authenticate?')
                     return {'state': 'completed'}
@@ -930,7 +932,7 @@ os._exit(2)
                             self.assertEqual((root / 'first').read_text(), 'checkpointed-sentinel')
                             self.assertEqual((root / 'second').read_text(), 'second')
                         elif mode == 'lost-id':
-                            find.assert_called_once_with('local', remote['name'])
+                            find.assert_called_once_with('local', remote['name'], api_impl='exec')
                         else:
                             find.assert_not_called()
                     self.assertEqual(len(questions), 1)

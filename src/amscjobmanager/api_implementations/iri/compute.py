@@ -10,7 +10,6 @@ import shlex
 import uuid
 from typing import Callable, List
 
-from ..local import withLocalFallback
 from ...job_state import JobState, TERMINAL_JOB_STATES
 from ...globals import checkSafePath
 from ...logging import wfapiLog
@@ -135,7 +134,6 @@ def _prepareComputeJobArguments(submit: Callable[..., str]) -> Callable[..., str
     return _submitPrepared
 
 
-@withLocalFallback
 @_prepareComputeJobArguments
 def executeJob(machine: str, executable: str, arguments: List[str], nodes: int, ranks_per_node: int,
                gpus_per_rank: int, time: str, queue: str, account: str,
@@ -149,8 +147,6 @@ def executeJob(machine: str, executable: str, arguments: List[str], nodes: int, 
     runs ``executable``.  ALCF runs ``pre_launch`` on the head node, then uses
     a shared-filesystem barrier to run ``post_launch`` on MPI rank zero after
     every rank has completed the executable.
-    For machine='local', nodes must equal one and ranks_per_node sets the local
-    rank count. A configured local MPI launcher is required for more than one rank.
     gpus_per_rank is the requested GPUs per MPI rank; zero omits the
     gpu_cores_per_process field from the IRI resource request.
     Machine-specific prepare_compute_arguments runs before path checks. On
@@ -165,7 +161,7 @@ def executeJob(machine: str, executable: str, arguments: List[str], nodes: int, 
         f"ranks/node:{ranks_per_node}, gpus/rank:{gpus_per_rank}, "
         f"time:{time}, queue:{queue}, account:{account}"
     )
-    if not allow_unsafe and not checkSafePath(machine, job_run_dir):
+    if not allow_unsafe and not checkSafePath(machine, job_run_dir, api_impl='iri'):
         raise Exception("Path is not below the privileged directory")
 
     implementation = getMachineImplementation(machine)
@@ -250,7 +246,6 @@ def executeJob(machine: str, executable: str, arguments: List[str], nodes: int, 
     )
 
 
-@withLocalFallback
 @_prepareComputeJobArguments
 def executeBatchJobCompat(machine: str, script_body: str,
                     nodes : int, ranks_per_node : int, gpus_per_rank : int,
@@ -292,7 +287,7 @@ def _submitPreparedBatchJob(machine: str, script_body: str,
 
     wfapiLog(f"Executing batch job on machine {machine} with nodes:{nodes}, ranks/node:{ranks_per_node}, gpus/rank:{gpus_per_rank}, time:{time}, queue:{queue}, account:{account}")
     
-    if not allow_unsafe and not checkSafePath(machine, job_run_dir):
+    if not allow_unsafe and not checkSafePath(machine, job_run_dir, api_impl='iri'):
         raise Exception("Path is not below the privileged directory")
 
     implementation = getMachineImplementation(machine)
@@ -357,13 +352,11 @@ def _submitPreparedBatchJob(machine: str, script_body: str,
     else:        
         raise Exception(f"Job submission failed, status: {status}, reason: { json.dumps(j,indent=2)}")
     
-@withLocalFallback
 def getJobState(machine: str, jobid: str) -> JobState:
     """Return state and available terminal process details for provider jobid (str).
 
-    machine identifies the configured IRI target or 'local'. Return JobState.
-    The optional exit_timestamp is the provider's terminal status time in Unix
-    seconds or, for local jobs, the time the worker observed process termination.
+    machine identifies a configured IRI target. Return a JobState dictionary.
+    The optional exit_timestamp is the provider's terminal status time in Unix seconds.
     """
     machine = machine.lower()
 
@@ -383,7 +376,6 @@ def getJobState(machine: str, jobid: str) -> JobState:
     return result
 
 
-@withLocalFallback
 def findJobByName(machine: str, name: str) -> str | None:
     """Return the remote job ID with an exact JobSpec name, if present."""
     machine = machine.lower()
@@ -407,9 +399,8 @@ def findJobByName(machine: str, name: str) -> str | None:
         offset += limit
     
     
-@withLocalFallback
 def cancelJob(machine: str, jobid: str):
-    """Cancel a compute job; local jobs stop their subprocess group."""
+    """Cancel provider jobid (str) on the configured IRI machine (str)."""
     machine = machine.lower()
 
     wfapiLog(f"Canceling job {machine}:{jobid}")

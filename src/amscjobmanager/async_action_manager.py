@@ -42,16 +42,16 @@ class AsyncActionExecutionDetails(ActionExecutionDetails):
 class AsyncActionManager(ActionManager):
     """Persist and reconcile asynchronous remote submissions and cancellation."""
 
-    def _queryStatusInternal(self, machine: str, api_key: str) -> JobState:
-        """Return a state observation for provider ID api_key (str) on machine (str)."""
+    def _queryStatusInternal(self, machine: str, api_key: str, api_impl: str | None = None) -> JobState:
+        """Return a state observation for api_key (str) on machine through optional api_impl."""
         raise NotImplementedError("Derived class must implement _queryStatusInternal")
 
-    def _findRemoteActionByName(self, machine, name):
-        """Return the remote API key for an action name, or None if absent."""
+    def _findRemoteActionByName(self, machine: str, name: str, api_impl: str | None = None) -> str | None:
+        """Return the provider ID for name on machine through api_impl, or None if absent."""
         return None
 
-    def _cancelActionInternal(self, machine: str, api_key: str) -> None:
-        """Request cancellation of provider action api_key (str) on machine (str) and return None."""
+    def _cancelActionInternal(self, machine: str, api_key: str, api_impl: str | None = None) -> None:
+        """Request cancellation of api_key (str) on machine through optional api_impl."""
         raise NotImplementedError("Derived class must implement _cancelActionInternal")
 
     def __init__(self, connection: LockedConnection, table_name, api_action_status_map : dict,
@@ -94,9 +94,11 @@ class AsyncActionManager(ActionManager):
 
         self._execution_view = f'{table_name}_execution'
         with self.conn as conn:
+            # Refresh the projection for databases created before actions stored api_impl.
+            conn.execute(f"DROP VIEW IF EXISTS {self._execution_view}")
             conn.execute(f"""
-                CREATE VIEW IF NOT EXISTS {self._execution_view} AS
-                SELECT e.*, a.workflow_id, a.action_status, a.details
+                CREATE VIEW {self._execution_view} AS
+                SELECT e.*, a.workflow_id, a.action_status, a.details, a.api_impl
                 FROM {self.table_name} e JOIN workflow_action_records a USING (action_id)
             """)
 
@@ -200,7 +202,7 @@ class AsyncActionManager(ActionManager):
         """
         with self.conn as conn:
             action = conn.execute(
-                f"SELECT machine, api_key, action_status, submission_attempts, "
+                f"SELECT machine, api_impl, api_key, action_status, submission_attempts, "
                 f"last_submission_attempt, submission_name FROM {self._execution_view} "
                 "WHERE action_id = ?", (action_id,),
             ).fetchone()
@@ -221,7 +223,7 @@ class AsyncActionManager(ActionManager):
         if api_key is None:
             #If the key was none, it may be just that the task was submitted but the key was not recorded. We can attempt to look it up using our idempotency info
             api_key = self._findRemoteActionByName(
-                action["machine"], action["submission_name"]
+                action["machine"], action["submission_name"], action["api_impl"]
             )
             if api_key is None and action["submission_attempts"] > 0:
                 # A missing lookup result does not yet establish non-submission:
@@ -244,14 +246,14 @@ class AsyncActionManager(ActionManager):
         if api_key is not None:
             #If the remote task was actually submitted, check its status. 
             #If it has already terminated we set the updated action status to the appropriate value, else we cancel it and leave the updated action status as CANCELED
-            observation = self._queryStatusInternal(action["machine"], api_key)
+            observation = self._queryStatusInternal(action["machine"], api_key, action["api_impl"])
             api_status = observation['state']
             with self.conn as conn:
                 self._recordStatusObservation(conn, action_id, api_status)
             if api_status in self.terminal_api_statuses:
                 action_status = self.api_action_status_map[api_status]
             else:
-                self._cancelActionInternal(action["machine"], api_key)
+                self._cancelActionInternal(action["machine"], api_key, action["api_impl"])
                 self._maybeSimulateCrash("remote_cancellation_completed")
 
         self._maybeSimulateCrash("before_cancellation_settlement")
@@ -272,7 +274,7 @@ class AsyncActionManager(ActionManager):
         """
         with self.conn as conn:
             action = conn.execute(
-                f"SELECT machine, details, workflow_id, api_key, action_status, submission_attempts, "
+                f"SELECT machine, api_impl, details, workflow_id, api_key, action_status, submission_attempts, "
                 f"last_submission_attempt, submission_name FROM {self._execution_view} WHERE action_id = ?",
                 (action_id,),
             ).fetchone()
@@ -288,7 +290,7 @@ class AsyncActionManager(ActionManager):
         if api_key is None and action["submission_attempts"] > 0:
             succeeded, api_key = self._callApiOperation(
                 action_id, self._findRemoteActionByName,
-                action["machine"], action["submission_name"],
+                action["machine"], action["submission_name"], action["api_impl"],
                 failure_message=(
                     f"Remote lookup failed for {self.table_name} action {action_id} "
                     f"(workflow {action['workflow_id']}, machine {action['machine']!r}); deferring reconciliation"
@@ -390,7 +392,7 @@ class AsyncActionManager(ActionManager):
         if current_status != ActionStatus.SCHEDULING.name:
             return action_id
         succeeded, observation = self._callApiOperation(
-            action_id, self._queryStatusInternal, action["machine"], api_key,
+            action_id, self._queryStatusInternal, action["machine"], api_key, action["api_impl"],
             failure_message=(
                 f"Status poll failed for {self.table_name} action {action_id} "
                 f"(workflow {action['workflow_id']}, machine {action['machine']!r}, remote ID {api_key!r}); "
@@ -481,11 +483,11 @@ class AsyncActionManager(ActionManager):
         intent wins over the returned poll result.
         """
         with self.conn as conn:
-            action = conn.execute(f'SELECT machine, api_key, action_status FROM {self._execution_view} WHERE action_id = ?',
+            action = conn.execute(f'SELECT machine, api_impl, api_key, action_status FROM {self._execution_view} WHERE action_id = ?',
                                   (action_id,)).fetchone()
         if ActionStatus[action['action_status']] not in ActionStatusGroup.LIVE.value:
             return
-        observation = self._queryStatusInternal(action['machine'], action['api_key'])
+        observation = self._queryStatusInternal(action['machine'], action['api_key'], action['api_impl'])
         api_status = observation['state']
         status = self.api_action_status_map[api_status]
         self._maybeSimulateCrash("before_status_settlement")

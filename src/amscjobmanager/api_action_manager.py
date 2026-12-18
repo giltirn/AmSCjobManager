@@ -1,11 +1,13 @@
 """Durable execution of synchronous API operation sequences."""
 
 import time
+from dataclasses import replace
 from typing import Literal
 from .actions_base import ActionClass, ActionDefinition
 
 from .action_manager import ActionManager, ActionStatus, SimulatedCrash, _unser
-from .api_actions import APIAction
+from .api_actions import APIAction, MachineAPIOperation
+from .api_general import MachineRouteError, resolveMachineImplementation
 from .action_info import ActionExecutionDetails, ManagedActionDetails, registerActionExecutionSchema
 from .logging import wfmanLog
 from .manager_config_models import ResourceLimits
@@ -59,6 +61,20 @@ class APIActions(ActionManager):
                 error TEXT
             )''')
 
+    def validateAction(self, action: ActionDefinition) -> APIAction:
+        """Validate an API action and return a copy with each machine route pinned."""
+        action = super().validateAction(action)
+        operations = []
+        for index, operation in enumerate(action.operations):
+            if isinstance(operation, MachineAPIOperation):
+                try:
+                    api_impl = resolveMachineImplementation(operation.machine, operation.api_impl)
+                except MachineRouteError as exc:
+                    raise MachineRouteError(f'API operation {index + 1} ({type(operation).__name__}): {exc}') from exc
+                operation = replace(operation, api_impl=api_impl)
+            operations.append(operation)
+        return replace(action, operations=operations)
+
     def _resourceSlots(self, action: ActionDefinition, workflow_id: int) -> tuple[tuple[str, str, int], ...]:
         """Return the local compute pool for stored action and owning workflow_id.
 
@@ -101,9 +117,13 @@ class APIActions(ActionManager):
             raise ValueError(f'Invalid next_operation {index} for {len(action.operations)} operations')
         for index in range(index, len(action.operations)):
             checkForThreadCurrentWorkerInterruption()
+            operation = action.operations[index]
+            if isinstance(operation, MachineAPIOperation):
+                # An unavailable saved route must leave the checkpoint recoverable.
+                resolveMachineImplementation(operation.machine, operation.api_impl)
             self._maybeSimulateCrash(f'api_operation_{index}_started')
             try:
-                action.operations[index].execute(row['workflow_id'])
+                operation.execute(row['workflow_id'])
             except (WorkerInterrupted, SimulatedCrash, DatabaseClosed, DatabaseFailed):
                 raise
             except Exception as exc:

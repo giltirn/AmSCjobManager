@@ -18,6 +18,7 @@ from support.action_manager_helpers import admitAction
 from amscjobmanager.action_manager import ActionStatus
 from amscjobmanager.action_summaries import registerActionSummarySchema
 from amscjobmanager.action_info import registerActionSchema
+from amscjobmanager.api_implementations import iri
 from amscjobmanager.actions_base import ActionClass, ComputeActionBase, ComputeSummary
 from amscjobmanager.compute_action_manager import ComputeActionFilter
 from amscjobmanager.compute_actions import ExecuteBatchScriptComputeAction, ExecuteJobComputeAction
@@ -52,6 +53,7 @@ class ComputeActionQueryTests(unittest.TestCase):
 
     def setUp(self):
         """Create isolated storage with deterministic supervision and no provider operations."""
+        self.enterContext(patch.dict(iri.MACHINE_IMPLEMENTATIONS, {'other': 'nersc', 'custom': 'nersc'}))
         self.workflows = WorkflowData(_test_action_manager_factories={ActionClass.COMPUTE: DirectComputeActions},
                             poll_freq=float('inf'))
         self.addCleanup(self.workflows.conn.close)
@@ -147,10 +149,11 @@ class ComputeActionQueryTests(unittest.TestCase):
         for action, action_id in ((self.action, executable_id), (batch, batch_id)):
             expected = {field.name: getattr(action, field.name) for field in fields(action)}
             self.assertIs(action.getActionDetails(), action)
-            self.assertEqual(self.computes.getActionDetails(action_id).definition, action)
+            stored = self.computes.getActionDetails(action_id).definition
+            self.assertEqual(stored.api_impl, 'iri')
             self.assertEqual(TypeAdapter(type(action)).dump_python(action.getActionDetails()), expected)
             self.assertEqual(action.getActionSummary().model_dump(), {'summary_type': 'compute', 'machine': action.machine, 'account': action.account,
-                'queue': action.queue, 'time': action.time, 'nodes': action.nodes, 'rundir': action.rundir})
+                'queue': action.queue, 'time': action.time, 'nodes': action.nodes, 'rundir': action.rundir, 'api_impl': None})
         self.assertNotIn('private', listing.model_dump_json())
         self.assertNotIn('/secret/program', listing.model_dump_json())
         self.assertEqual([result.rundir for result in listing.result], ['/tmp/run', '/remote/batch/run'])

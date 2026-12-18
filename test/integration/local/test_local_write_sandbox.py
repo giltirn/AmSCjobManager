@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import mock_open, patch
 
-from amscjobmanager import globals as manager_globals, local_api
+from amscjobmanager import api_general, globals as manager_globals, local_api
 from amscjobmanager.api_implementations.iri import filesystem
 
 
@@ -97,14 +97,15 @@ class LocalWriteSandboxTests(unittest.TestCase):
             read.assert_not_called()
 
     def test_local_download_copies_into_directory_and_forwards_override(self):
+        """Check that local dispatch resolves a directory output and passes through the override."""
         source = self.directory / "source.bin"
         source.write_bytes(b"payload")
         destination = self.directory / "output"
         destination.mkdir()
         with patch.object(local_api, "localCopyFile", wraps=local_api.localCopyFile) as copy:
             for allow_unsafe in (False, True):
-                result = filesystem.downloadFile(
-                    "local", str(destination), str(source), allow_unsafe=allow_unsafe,
+                result = api_general.downloadFile(
+                    "local", str(destination), str(source), allow_unsafe=allow_unsafe, api_impl="exec",
                 )
                 self.assertEqual(Path(result).read_bytes(), b"payload")
                 copy.assert_called_with(

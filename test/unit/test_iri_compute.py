@@ -124,7 +124,7 @@ class IRIComputePayloadTests(unittest.TestCase):
                         '300', 'debug', 'project', '/original/run')
                 self.assertEqual(submit.call_args.kwargs['data']['arguments'], ['original', 'target'])
                 self.assertEqual(submit.call_args.kwargs['data']['post_launch'], 'echo prepared')
-                safe_path.assert_called_with('target', '/sandbox/prepared')
+                safe_path.assert_called_with('target', '/sandbox/prepared', api_impl='iri')
                 self.assertEqual(arguments, ['original'])
 
     def test_alcf_executable_to_script_translation_prepares_arguments_only_once(self):

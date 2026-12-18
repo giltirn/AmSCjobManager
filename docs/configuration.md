@@ -90,10 +90,14 @@ are 10 compute slots per machine and five transfer slots per collection.
 
 To enable local MPI, add `"local_mpi_launcher": "mpiexec"` at the top level.
 This value is one executable name/path, without command-line options; spaces
-are treated literally, and `~` is rejected. Local executable jobs invoke
+are treated literally, and `~` is rejected. This enables the `mpi`
+implementation alongside `exec`. Select `api_impl="mpi"` for MPI compute stages
+and `api_impl="exec"` for direct execution. MPI executable jobs invoke
 `launcher -n RANKS executable arguments...`, where `RANKS` is
-`ranks_per_node`. Local execution requires `nodes=1`. Even one rank uses the
-launcher when configured.
+`ranks_per_node`, including for one rank. Local execution requires `nodes=1`.
+Batch scripts submitted with `api_impl="mpi"` may use `<MPIEXEC>` as an unquoted
+command word. The backend substitutes the shell-quoted launcher path, and
+the script supplies its own launcher arguments.
 Launcher lookup happens after pre-launch, allowing environment/module setup
 there. MPI must be installed separately. Omit the setting or use `null` to
 disable it; a new agent setup replaces the previous launcher setting.

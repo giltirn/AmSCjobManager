@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from amscjobmanager import WorkflowManager, manager_config
 from amscjobmanager.action_manager import ActionStatus, SimulatedCrash
+from amscjobmanager.api_implementations import iri
 from amscjobmanager.actions_base import ActionClass
 from amscjobmanager.api_actions import APIAction
 from amscjobmanager.compute_action_manager import ComputeActionFilter
@@ -86,6 +87,7 @@ class ResourceLimitsTests(unittest.TestCase):
             'iri_implementations': {}, 'sandbox_directories': {},
             'resource_limits': {'compute': {'LOCAL': 1}, 'default_compute': 2},
         }).resource_limits
+        self.enterContext(patch.dict(iri.MACHINE_IMPLEMENTATIONS, {"other": "nersc"}))
         workflows = WorkflowData(resource_limits=limits)
         self.addCleanup(workflows.conn.close)
 

@@ -78,8 +78,16 @@ class BinaryContent(BaseModel):
     base64: str = Field(description='Standard Base64-encoded binary file contents.')
 
 
+@dataclass
+class MachineAPIOperation(APIActionStageBase):
+    """Target machine (str) through the general API implementation api_impl (str | None)."""
+
+    machine: StrictStr
+    api_impl: StrictStr | None = field(default=None, kw_only=True)
+
+
 @registerAPIOperation
-class MakeDirectory(APIActionStageBase):
+class MakeDirectory(MachineAPIOperation):
     """Ensure a directory exists; successful replay leaves it unchanged.
 
     machine (str) is a configured target or 'local'; path (str) is the directory
@@ -87,23 +95,23 @@ class MakeDirectory(APIActionStageBase):
     The JSON discriminator type is 'make_directory'.
     """
 
-    machine: StrictStr
     path: StrictStr
     create_parents: StrictBool = True
 
     def execute(self, workflow_id: int) -> None:
         """Ensure the directory for positive workflow workflow_id (int); return None."""
         path = replaceWorkflowIdSubstring(self.path, workflow_id)
-        if not checkSafePath(self.machine, path):
+        api_impl = api.resolveMachineImplementation(self.machine, self.api_impl)
+        if api_impl != 'spoof' and not checkSafePath(self.machine, path, api_impl=api_impl):
             raise ValueError('Directory is outside the configured sandbox')
-        if api.isDirectory(self.machine, path, check_exists=True):
+        if api.isDirectory(self.machine, path, check_exists=True, api_impl=api_impl):
             return
         api.remoteMkdir(self.machine, path,
-                        create_parents=self.create_parents, allow_unsafe=False)
+                        create_parents=self.create_parents, allow_unsafe=False, api_impl=api_impl)
 
 
 @registerAPIOperation
-class WriteFile(APIActionStageBase):
+class WriteFile(MachineAPIOperation):
     """Write complete contents, overwriting a partial destination on replay.
 
     machine (str) selects a target or 'local'; path (str) is the complete
@@ -113,7 +121,6 @@ class WriteFile(APIActionStageBase):
     a base64 string; Python callers may supply raw bytes. type is 'write_file'.
     """
 
-    machine: StrictStr
     path: StrictStr
     content: StrictStr | bytes | BinaryContent
 
@@ -145,11 +152,12 @@ class WriteFile(APIActionStageBase):
         """Write contents for positive workflow workflow_id (int); return None."""
         content = self.content.encode('utf-8') if isinstance(self.content, str) else self.content
         api.uploadBytes(self.machine, replaceWorkflowIdSubstring(self.path, workflow_id),
-                        io.BytesIO(content), allow_unsafe=False)
+                        io.BytesIO(content), allow_unsafe=False,
+                        api_impl=self.api_impl)
 
 
 @registerAPIOperation
-class UploadFile(APIActionStageBase):
+class UploadFile(MachineAPIOperation):
     """Upload a small manager-host file, overwriting its destination on replay.
 
     machine (str) selects the destination target; dest_path (str) is its full
@@ -159,7 +167,6 @@ class UploadFile(APIActionStageBase):
     The JSON discriminator type is 'upload_file'.
     """
 
-    machine: StrictStr
     dest_path: StrictStr
     source_path: StrictStr
 
@@ -167,11 +174,12 @@ class UploadFile(APIActionStageBase):
         """Upload the file for positive workflow workflow_id (int); return None."""
         api.uploadSmallFile(self.machine, replaceWorkflowIdSubstring(self.dest_path, workflow_id),
                             replaceWorkflowIdSubstring(self.source_path, workflow_id),
-                            allow_unsafe=False, definitely_is_file=True)
+                            allow_unsafe=False, definitely_is_file=True,
+                            api_impl=self.api_impl)
 
 
 @registerAPIOperation
-class DownloadFile(APIActionStageBase):
+class DownloadFile(MachineAPIOperation):
     """Download a file synchronously to a checked manager-host destination.
 
     machine (str) selects the source target; dest_path (str) is a local filename
@@ -181,14 +189,14 @@ class DownloadFile(APIActionStageBase):
     The JSON discriminator type is 'download_file'.
     """
 
-    machine: StrictStr
     dest_path: StrictStr
     source_path: StrictStr
 
     def execute(self, workflow_id: int) -> None:
         """Download the file for positive workflow workflow_id (int); return None."""
         api.downloadFile(self.machine, replaceWorkflowIdSubstring(self.dest_path, workflow_id),
-                         replaceWorkflowIdSubstring(self.source_path, workflow_id), allow_unsafe=False)
+                         replaceWorkflowIdSubstring(self.source_path, workflow_id), allow_unsafe=False,
+                         api_impl=self.api_impl)
 
 
 @registerAPIOperation

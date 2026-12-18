@@ -3,13 +3,15 @@
 import math
 import sqlite3
 import time
+from dataclasses import replace
 from typing import Literal
 
 from pydantic import BaseModel, Field, StrictStr
 
 from .action_manager import ActionStatus, _unser
 from .async_action_manager import AsyncActionManager
-from .api_general import cancelJob, getJobState, findJobByName
+from .api_general import cancelJob, getJobState, findJobByName, resolveMachineImplementation
+from .actions_base import ActionDefinition, ComputeActionBase
 from .logging import wfmanLog
 from .job_state import JobState, TERMINAL_JOB_STATES
 
@@ -95,6 +97,7 @@ class ComputeActionSummary(BaseModel):
     action_id: int = Field(description='Positive global action database ID; not a workflow ID or stage/list position.')
     workflow_id: int = Field(description='Positive database ID of the owning workflow.')
     machine: str = Field(description='Target machine as recorded on the action.')
+    api_impl: str | None = Field(default=None, description='Saved general API implementation, if the action uses one.')
     rundir: str = Field(description='Stored run directory on the target machine, without local path normalization.')
     action_type: str = Field(description='Stored compute definition class name, for example ExecuteJobComputeAction.')
     action_status: ComputeActionStatusName = Field(description='Recorded ActionStatus name; WAITING includes manager holds, ACTIVE includes provider-queued work.')
@@ -497,14 +500,21 @@ class ComputeActions(AsyncActionManager):
             conn.execute('UPDATE computes SET exit_code = ?, exit_timestamp = ? WHERE action_id = ?',
                          (observation.get('exit_code'), observation.get('exit_timestamp'), action_id))
 
-    def _queryStatusInternal(self, machine: str, api_key: str) -> JobState:
-        """Return JobState for the provider job api_key (str) on machine (str)."""
-        return getJobState(machine, api_key)
+    def validateAction(self, action: ActionDefinition) -> ActionDefinition:
+        """Validate action and return a compute definition with a pinned implementation."""
+        action = super().validateAction(action)
+        if isinstance(action, ComputeActionBase):
+            return replace(action, api_impl=resolveMachineImplementation(action.machine, action.api_impl))
+        return action
 
-    def _findRemoteActionByName(self, machine, name):
-        """Return provider job ID (str | None) for machine/name (str), None if absent."""
-        return findJobByName(machine, name)
+    def _queryStatusInternal(self, machine: str, api_key: str, api_impl: str | None = None) -> JobState:
+        """Return JobState for job ID api_key (str) on machine (str) through api_impl (str | None)."""
+        return getJobState(machine, api_key, api_impl=api_impl)
 
-    def _cancelActionInternal(self, machine: str, api_key: str) -> None:
-        """Request cancellation of job api_key (str) on machine (str) and return None."""
-        cancelJob(machine, api_key)
+    def _findRemoteActionByName(self, machine: str, name: str, api_impl: str | None = None) -> str | None:
+        """Find job name (str) on machine (str) through api_impl (str | None); return its ID or None."""
+        return findJobByName(machine, name, api_impl=api_impl)
+
+    def _cancelActionInternal(self, machine: str, api_key: str, api_impl: str | None = None) -> None:
+        """Cancel job ID api_key (str) on machine (str) through api_impl (str | None); return None."""
+        cancelJob(machine, api_key, api_impl=api_impl)

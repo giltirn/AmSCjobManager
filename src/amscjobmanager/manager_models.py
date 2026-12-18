@@ -108,6 +108,20 @@ class MachineListing(BaseModel):
     """result (list[str]) lists configured machine names, including local."""
 
     result: list[str] = Field(description='Configured machine names, including local.')
+    implementations: dict[str, list[str]] = Field(description='Available general API implementation names by machine.')
+
+
+class MachineImplementationListing(BaseModel):
+    """Return result (list[str]) containing general API implementation names for one machine."""
+
+    result: list[str] = Field(description='Available general API implementation names for the selected machine.')
+
+
+class MachineRouteArguments(FunctionArguments):
+    """machine selects a target and api_impl optionally selects its general API implementation."""
+
+    machine: StrictStr = Field(min_length=1, description='Machine name, case-insensitive.')
+    api_impl: StrictStr | None = Field(default=None, description='General API implementation name. Required when several are configured.')
 
 
 class MachineQueue(BaseModel):

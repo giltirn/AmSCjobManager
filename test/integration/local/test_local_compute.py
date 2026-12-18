@@ -327,21 +327,39 @@ raise SystemExit(0 if all(status == 0 for status in statuses) else 1)
 
     def test_general_dispatch_passes_structured_execution_to_local_api(self):
         """Route a case-insensitive local target to the local structured job launcher."""
-        with patch.object(local_api, "executeJob", return_value="local-id") as submit, \
+        local_api.configureMPILauncher(str(self.launcher))
+        with patch.object(local_api, "executeCommand", return_value="local-id") as submit, \
              patch.object(local_api, "executeJobScript") as script:
             result = api.executeJob(
                 "LOCAL", "/bin/echo", ["a b"], nodes=1, ranks_per_node=4,
                 gpus_per_rank=0, time="60", queue="debug", account="test",
                 job_run_dir=str(self.directory), allow_unsafe=True, name="job-name",
-                pre_launch="echo pre", post_launch="echo post",
+                pre_launch="echo pre", post_launch="echo post", api_impl="mpi",
             )
             self.assertEqual(result, "local-id")
             submit.assert_called_once_with(
-                "/bin/echo", ["a b"], str(self.directory), allow_unsafe=True,
+                [str(self.launcher), "-n", "4", "/bin/echo", "a b"], str(self.directory), allow_unsafe=True,
                 name="job-name", pre_launch="echo pre", post_launch="echo post",
-                ranks=4, machine="local",
+                machine="local",
             )
             script.assert_not_called()
+
+    def test_local_dispatch_selects_mpi_for_one_rank_and_exec_for_a_literal_script(self):
+        """Exercise explicit backend selection when an MPI launcher is configured."""
+        local_api.configureMPILauncher(str(self.launcher))
+        with patch.object(local_api, "executeCommand", return_value="mpi-job") as submit, \
+             patch.object(local_api, "executeJobScript", return_value="batch-job") as script:
+            self.assertEqual(api.executeJob(
+                "local", "/bin/true", [], 1, 1, 0, "60", "", "", str(self.directory),
+                api_impl="mpi",
+            ), "mpi-job")
+            self.assertEqual(submit.call_args.args[0], [str(self.launcher), "-n", "1", "/bin/true"])
+            self.assertEqual(api.executeBatchJobCompat(
+                "local", "<MPIEXEC> /bin/true", 1, 1, 0, "60", "", "", str(self.directory),
+                api_impl="exec",
+            ), "batch-job")
+            script.assert_called_once_with("<MPIEXEC> /bin/true", str(self.directory),
+                                           False, name=None, machine="local")
 
     def test_executable_paths_reject_tilde_and_check_shared_outputs(self):
         with patch.object(local_api.subprocess, "Popen") as launch:

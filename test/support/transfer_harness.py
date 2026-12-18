@@ -139,15 +139,15 @@ class HarnessGlobusDataTransfers(DirectAsyncActions, GlobusDataTransfers):
             connection, scheduling_retry_delay=scheduling_retry_delay, **kwargs
         )
 
-    def _queryStatusInternal(self, machine, api_key):
+    def _queryStatusInternal(self, machine, api_key, api_impl=None):
         """Return the observed state dict for transfer api_key (str); machine is unused."""
         return {"state": self.harness.status(api_key)}
 
-    def _findRemoteActionByName(self, machine, name):
+    def _findRemoteActionByName(self, machine, name, api_impl=None):
         """Find name (str) in the harness; return ID (str | None). machine (str) is unused."""
         return self.harness.find(name)
 
-    def _cancelActionInternal(self, machine, api_key):
+    def _cancelActionInternal(self, machine, api_key, api_impl=None):
         """Cancel api_key (str) in the harness; machine (str) is unused. Return None."""
         self.harness.cancel(api_key)
 

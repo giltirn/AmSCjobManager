@@ -102,12 +102,14 @@ class GlobusDataTransfers(AsyncActionManager):
         return tuple(('transfers', endpoint, limits.transfers.get(endpoint, limits.default_transfers))
                      for endpoint in sorted(endpoints))
 
-    def _queryStatusInternal(self, machine, api_key):
-        """Return the observed state dict for transfer api_key (str); machine is unused."""
+    def _queryStatusInternal(self, machine, api_key, api_impl=None):
+        """Return observed state for transfer api_key (str) through the transfer service."""
         return {'state': globusTransferStatus(api_key)}
 
-    def _findRemoteActionByName(self, machine, name):
+    def _findRemoteActionByName(self, machine, name, api_impl=None):
+        """Find a transfer ID by exact label name (str), or return None."""
         return findGlobusTransferByLabel(name)
 
-    def _cancelActionInternal(self, machine, api_key):
+    def _cancelActionInternal(self, machine, api_key, api_impl=None):
+        """Request cancellation by transfer api_key (str) and return None."""
         cancelGlobusTransfer(api_key)

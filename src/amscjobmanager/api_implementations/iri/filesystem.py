@@ -9,7 +9,7 @@ import shutil
 from typing import List
 
 from ... import local_api
-from ..local import withLocalFallback
+from .. import local
 from ...globals import checkSafePath
 from ...logging import wfapiLog
 from ...utils import parseStatOutput
@@ -115,7 +115,6 @@ def _require_filesystem_operation(machine: str, operation: str) -> None:
 
 
 
-@withLocalFallback
 def remoteLs(machine: str, path: str)-> List[str]:
     """
     Query the contents of a path on a given machine
@@ -123,7 +122,7 @@ def remoteLs(machine: str, path: str)-> List[str]:
        machine - The name of the machine.
        path - The absolute path
     Return:
-       A list of provider filenames, or sorted absolute child paths locally
+       A list of provider filenames
 
     Uses GET with query parameters for API v1, or POST with a JSON body for
     API v2. Both versions submit an asynchronous directory-listing task.
@@ -157,19 +156,17 @@ def remoteLs(machine: str, path: str)-> List[str]:
 
 
 
-@withLocalFallback
 def remoteChmod(machine: str, path : str, mode : str, allow_unsafe = False):
     """Change path permissions on machine, returning None on success.
 
-    mode is a permission string such as '700'. For machine='local', numeric
-    and symbolic chmod modes are supported and symlinks are followed. Unless
-    allow_unsafe is True, the target must pass the machine's sandbox checks.
+    mode is a permission string such as '700'. Unless allow_unsafe is True,
+    the target must pass the machine's sandbox checks.
     """
     machine = machine.lower()
     wfapiLog(f"Changing permissions of file {machine}:{path} to {mode}")
     _require_filesystem_operation(machine, "remoteChmod")
     
-    if not allow_unsafe and not checkSafePath(machine, path):
+    if not allow_unsafe and not checkSafePath(machine, path, api_impl='iri'):
         raise Exception("Path is not a subdirectory of the sandbox path")
 
     if not pathlib.Path(path).is_absolute():
@@ -191,7 +188,6 @@ def remoteChmod(machine: str, path : str, mode : str, allow_unsafe = False):
 
 
     
-@withLocalFallback
 def remoteMkdir(machine: str, path: str, create_parents = True, allow_unsafe = False):
     """
     Create a directory on the remote machine. This is an unsafe action as it is not confined to the sandbox directory, and thus should not be exposed as a tool without safeguards
@@ -206,7 +202,7 @@ def remoteMkdir(machine: str, path: str, create_parents = True, allow_unsafe = F
 
     wfapiLog(f"Creating directory {machine}:{path}")
     
-    if not allow_unsafe and not checkSafePath(machine, path):
+    if not allow_unsafe and not checkSafePath(machine, path, api_impl='iri'):
         raise Exception(f"Path {path} is not a subdirectory of the sandbox path")
 
     if not pathlib.Path(path).is_absolute():
@@ -228,9 +224,8 @@ def remoteMkdir(machine: str, path: str, create_parents = True, allow_unsafe = F
         raise Exception(f"Directory creation failed, response: {json.dumps(j, indent=2)}")
 
 
-@withLocalFallback
 def pathStat(machine: str, remote_path: str, dereference=True, *, raw=False) -> dict | str:
-    """Inspect path metadata locally or through the configured IRI/Globus backend.
+    """Inspect path metadata through the configured IRI or Globus backend.
 
     machine selects a machine; remote_path is absolute remotely. dereference
     selects link-target metadata (True) or link metadata (False). Return a dict
@@ -272,7 +267,6 @@ def pathStat(machine: str, remote_path: str, dereference=True, *, raw=False) -> 
     return parseStatOutput(output)
 
 
-@withLocalFallback
 def pathType(machine: str, remote_path: str)->str:
     """
     Run 'file' on the provided path, identifying whether a file or directory
@@ -305,7 +299,6 @@ def pathType(machine: str, remote_path: str)->str:
     
 
 
-@withLocalFallback
 def uploadBytes(machine: str, remote_path: str, content: io.BytesIO, allow_unsafe = False):
     """
     Upload file contents as bytes to a remote path (max 5242880 Bytes)
@@ -318,7 +311,7 @@ def uploadBytes(machine: str, remote_path: str, content: io.BytesIO, allow_unsaf
     machine = machine.lower()
     wfapiLog(f"Uploading binary data to {machine}:{remote_path}")
     
-    if not allow_unsafe and not checkSafePath(machine, remote_path):
+    if not allow_unsafe and not checkSafePath(machine, remote_path, api_impl='iri'):
         raise Exception("Path is not below the privileged directory")
     
     if not pathlib.Path(remote_path).is_absolute():
@@ -356,7 +349,6 @@ def uploadBytes(machine: str, remote_path: str, content: io.BytesIO, allow_unsaf
         raise Exception(f"Upload failed, status: {j["status"]},  response: {json.dumps(j,indent=2)}")        
 
 
-@withLocalFallback
 def downloadFileContents(machine: str, remote_path: str)->str:
     """
     Download a (small) remote file. Returns the file contents as a string (base64 or plaintext encoded, depending on the file)
@@ -364,8 +356,7 @@ def downloadFileContents(machine: str, remote_path: str)->str:
        machine - The name of the machine.
        remote_path - The absolute path on the remote machine
 
-    machine='local' reads directly from the manager host. Local and Globus
-    fallback reads return UTF-8 plaintext for files identified as text or empty,
+    Globus fallback reads return UTF-8 plaintext for files identified as text or empty,
     and an ASCII base64 string otherwise. Reads are not sandbox-restricted.
     """
     if "~" in remote_path:
@@ -383,7 +374,7 @@ def downloadFileContents(machine: str, remote_path: str)->str:
         staging_file = temporary_directory / remote_filename
         try:
             downloadFileGlobus(machine, str(staging_file), remote_path)
-            return downloadFileContents("local", str(staging_file))
+            return local.downloadFileContents("local", str(staging_file))
         finally:
             shutil.rmtree(temporary_directory, ignore_errors=True)
 
@@ -407,7 +398,6 @@ def downloadFileContents(machine: str, remote_path: str)->str:
     else:
         raise Exception(f"Download failed, response: { json.dumps(j,indent=2)}")        
 
-@withLocalFallback
 def downloadFile(machine: str, local_path_out: str, remote_path_in: str, *,
                  allow_unsafe=False)->str:
     """Download a source file to a local filename or existing directory.
@@ -427,7 +417,7 @@ def downloadFile(machine: str, local_path_out: str, remote_path_in: str, *,
     if "~" in remote_path_in:
         raise ValueError("Paths containing '~' are not supported; use an explicit path")
     output_path = pathlib.Path(local_api.getAbsoluteLocalPath(local_path_out))
-    if isDirectory("local", str(output_path), check_exists=True):
+    if isDirectory("local", str(output_path), check_exists=True, api_impl="exec"):
         output_path /= pathlib.PurePosixPath(remote_path_in).name
     local_path_out = str(output_path.resolve())
     if not allow_unsafe and not checkSafePath("local", local_path_out):

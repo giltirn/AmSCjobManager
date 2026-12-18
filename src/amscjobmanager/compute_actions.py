@@ -30,7 +30,12 @@ class ExecuteBatchScriptComputeAction(ComputeActionBase):
         workflow_id (positive int) is the owning workflow database ID, unused by
         this submission. name (str | None) supplies the optional remote job name.
         """
-        return executeBatchJobCompat(self.machine, self.script_body, self.nodes, self.ranks_per_node, self.gpus_per_rank,  time=self.time, queue=self.queue, account=self.account, job_run_dir=self.rundir, exclusive=self.exclusive, allow_unsafe=False, name=name)
+        return executeBatchJobCompat(
+            self.machine, self.script_body, self.nodes, self.ranks_per_node, self.gpus_per_rank,
+            time=self.time, queue=self.queue, account=self.account, job_run_dir=self.rundir,
+            exclusive=self.exclusive, allow_unsafe=False, name=name,
+            api_impl=self.api_impl,
+        )
 
 
 @registerActionSchema
@@ -67,4 +72,5 @@ class ExecuteJobComputeAction(ComputeActionBase):
             job_run_dir=self.rundir, exclusive=self.exclusive,
             allow_unsafe=False, name=name, pre_launch=self.pre_launch,
             post_launch=self.post_launch,
+            api_impl=self.api_impl,
         )

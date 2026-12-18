@@ -55,14 +55,16 @@ choose their backend during import, so set the environment variable before
 importing the library rather than changing this value on a running server.
 """
 
-def checkSafePath(machine: str, path: str | pathlib.Path, *, allow_tmp: bool = True)->bool:
+def checkSafePath(machine: str, path: str | pathlib.Path, *, allow_tmp: bool = True,
+                  api_impl: str | None = None) -> bool:
     """Check filesystem sandbox membership, validating registered roots before access.
 
     machine (str) is a case-insensitive target; path (str | pathlib.Path) is the
     filesystem location to authorize. Reject '~' and resolve symlinks here before
     comparing with roots; the caller's path is not modified. allow_tmp (bool,
     default True) permits /tmp without a configured root. Return bool: True for
-    permitted paths, False outside the allowed roots.
+    permitted paths, False outside the allowed roots. api_impl selects the route
+    used to validate a sandbox root. Local roots use the shared host filesystem.
 
     Local paths under /tmp are writable even without local configuration.
     Set allow_tmp=False to require a configured sandbox directory even for
@@ -90,7 +92,10 @@ def checkSafePath(machine: str, path: str | pathlib.Path, *, allow_tmp: bool = T
 
     # Validate once, then read the current registrations so removals made during
     # authentication, directory probes, or user input are reflected in the check.
-    validateSandboxDirs(machine)
+    if api_impl is None:
+        validateSandboxDirs(machine)
+    else:
+        validateSandboxDirs(machine, api_impl=api_impl)
     with _sandbox_lock:
         roots = list((remote_workdir or {}).get(machine, []))
     return any(root.validated and path_p.is_relative_to(pathlib.Path(root.path).resolve()) for root in roots)
@@ -119,8 +124,8 @@ def addSandboxDirs(dirs: Dict[str,str | List[str]], warn_unavailable=True, *,
 
     dirs (dict[str, str | list[str]]) maps case-insensitive machines to root
     strings. Reject '~'; duplicate registrations are ignored. warn_unavailable
-    (bool, default True) warns when a machine's IRI implementation is not
-    configured; those machines are skipped. replace (bool, default False) clears
+    (bool, default True) warns when a machine has no configured implementation;
+    those machines are skipped. replace (bool, default False) clears
     prior registrations and cached validation. Return None without directory probes, creation
     queries, or authentication. Both local and remote roots await validation by
     a subsequent sandbox check or explicit validateSandboxDirs call.
@@ -133,7 +138,7 @@ def addSandboxDirs(dirs: Dict[str,str | List[str]], warn_unavailable=True, *,
                 raise ValueError("Sandbox paths containing '~' are not supported")
     configured_machines = None
     if api_impl == "IRI":
-        from .api_implementations.iri.resources import getKnownMachines
+        from .api_general import getKnownMachines
         configured_machines = set(getKnownMachines())
     with _sandbox_lock:
         if replace:
@@ -147,8 +152,7 @@ def addSandboxDirs(dirs: Dict[str,str | List[str]], warn_unavailable=True, *,
         if configured_machines is not None and machine not in configured_machines:
             if warn_unavailable:
                 warnings.warn(
-                    f"Ignoring sandbox directory for {machine!r}: its IRI "
-                    "implementation is not configured",
+                    f"Ignoring sandbox directory for {machine!r}: the machine is not configured",
                     RuntimeWarning,
                     stacklevel=2,
                 )
@@ -195,10 +199,11 @@ def removeSandboxDirs(dirs: Dict[str, str | List[str]]) -> None:
                                   machine: [root for root in remote_workdir[machine] if root.path not in removed]}
 
 
-def validateSandboxDirs(machine: str) -> None:
+def validateSandboxDirs(machine: str, *, api_impl: str | None = None) -> None:
     """Validate pending sandbox paths for one machine, once successfully checked.
 
-    machine (str) is a case-insensitive configured target. Return None when no
+    machine (str) is a case-insensitive configured target. api_impl (str | None)
+    selects the route for probes and directory creation. Return None when no
     registered roots remain unchecked. Concurrent callers for the same machine
     wait for validation; other machines and registration updates can proceed.
     Missing directories retain the existing interactive creation behavior.
@@ -210,7 +215,13 @@ def validateSandboxDirs(machine: str) -> None:
     global remote_workdir
     machine = machine.lower()
     from .api_general import isDirectory, remoteMkdir
+    from .local_api import getMPILauncher
     from .utils import queryYesNo
+
+    # Both local execution implementations use the manager host's filesystem.
+    if api_impl is None and machine == 'local' and getMPILauncher() is not None:
+        api_impl = 'exec'
+    route = {} if api_impl is None else {'api_impl': api_impl}
 
     with _sandbox_lock:
         if all(root.validated for root in (remote_workdir or {}).get(machine, [])):
@@ -226,9 +237,9 @@ def validateSandboxDirs(machine: str) -> None:
             if not pending:
                 return
             for registration in pending:
-                if not isDirectory(machine, registration.path.rstrip("/") or "/"):
+                if not isDirectory(machine, registration.path.rstrip("/") or "/", **route):
                     if queryYesNo(f"Directory {registration.path} on machine {machine} does not exist, do you want to create it?"):
-                        remoteMkdir(machine, registration.path, allow_unsafe=True)
+                        remoteMkdir(machine, registration.path, allow_unsafe=True, **route)
                     else:
                         raise Exception(f"Directory {registration.path} on machine {machine} does not exist")
 

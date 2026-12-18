@@ -12,15 +12,11 @@ from typing import Literal, Union, List, Optional, Tuple
 def listSpecialGlobusEndpoints():
     return ["fake_endpoint1","fake_endpoint2"]
 
-def getUsername(machine: str | None = None, *, implementation: str | None = None) -> str:
-    """Return a simulated remote username, or run whoami for the local machine."""
-    if machine is not None and machine.lower() == "local":
-        if implementation is not None:
-            raise ValueError("Cannot specify an IRI implementation for machine='local'")
+def getUsername(machine: str) -> str:
+    """Return a simulated remote username or the real username for machine='local'."""
+    if machine.lower() == "local":
         from ...local_api import localUsername
         return localUsername()
-    if machine is None and implementation is None:
-        raise ValueError("Specify machine or implementation")
     return "spoof_user"
 
 def setupWorkflowAgentFromConfig(config) -> dict:
@@ -270,15 +266,12 @@ def queryMachineStatus(machine: str, rtype="compute")-> bool:
     return True
 
 def getKnownMachines():
-    return list(globals.remote_workdir.keys()) + ["local"]
+    return list(globals.remote_workdir or {}) + ["local"]
 
 def getUserAccountProjects(machine: str) -> list[str]:
     """Return simulated account names for machine (str), or [] for case-insensitive local."""
     if machine.lower() == 'local':
         return []
-    if machine not in getKnownMachines():
-        raise Exception(f"Invalid machine: {machine}")
-    
     return ["my_proj1", "my_proj2"]
 
 
@@ -403,7 +396,7 @@ def downloadFile(machine: str, local_path_out: str, remote_path_in: str, *,
     if "~" in remote_path_in:
         raise ValueError("Paths containing '~' are not supported; use an explicit path")
     output_path = Path(getAbsoluteLocalPath(local_path_out))
-    if isDirectory("local", str(output_path), check_exists=True):
+    if isDirectory("local", str(output_path), check_exists=True, api_impl="exec"):
         output_path /= PurePosixPath(remote_path_in).name
     output_path = output_path.resolve()
     if not allow_unsafe and not globals.checkSafePath("local", output_path):

@@ -7,6 +7,25 @@ The top-level package exports `WorkflowManager`, `WorkflowData`, and
 `ActionStatus`. The interfaces below describe the current Python API; provider
 support and sandbox enforcement are detailed in the linked guides.
 
+Machine-scoped calls accept a keyword-only `api_impl` to select the
+**general API implementation**, such as `iri`, `exec`, or `mpi`. Omit it
+when the target has one configured implementation. When several implementations are
+configured, choose one explicitly. Use `api.getMachineImplementations(machine)`
+to list configured routes. `api_impl="spoof"` explicitly selects simulation for
+any machine. Setting `AMSC_JOB_MANAGER_API_IMPL=SPOOF` before import routes
+calls through simulation while discovery still reports configured implementations.
+The IRI-specific module accepts `implementation` for provider-scoped queries
+such as a lookup by `nersc`.
+
+Compute stages and machine-targeted API operations accept the same selector.
+The workflow manager stores the effective route when it accepts a submission.
+On first reopen, the manager saves missing routes in existing databases.
+Remote actions use IRI, and local filesystem operations use `exec`. Local
+compute actions use `mpi` if they request multiple ranks per node or if
+`local_mpi_launcher` is configured at reopen. Other local compute actions
+use `exec`. A saved `mpi` route requires a configured launcher when used.
+Globus transfer stages specify collections and paths.
+
 Filesystem path arguments and configured paths reject `~` on all machines,
 including with `allow_unsafe=True`. Supply explicit account-specific paths;
 the library does not expand paths using the manager host's username.
@@ -157,13 +176,15 @@ signal. See [workflows](workflows.md) for parameter meanings.
 | `api.getKnownMachines()` | List of machine names available through configured providers, plus `local`. |
 | `api.queryMachineStatus(machine, rtype="compute")` | Boolean for `current_status == "up"`; local is `True`. Storage selection can require a path unavailable in this convenience signature; use resource discovery/`getResource` when necessary. |
 | `api.getMachineQueues(machine)` | Configured `(name, description)` pairs, or an empty list for `local`. Discovery leaves queue definitions to the configuration. |
-| `api.getUserAccountProjects(machine)` | Configured account/project names plus unique discovered names, merged in memory. Returns an empty list for `local`. IRI also supports querying by `implementation=`. Without discovery or configured names for a remote target, raises configuration guidance. |
-| `api.getProjectAllocation(machine, project_name)` | List of allocation dictionaries returned for a discovered project ID. Fields depend on the provider; configured account names alone cannot supply this query. |
-| `api.getUsername(machine=None, *, implementation=None)` | Username; exactly one target is required. `machine="local"` runs `whoami`; remote IRI needs API v2. |
+| `api.getUserAccountProjects(machine, *, api_impl=None)` | Configured account/project names plus unique discovered names, merged in memory. Returns an empty list for `local`. Without discovery or configured names for a remote target, raises configuration guidance. |
+| `api.getProjectAllocation(machine, project_name, *, api_impl=None)` | List of allocation dictionaries returned for a discovered project ID. Fields depend on the provider; configured account names alone cannot supply this query. Local allocation queries are unsupported. |
+| `api.getUsername(machine, *, api_impl=None)` | Username for the selected machine and backend. `machine="local"` runs `whoami`; remote IRI needs API v2. |
 | `api.listSpecialGlobusEndpoints()` | Configured endpoint tags. |
 
 Import `iri` from `amscjobmanager.api_implementations` for provider-specific
-operations. It exports `getResources(...)`,
+operations. Its `getUsername`, `getUserAccountProjects`, and
+`getProjectAllocation` also accept `implementation=` for provider-scoped calls.
+It exports `getResources(...)`,
 `getResource(resource_id, *, machine=None, implementation=None)`,
 `getResourceID(machine, rtype="compute", path=None)`, `getMountedFilesystems(machine)`,
 and `getStorageResourcePaths(machine)`. See their source in

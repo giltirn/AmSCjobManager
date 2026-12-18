@@ -5,6 +5,7 @@ database crash boundaries; the worker regression suite covers real supervision.
 """
 
 import json
+from dataclasses import replace
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -80,7 +81,9 @@ class WorkflowStorageTests(unittest.TestCase):
         self.assertEqual([row['workflow_stage'] for row in rows], [0, 1, 2])
         self.assertEqual([row['action_class'] for row in rows], ['API', 'COMPUTE', 'TRANSFER'])
         self.assertEqual([row['action_type'] for row in rows], [type(stage).__name__ for stage in stages])
-        self.assertEqual([_unser(row['details']) for row in rows], stages)
+        stored = [_unser(row['details']) for row in rows]
+        self.assertIsNone(stages[1].api_impl)
+        self.assertEqual(stored, [stages[0], replace(stages[1], api_impl='exec'), stages[2]])
         self.assertTrue(all(row['action_status'] == 'PENDING' for row in rows))
         self.assertEqual(json.loads(rows[1]['depends_on']), expression)
         self.assertEqual(json.loads(rows[2]['depends_on']), 'computed')

@@ -44,6 +44,7 @@ class ExplicitPathTests(unittest.TestCase):
             query.assert_not_called()
 
     def test_local_operations_reject_tilde_even_with_unsafe_override(self):
+        """Check that local writes and routed downloads reject ambiguous paths."""
         # Rejection is path validation, independent of sandbox bypasses.
         bad = str(self.directory / "ambiguous~")
         operations = (
@@ -52,8 +53,8 @@ class ExplicitPathTests(unittest.TestCase):
             lambda unsafe: local_api.localCopyFile(bad, "/source", allow_unsafe=unsafe),
             lambda unsafe: local_api.localCopyFile("/output", bad, allow_unsafe=unsafe),
             lambda unsafe: local_api.executeJobScript("true", bad, allow_unsafe=unsafe),
-            lambda unsafe: filesystem.downloadFile("local", bad, "/source", allow_unsafe=unsafe),
-            lambda unsafe: filesystem.downloadFile("local", "/output", bad, allow_unsafe=unsafe),
+            lambda unsafe: api_general.downloadFile("local", bad, "/source", allow_unsafe=unsafe, api_impl="exec"),
+            lambda unsafe: api_general.downloadFile("local", "/output", bad, allow_unsafe=unsafe, api_impl="exec"),
         )
         with patch.object(local_api.subprocess, "run") as run, \
              patch.object(local_api.threading, "Thread") as worker:

@@ -9,10 +9,10 @@
 | `ModuleNotFoundError: amscjobmanager` | Install into the interpreter running the application with `python -m pip install -e .`. |
 | Syntax error while importing | Use Python 3.12 or newer, as required by the package metadata. |
 | Real IRI behavior when SPOOF was expected | Set `AMSC_JOB_MANAGER_API_IMPL` before any package import, then restart the process/kernel. |
-| “setupWorkflowAgent has not been called” | Call `setupManager(config)` or `api.setupWorkflowAgentFromConfig(config)` before path/API operations. |
+| “setupWorkflowAgent has not been called” | Call `setupManager(config)` before path or API operations. |
 | Unknown machine or implementation | Check configured providers and names returned by `getKnownMachines()`. A provider tag, machine name, and collection UUID are different targets. |
 | Paths containing `~` are rejected | Supply the intended user's explicit path. Local and remote usernames/home directories can differ; the library does not infer either. The rule also applies with `allow_unsafe=True`. |
-| Discovery demands a cache directory | Set `iri_config_cache_directory`. Unknown providers also need an API URL and version for unattended use. |
+| Discovery demands a cache directory | Set `site_configuration_directory`. For a new provider, pass `--api-url` and `--api-version` to the discovery utility. |
 | Missing sandbox creation prompt | Pre-create intended directories, or run initialization interactively and approve their creation. Pending remote validation can occur on first provider use. |
 
 The template generator preserves an existing file. If its placeholders appear

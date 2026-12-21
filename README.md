@@ -82,13 +82,10 @@ For a real calculation, see the [MPI workflow example](examples/README.md).
 It uploads C++ source, compiles in pre-launch, runs MPI under `WorkflowManager`,
 then downloads and verifies the result on local or configured IRI machines.
 
-For real operations, select IRI before importing the package and initialize it
-from a configuration file:
+For real operations, leave `AMSC_JOB_MANAGER_API_IMPL` unset and initialize
+from a configuration file.
 
 ```python
-import os
-os.environ["AMSC_JOB_MANAGER_API_IMPL"] = "IRI"
-
 from amscjobmanager.manager_config import readManagerConfigFile, setupManager
 
 config = readManagerConfigFile("manager-config.json")

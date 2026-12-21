@@ -3,12 +3,22 @@
 import base64
 import io
 from pathlib import Path
+from types import ModuleType
 
 from ... import local_api
 from ...globals import checkSafePath
 from ...job_state import JobState
 from ...logging import wfapiLog
 from ...utils import parseStatOutput
+from . import local_exec, local_mpi
+
+
+def getMachineBackends() -> dict[str, ModuleType]:
+    """Return the manager host's backend modules indexed by available implementation name."""
+    backends = {"exec": local_exec}
+    if local_api.getMPILauncher() is not None:
+        backends["mpi"] = local_mpi
+    return backends
 
 
 def remoteLs(machine: str, path: str) -> list[str]:

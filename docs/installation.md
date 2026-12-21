@@ -37,10 +37,11 @@ SQLite database, simulates remote actions, prints their progression, and removes
 its temporary directory when finished. It does not run the calculation or
 transfer its data. See the [example walkthrough](workflows.md).
 
-## Select an implementation
+## Simulate API operations
 
-`AMSC_JOB_MANAGER_API_IMPL` accepts `IRI` (the default) or `SPOOF`. Set it before
-**any** `amscjobmanager` import, including imports from submodules:
+Leave `AMSC_JOB_MANAGER_API_IMPL` unset for normal machine-based routing.
+`SPOOF` is the only supported override. Set it before any `amscjobmanager`
+import, including imports from submodules.
 
 ```python
 import os
@@ -49,9 +50,9 @@ os.environ["AMSC_JOB_MANAGER_API_IMPL"] = "SPOOF"
 from amscjobmanager import WorkflowManager
 ```
 
-The choice is process-wide and happens at import time. Use a fresh Python
-process or notebook kernel to change it. Local execution uses the IRI selection
-with `machine="local"`; there is no `LOCAL` environment setting.
+The override is process-wide and takes effect at import time. Use a fresh
+Python process or notebook kernel to change it. For real local execution,
+leave the variable unset and use `machine="local"`.
 
 ## Prepare a real configuration
 

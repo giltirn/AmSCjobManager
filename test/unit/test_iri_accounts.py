@@ -35,9 +35,9 @@ class IRIAccountTests(unittest.TestCase):
 
     def test_olcf_configured_accounts_work_without_discovery_or_authentication(self):
         """Unsupported discovery uses configured names, with no account API request."""
-        config = ManagerConfig(iri_implementations={"OLCF": {
+        config = ManagerConfig(implementations={"iri": {"providers": {"OLCF": {
             "token_path": "/fake/pat.json", "token_type": "amsc_pat", "accounts": ["phy157", "phy157", " other "],
-        }}, sandbox_directories={})
+        }}}}, sandbox_directories={})
         state.setupWorkflowAgentFromConfig(config)
         self.assertEqual(resources.getUserAccountProjects("FRONTIER"), ["phy157", "other"])
         self.assertEqual(resources.getUserAccountProjects(implementation="OLCF"), ["phy157", "other"])
@@ -48,7 +48,7 @@ class IRIAccountTests(unittest.TestCase):
     def test_missing_olcf_accounts_explain_the_required_config_field(self):
         """A site without discovery must explain how to supply account names."""
         state.setupWorkflowAgent({"olcf": {"token_path": "/fake/pat.json"}}, None, {})
-        with self.assertRaisesRegex(RuntimeError, r"iri_implementations\.olcf\.accounts") as error:
+        with self.assertRaisesRegex(RuntimeError, r"implementations\.iri\.providers\.olcf\.accounts") as error:
             resources.getUserAccountProjects("frontier")
         self.assertIn("discovery is unavailable", str(error.exception))
         self.get.assert_not_called()
@@ -83,7 +83,7 @@ class IRIAccountTests(unittest.TestCase):
         """An account API failure with no fallback includes the original cause."""
         failure = RuntimeError("HTTP 401 unauthorized")
         self.get.side_effect = failure
-        with self.assertRaisesRegex(RuntimeError, r"iri_implementations\.nersc\.accounts") as error:
+        with self.assertRaisesRegex(RuntimeError, r"implementations\.iri\.providers\.nersc\.accounts") as error:
             resources.getUserAccountProjects(implementation="nersc")
         self.assertIs(error.exception.__cause__, failure)
         self.assertIn("401", str(error.exception))
@@ -116,14 +116,15 @@ class IRIAccountTests(unittest.TestCase):
         """Discovery merges only runtime state; another setup discards previous names."""
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.json"
-            text = json.dumps({"iri_implementations": {"nersc": {"token_path": "/fake/token.json", "accounts": ["manual"]}},
+            text = json.dumps({"schema_version": 2, "implementations": {"iri": {"providers": {
+                "nersc": {"token_path": "/fake/token.json", "accounts": ["manual"]}}}},
                                "sandbox_directories": {}})
             path.write_text(text)
             config = readManagerConfigFile(path)
             state.setupWorkflowAgentFromConfig(config)
             self.get.return_value = [{"name": "discovered", "id": "id"}]
             self.assertEqual(resources.getUserAccountProjects(implementation="nersc"), ["manual", "discovered"])
-            self.assertEqual(config.iri_implementations["nersc"].accounts, ["manual"])
+            self.assertEqual(config.implementations.iri.providers["nersc"].accounts, ["manual"])
             self.assertEqual(path.read_text(), text)
             state.setupWorkflowAgent({"olcf": {"token_path": "/fake/pat.json", "accounts": ["different"]}}, None, {})
             self.assertEqual(state._implementation_accounts, {"olcf": ["different"]})

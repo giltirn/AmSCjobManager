@@ -15,11 +15,10 @@ Use refresh=True to replace cached configuration after a fresh discovery.
 A cache miss requires an authenticated implementation client, or token_path
 and token_type arguments to create one. Cache hits do not authenticate.
 
-Manager configuration can select this through an implementation entry with
-api_url and the top-level iri_config_cache_directory setting. Unknown providers
-prompt for their API URL and version if omitted. Cached definitions use the shared
-site configuration format. Only the IRI payload is registered;
-metadata preserves raw API responses and records which sections were discovered.
+The manager configuration supplies credentials and the site configuration
+directory. For a new provider, pass the API URL and version to discovery.
+Site definitions separate the operational IRI payload from discovery
+metadata such as resource responses and the sections discovered.
 """
 
 import os
@@ -31,7 +30,7 @@ from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 from ...logging import wfapiLog, wfapiUserQuery
 from ...site_configuration import SiteConfiguration, loadSiteConfigurations
 
-from .config import IRI_IMPLEMENTATIONS, buildMachineIndex, registerImplementation, registerImplementations
+from .config import IRI_IMPLEMENTATIONS, buildMachineIndex, registerImplementation, registerSiteDefinitions
 from .configuration_models import DiscoveredImplementation
 
 
@@ -104,13 +103,7 @@ def loadCachedImplementations(cache_directory: str | Path | None = None) -> None
         cache_directory = getConfigurationCacheDirectory()
     if "~" in str(cache_directory):
         raise ValueError("Cache paths containing '~' are not supported")
-    entries = loadSiteConfigurations(Path(cache_directory))
-    registerImplementations({
-        name: entry.configuration.model_dump(exclude={"api_implementation"}) |
-        {"api_base": entry.configuration.api_base.rstrip("/")}
-        for name, entry in entries.items()
-        if isinstance(entry.configuration, DiscoveredImplementation)
-    })
+    registerSiteDefinitions(loadSiteConfigurations(Path(cache_directory)))
 
 
 def _linked_resources(resource: dict, relation: str, inventory: dict) -> list[dict]:
@@ -292,8 +285,8 @@ def discoverImplementation(
     machine names are also confirmed, with defaults prefixed by the provider
     tag and whitespace replaced by underscores. Loading cached configuration
     does not prompt again.
-    Pass api_url=None to use a registered API root or prompt for an unknown
-    provider. Unknown providers also prompt for api_version when omitted.
+    An existing cached or bundled definition can supply omitted api_url and
+    api_version. A provider with no definition needs both arguments.
     """
     if cache_directory is None:
         from .state import getConfigurationCacheDirectory
@@ -305,16 +298,15 @@ def discoverImplementation(
         cached = loadCachedImplementation(name, api_url, cache_directory, api_version=api_version)
         if cached is not None:
             return cached
-    try:
-        if api_url is None:
-            api_url = previous["api_base"] if previous else wfapiUserQuery("IRI discovery", f"IRI API URL for {name!r}: ").strip()
-        if api_version is None:
-            api_version = previous["api_version"] if previous else int(wfapiUserQuery("IRI discovery", f"IRI API version for {name!r} (1 or 2): ").strip())
-    except EOFError as exc:
-        raise ValueError(
-            f"Unknown IRI provider {name!r}: specify api_url and api_version "
-            "in its configuration when interactive input is unavailable"
-        ) from exc
+    # A refresh may need the previous URL or version from a user definition.
+    if refresh and (api_url is None or (api_version is None and previous is None)):
+        previous = loadCachedImplementation(name, cache_directory=cache_directory) or previous
+    if previous is not None:
+        api_url = previous["api_base"] if api_url is None else api_url
+        api_version = previous["api_version"] if api_version is None else api_version
+    if api_url is None or api_version is None:
+        raise ValueError(f"Discovery for {name!r} requires an API URL and version. "
+                         "Supply --api-url and --api-version with the discovery utility.")
     if type(api_version) is not int or api_version not in {1, 2}:
         raise ValueError("IRI API version must be 1 or 2")
     name, api_base, cache_path = _discovery_location(name, api_url, cache_directory)
@@ -365,36 +357,3 @@ def discoverImplementation(
             temporary_path.unlink(missing_ok=True)
     registerImplementation(name, definition)
     return definition
-
-
-def configureImplementation(
-    name: str, settings, cache_directory: str | Path | None, *, cache_only: bool = False
-) -> None:
-    """Prepare built-in or user-defined implementations before client setup."""
-    name = name.lower()
-    api_url = getattr(settings, "api_url", None) if not isinstance(settings, dict) else settings.get("api_url")
-    api_version = getattr(settings, "api_version", None) if not isinstance(settings, dict) else settings.get("api_version")
-    # Apply user overrides even when called without the manager's bulk cache load.
-    if cache_directory is not None:
-        cached = loadCachedImplementation(name, api_url, cache_directory, api_version=api_version)
-        if cached is not None:
-            return
-    existing = IRI_IMPLEMENTATIONS.get(name, {})
-    if existing and api_version is not None and api_version != existing["api_version"]:
-        raise ValueError(f"API version for {name!r} conflicts with its registered configuration")
-    if api_url is not None or not existing:
-        if cache_directory is None:
-            raise ValueError(f"Implementation {name!r} requires iri_config_cache_directory")
-        if cache_only:
-            if api_url is None:
-                raise ValueError(f"No cached configuration loaded for {name!r}; run discovery first")
-            if loadCachedImplementation(name, api_url, cache_directory) is None:
-                raise ValueError(f"No cached configuration exists for {name!r}; run discovery first")
-        else:
-            token_path = settings.get("token_path") if isinstance(settings, dict) else settings.token_path
-            token_type = settings.get("token_type", "globus") if isinstance(settings, dict) else settings.token_type
-            discoverImplementation(
-                name, api_url, cache_directory,
-                token_path=token_path, token_type=token_type,
-                api_version=api_version,
-            )

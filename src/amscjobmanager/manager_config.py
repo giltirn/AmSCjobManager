@@ -1,6 +1,6 @@
 from pathlib import Path
 from pydantic import ValidationError
-from .api_general import setupWorkflowAgentFromConfig
+from .api_general import _initializeBackends
 from . import globals
 from .manager_config_models import ManagerConfig, ResourceLimits
 
@@ -8,21 +8,18 @@ _default_resource_limits = ResourceLimits()
 """Process-wide admission defaults for new workflow data instances."""
 
 
-if globals.api_impl in ("SPOOF", "IRI"):
-    def setupManager(config: ManagerConfig | str | Path) -> None:
-        """Configure the API and set resource limits for future workflow managers.
+def setupManager(config: ManagerConfig | str | Path) -> None:
+    """Configure the API and set resource limits for future workflow managers.
 
-        config is a validated ManagerConfig or the path to a JSON config file
-        as a string or pathlib.Path. Read and validate file inputs. Return None.
-        Publish a copy of the resource limits once API setup succeeds.
-        """
-        global _default_resource_limits
-        if isinstance(config, (str, Path)):
-            config = readManagerConfigFile(config)
-        setupWorkflowAgentFromConfig(config)
-        _default_resource_limits = config.resource_limits.model_copy(deep=True)
-else:
-    raise Exception("Unknown API implementation")
+    config is a validated ManagerConfig or the path to a JSON config file
+    as a string or pathlib.Path. Read and validate file inputs. Return None.
+    Publish a copy of the resource limits once API setup succeeds.
+    """
+    global _default_resource_limits
+    if isinstance(config, (str, Path)):
+        config = readManagerConfigFile(config)
+    _initializeBackends(config, simulate=globals.spoof_enabled)
+    _default_resource_limits = config.resource_limits.model_copy(deep=True)
 
 
 def getDefaultResourceLimits() -> ResourceLimits:

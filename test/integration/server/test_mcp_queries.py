@@ -41,7 +41,7 @@ def serve_question_workflow(directory, ready, stop):
 
     root = Path(directory)
     config = root / 'config.json'
-    config.write_text(json.dumps({'iri_implementations': {}, 'sandbox_directories': {'local': [directory]}}))
+    config.write_text(json.dumps({'schema_version': 2, 'sandbox_directories': {'local': [directory]}}))
     original = WriteFile.execute
 
     def write(operation, workflow_id):

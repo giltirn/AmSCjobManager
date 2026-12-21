@@ -42,7 +42,7 @@ The runner defaults to unit tests and launches every selected module in a fresh
 process using the active Python interpreter. This isolates backend selection and
 mutable library state: SPOOF modules can select their backend without affecting
 IRI tests. It runs from the repository root, adds `test/` to child `PYTHONPATH`,
-and starts children with the IRI backend unless a SPOOF module overrides it.
+and starts children with normal machine routing unless a SPOOF module overrides it.
 It returns nonzero if any selected module fails. Live scripts are never selected.
 
 Ordinary unittest discovery remains available for unit tests:

@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from amscjobmanager import spoof_api
+from amscjobmanager import api_general, spoof_api
 from amscjobmanager.api_implementations import iri as iri_api
 from amscjobmanager.api_implementations.iri import state
 from amscjobmanager.manager_config_models import ManagerConfig
@@ -13,27 +13,25 @@ from amscjobmanager.manager_config_models import ManagerConfig
 
 class IRIPublicAPITests(unittest.TestCase):
     def test_config_setup_forwards_all_fields_and_returns_sandboxes(self):
+        """Pass the complete config to the coordinator from the direct IRI API."""
         config = ManagerConfig(
-            iri_implementations={"nersc": {"token_path": "nersc.json"}},
-            transferapi_key_path="transfer.json",
+            implementations={"iri": {"providers": {"nersc": {"token_path": "nersc.json"}},
+                                     "transferapi_key_path": "transfer.json"}},
             sandbox_directories={"perlmutter": ["/sandbox"]},
             globus_personal_endpoint={
                 "endpoint_uuid": "fixture-endpoint", "staging_directory_local": "/local/staging",
                 "staging_directory_globus": "/globus/staging",
             },
-            iri_config_cache_directory="/config/cache",
-            local_mpi_launcher="mpiexec",
+            site_configuration_directory="/config/cache",
         )
-        for module in (state, spoof_api):
-            with self.subTest(module=module.__name__), patch.object(module, "setupWorkflowAgent", return_value=config.sandbox_directories) as setup:
-                self.assertIs(module.setupWorkflowAgentFromConfig(config), config.sandbox_directories)
-                setup.assert_called_once_with(
-                    config.iri_implementations, config.transferapi_key_path,
-                    config.sandbox_directories, config.globus_personal_endpoint,
-                    iri_config_cache_directory=config.iri_config_cache_directory,
-                    local_mpi_launcher=config.local_mpi_launcher,
-                )
+        with patch.object(api_general, "_initializeBackends", return_value=config.sandbox_directories) as setup:
+            self.assertIs(iri_api.setupWorkflowAgentFromConfig(config), config.sandbox_directories)
+            setup.assert_called_once_with(config, simulate=False)
         self.assertIs(iri_api.setupWorkflowAgentFromConfig, state.setupWorkflowAgentFromConfig)
+        for name in ("setupWorkflowAgent", "setupWorkflowAgentFromConfig"):
+            self.assertTrue(callable(getattr(iri_api, name)))
+            self.assertFalse(hasattr(api_general, name))
+            self.assertFalse(hasattr(spoof_api, name))
 
     def test_star_import_exposes_only_the_declared_public_api(self):
         namespace = {}

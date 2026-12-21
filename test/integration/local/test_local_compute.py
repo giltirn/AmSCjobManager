@@ -289,24 +289,35 @@ raise SystemExit(0 if all(status == 0 for status in statuses) else 1)
                 local_api.configureMPILauncher(launcher)
 
     def test_agent_configuration_installs_launcher_and_resets_when_omitted(self):
-        """Manager setup installs MPI configuration and later default setup disables it."""
-        config = ManagerConfig(iri_implementations={}, sandbox_directories={}, local_mpi_launcher=str(self.launcher))
-        with patch.object(state, "_close_compute_clients"), patch.object(state, "addSandboxDirs"), \
+        """Both setup entry points read the local override and use the packaged default when omitted."""
+        config = ManagerConfig(sandbox_directories={}, site_configuration_directory=str(self.directory))
+        (self.directory / "local.json").write_text(json.dumps({
+            "schema_version": 2, "name": "local",
+            "configuration": {"api_implementation": "local", "mpi_launcher": str(self.launcher)},
+        }))
+        with patch.object(state, "_close_compute_clients"), \
+             patch.object(manager_globals, "addSandboxDirs"), \
              patch.object(state, "_configure_personal_globus_endpoint"), \
              patch.dict(state._implementation_credentials), patch.dict(state._implementation_accounts), \
              patch.dict(state.tokens), patch.object(state, "_transfer_token_path", None), \
              patch.object(state, "_configuration_cache_directory", None):
-            state.setupWorkflowAgentFromConfig(config)
-            self.assertEqual(local_api._mpi_launcher, str(self.launcher))
+            state.setupWorkflowAgent({}, None, {}, iri_config_cache_directory=str(self.directory))
+            self.assertEqual(local_api.getMPILauncher(), str(self.launcher))
             state.setupWorkflowAgent({}, None, {})
-            self.assertIsNone(local_api._mpi_launcher)
+            self.assertIsNone(local_api.getMPILauncher())
+            state.setupWorkflowAgentFromConfig(config)
+            self.assertEqual(local_api.getMPILauncher(), str(self.launcher))
+            state.setupWorkflowAgentFromConfig(ManagerConfig(sandbox_directories={}))
+            self.assertIsNone(local_api.getMPILauncher())
 
     def test_configuration_accepts_null_and_rejects_blank_or_tilde_launchers(self):
         """The optional executable is validated without requiring MPI installation."""
-        self.assertIsNone(ManagerConfig(iri_implementations={}, sandbox_directories={}).local_mpi_launcher)
-        for launcher in ("", " ", "~/bin/mpiexec", 5):
+        from amscjobmanager.api_implementations.local.configuration import LocalSiteConfiguration
+
+        self.assertIsNone(LocalSiteConfiguration(api_implementation="local").mpi_launcher)
+        for launcher in ("", " ", "~/bin/mpiexec", "bin/mpiexec", "mpiexec -n 2", 5):
             with self.subTest(launcher=launcher), self.assertRaises(ValidationError):
-                ManagerConfig(iri_implementations={}, sandbox_directories={}, local_mpi_launcher=launcher)
+                LocalSiteConfiguration(api_implementation="local", mpi_launcher=launcher)
 
     def test_cancellation_interrupts_executable_and_skips_post_launch(self):
         jobid, directory = self._submit(

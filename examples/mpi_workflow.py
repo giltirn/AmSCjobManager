@@ -92,15 +92,15 @@ def main(argv: list[str] | None = None) -> int:
     setup = profile.get("setup", "")
 
     # 3. Initialize the API using the user's credentials and machine settings.
-    # Honor environment overrides, but require IRI so this example runs real work.
-    if manager_globals.api_impl != "IRI":
-        raise RuntimeError("The live MPI example requires the IRI backend; check AMSC_JOB_MANAGER_API_IMPL")
+    # This example needs real execution to compile the program and verify its result.
+    if manager_globals.spoof_enabled:
+        raise RuntimeError("Unset AMSC_JOB_MANAGER_API_IMPL to run the live MPI example")
     expected_ranks = args.nodes * args.ranks_per_node
     setupManager(args.config)
     filesystem_api_impl = "exec" if args.machine == "local" else "iri"
     compute_api_impl = "mpi" if args.machine == "local" else "iri"
     if args.machine == "local" and compute_api_impl not in api.getMachineImplementations(args.machine):
-        raise RuntimeError("The local MPI workflow requires a launcher. Set local_mpi_launcher in the manager configuration.")
+        raise RuntimeError("The local MPI workflow requires a launcher. Set mpi_launcher in the local.json site definition.")
     sandboxes = manager_globals.getSandboxDirs()
     if args.sandbox_directory is None and not sandboxes.get(args.machine):
         parser.error(f"Configure a sandbox for {args.machine!r} or supply --sandbox-directory")

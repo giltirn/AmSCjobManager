@@ -176,7 +176,7 @@ def getUserAccountProjects(machine: str | None = None, *, implementation: str | 
             reason = f"Account discovery failed: {discovery_error}"
         raise RuntimeError(
             f"No account names are available for {implementation!r}. {reason}. "
-            f"Set iri_implementations.{implementation}.accounts in your manager configuration "
+            f"Set implementations.iri.providers.{implementation}.accounts in your manager configuration "
             'to a list of account names, for example ["YOUR_PROJECT"].'
         ) from discovery_error
     return accounts

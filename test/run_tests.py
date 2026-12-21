@@ -28,8 +28,8 @@ def main(argv: list[str] | None = None) -> int:
     argv (list[str] | None) supplies CLI arguments without the program name;
     None reads sys.argv. Return 0 for successful runs/listing, 1 if any module
     fails; argparse rejects invalid inputs with exit status 2. Child processes
-    run from the repository root with test/ on PYTHONPATH. Their default API
-    backend is IRI; SPOOF modules select their own backend before library imports.
+    run from the repository root with test/ on PYTHONPATH. The override is unset
+    unless a SPOOF module enables it before library imports.
     No live scripts are selected or imported. Output and errors remain visible.
     """
     parser = create_parser()
@@ -53,7 +53,7 @@ def main(argv: list[str] | None = None) -> int:
     environment = os.environ.copy()
     environment['PYTHONPATH'] = str(test_root) + (
         os.pathsep + environment['PYTHONPATH'] if environment.get('PYTHONPATH') else '')
-    environment['AMSC_JOB_MANAGER_API_IMPL'] = 'IRI'
+    environment.pop('AMSC_JOB_MANAGER_API_IMPL', None)
     failures = []
     for index, path in enumerate(paths, start=1):
         module = '.'.join(path.relative_to(test_root).with_suffix('').parts)

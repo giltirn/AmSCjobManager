@@ -392,17 +392,16 @@ class IRIQueryTests(unittest.TestCase):
             with self.assertRaises(NotImplementedError):
                 discovery.discoverImplementation("nersc", IRI_IMPLEMENTATIONS["nersc"]["api_base"], directory)
 
-    def test_manager_discovery_authenticates_once_before_querying(self):
+    def test_explicit_discovery_authenticates_once_before_querying(self):
+        """Use discovery arguments to authenticate once before requesting the resource inventory."""
         def authenticate(implementation, token_path, token_type):
             return state.IRIComputeClient(implementation, "fixture-pat", http_client=httpx.Client(transport=httpx.MockTransport(
                 lambda request: httpx.Response(200, json=[{"id": "manager-system", "resource_type": "urn:doe-iri:resource:compute:system"}])
             )))
 
-        with tempfile.TemporaryDirectory() as directory, patch.dict(IRI_IMPLEMENTATIONS), patch.dict(MACHINE_IMPLEMENTATIONS), patch.object(state, "setupIRIapiCompute", side_effect=authenticate) as login, patch.object(state, "addSandboxDirs"), patch("builtins.input", return_value="yes"):
-            state.setupWorkflowAgent({"esnet": {
-                "api_url": IRI_IMPLEMENTATIONS["esnet"]["api_base"],
-                "token_path": "unused", "token_type": "amsc_pat",
-            }}, None, {}, iri_config_cache_directory=directory)
+        with tempfile.TemporaryDirectory() as directory, patch.dict(IRI_IMPLEMENTATIONS), patch.dict(MACHINE_IMPLEMENTATIONS), patch.object(state, "setupIRIapiCompute", side_effect=authenticate) as login, patch("amscjobmanager.globals.addSandboxDirs"), patch("builtins.input", return_value="yes"):
+            discovery.discoverImplementation("esnet", IRI_IMPLEMENTATIONS["esnet"]["api_base"], directory,
+                                             api_version=2, token_path="unused", token_type="amsc_pat")
             login.assert_called_once_with("esnet", "unused", token_type="amsc_pat")
             self.assertIn("esnet_manager-system", IRI_IMPLEMENTATIONS["esnet"]["machines"])
             state.getImplementationClient("esnet").close()
@@ -414,7 +413,7 @@ class IRIQueryTests(unittest.TestCase):
             self.addCleanup(client.close)
             return client
 
-        with tempfile.TemporaryDirectory() as directory, patch.dict(IRI_IMPLEMENTATIONS), patch.dict(MACHINE_IMPLEMENTATIONS), patch.object(state, "setupIRIapiCompute", side_effect=authenticate) as login, patch.object(state, "addSandboxDirs"):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(IRI_IMPLEMENTATIONS), patch.dict(MACHINE_IMPLEMENTATIONS), patch.object(state, "setupIRIapiCompute", side_effect=authenticate) as login, patch("amscjobmanager.globals.addSandboxDirs"):
             state.setupWorkflowAgent({"esnet": {"token_path": "unused", "token_type": "amsc_pat"}}, None, {}, iri_config_cache_directory=directory)
             login.assert_not_called()
             result = discovery.discoverImplementation("esnet")
@@ -424,7 +423,8 @@ class IRIQueryTests(unittest.TestCase):
             self.assertEqual(discovery.discoverImplementation("esnet"), result)
             login.assert_called_once()
 
-    def test_unknown_provider_prompts_once_then_startup_loads_all_caches(self):
+    def test_unknown_provider_requires_a_site_definition_before_startup(self):
+        """Fail startup without prompting, then load explicit discovery results lazily."""
         settings = {"token_path": "unused", "token_type": "amsc_pat"}
 
         def authenticate(implementation, token_path, token_type):
@@ -432,10 +432,13 @@ class IRIQueryTests(unittest.TestCase):
                 transport=httpx.MockTransport(lambda request: httpx.Response(200, json=[]))
             ))
 
-        with tempfile.TemporaryDirectory() as directory, patch.dict(IRI_IMPLEMENTATIONS), patch.dict(MACHINE_IMPLEMENTATIONS), patch.object(state, "setupIRIapiCompute", side_effect=authenticate) as login, patch.object(state, "addSandboxDirs"):
-            with patch("builtins.input", side_effect=["https://new.example/api/v2#/", "2"]) as prompt:
-                state.setupWorkflowAgent({"new-provider": settings}, None, {}, iri_config_cache_directory=directory)
-                self.assertEqual(prompt.call_count, 2)
+        with tempfile.TemporaryDirectory() as directory, patch.dict(IRI_IMPLEMENTATIONS), patch.dict(MACHINE_IMPLEMENTATIONS), patch.object(state, "setupIRIapiCompute", side_effect=authenticate) as login, patch("amscjobmanager.globals.addSandboxDirs"):
+            with patch("builtins.input", side_effect=AssertionError("Unexpected prompt")):
+                with self.assertRaisesRegex(ValueError, "No IRI site definition for new-provider"):
+                    state.setupWorkflowAgent({"new-provider": settings}, None, {}, iri_config_cache_directory=directory)
+                login.assert_not_called()
+                discovery.discoverImplementation("new-provider", "https://new.example/api/v2#/", directory,
+                                                 api_version=2, **settings)
             self.assertEqual(IRI_IMPLEMENTATIONS["new-provider"]["api_base"], "https://new.example/api/v2")
             del IRI_IMPLEMENTATIONS["new-provider"]
             with patch("builtins.input", side_effect=AssertionError("Unexpected prompt")):
@@ -449,19 +452,15 @@ class IRIQueryTests(unittest.TestCase):
                 self.assertEqual(login.call_count, 2)
             state.getImplementationClient("new-provider").close()
 
-    def test_unknown_provider_accepts_explicit_url_and_version_without_prompting(self):
-        with tempfile.TemporaryDirectory() as directory, patch.dict(IRI_IMPLEMENTATIONS), patch("builtins.input", side_effect=AssertionError("Unexpected prompt")), patch.object(discovery, "_query_implementation_configuration", return_value=({
-            "api_base": "https://new.example/api/v2", "api_version": 2,
-            "status_resources_supports_filters": True, "machines": {},
-        }, {})):
-            discovery.configureImplementation("new-provider", {
-                "api_url": "https://new.example/api/v2", "api_version": 2,
-                "token_path": None,
-            }, directory)
-            self.assertIn("new-provider", IRI_IMPLEMENTATIONS)
-        with tempfile.TemporaryDirectory() as directory, patch("builtins.input", side_effect=["https://new.example/api/v1", "1"]):
+    def test_discovery_requires_url_and_version_for_new_provider(self):
+        """Reject missing API settings and v1 discovery without prompting."""
+        with tempfile.TemporaryDirectory() as directory, patch("builtins.input", side_effect=AssertionError("Unexpected prompt")):
+            with self.assertRaisesRegex(ValueError, "--api-url and --api-version"):
+                discovery.discoverImplementation("new-provider", cache_directory=directory)
+            with self.assertRaisesRegex(ValueError, "--api-url and --api-version"):
+                discovery.discoverImplementation("new-provider", "https://new.example/api/v2", directory)
             with self.assertRaisesRegex(NotImplementedError, "requires IRI API v2"):
-                discovery.discoverImplementation("v1-provider", None, directory)
+                discovery.discoverImplementation("v1-provider", "https://new.example/api/v1", directory, api_version=1)
             self.assertNotIn("v1-provider", IRI_IMPLEMENTATIONS)
 
     def test_cache_loading_reports_invalid_file_and_tolerates_missing_directory(self):

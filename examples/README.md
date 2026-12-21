@@ -26,8 +26,7 @@ No MPI installation, remote credentials, or existing configuration is required.
 After completion, it prints the output contents and the expected value `2`.
 The server is stopped automatically on exit; interruption requests cancellation
 of unfinished work. Files and databases remain at the printed `/tmp` location
-for inspection. The library's default IRI backend is required; the script checks
-this without changing `AMSC_JOB_MANAGER_API_IMPL`.
+for inspection. Leave `AMSC_JOB_MANAGER_API_IMPL` unset to run the local commands.
 
 ## Run MPI locally
 
@@ -37,12 +36,18 @@ configuration such as:
 
 ```json
 {
-  "iri_implementations": {},
-  "local_mpi_launcher": "/usr/bin/mpiexec",
+  "schema_version": 2,
+  "site_configuration_directory": "/tmp/amsc-mpi-sites",
   "sandbox_directories": {
     "local": ["/tmp/amsc-mpi-sandbox"]
   }
 }
+```
+
+Create the site override using the installed launcher.
+
+```bash
+python utilities/discover_local_mpi.py manager-config.json --launcher /usr/bin/mpiexec
 ```
 
 From the repository root, run:

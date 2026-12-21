@@ -540,7 +540,7 @@ class AdminUtilityIntegrationTests(unittest.TestCase):
             address = root / 'private' / 'admin.sock'
             socket_argument = os.path.relpath(address)
             config = root / 'config.json'
-            config.write_text(json.dumps({'iri_implementations': {}, 'sandbox_directories': {'local': []}}))
+            config.write_text(json.dumps({'schema_version': 2, 'sandbox_directories': {'local': []}}))
             with socket.socket() as reserved:
                 reserved.bind(('127.0.0.1', 0))
                 port = reserved.getsockname()[1]

@@ -40,14 +40,14 @@ trap 'exit 143' TERM
 
 # 1. Write the server configuration and CLI request directly as JSON. The
 #    workflow directory is created later by the first API action, not here.
-if [[ ${AMSC_JOB_MANAGER_API_IMPL-IRI} != IRI ]]; then
-    echo 'This example requires the IRI backend, including its local implementation.' >&2
+if [[ ${AMSC_JOB_MANAGER_API_IMPL-} == SPOOF ]]; then
+    echo 'Unset AMSC_JOB_MANAGER_API_IMPL to run this example with local execution.' >&2
     exit 1
 fi
 
 cat >"$example_dir/config.json" <<JSON
 {
-  "iri_implementations": {},
+  "schema_version": 2,
   "sandbox_directories": {"local": ["$example_dir"]}
 }
 JSON

@@ -5,13 +5,17 @@ import tempfile
 import unittest
 from importlib.resources import files
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Literal
 from unittest.mock import patch
 
-from amscjobmanager import site_configuration
+from pydantic import ValidationError
+
+from amscjobmanager import api_general, globals as manager_globals, local_api, site_configuration
+from amscjobmanager.api_implementations import spoof
 from amscjobmanager.api_implementations.iri import config, discovery, state
 from amscjobmanager.api_implementations.iri.configuration_models import DiscoveredImplementation
+from amscjobmanager.manager_config import setupManager
+from amscjobmanager.manager_config_models import ManagerConfig
 from amscjobmanager.site_configuration import SiteConfiguration, SiteConfigurationPayload, registerSiteConfigurationSchema
 
 
@@ -53,6 +57,15 @@ class IRIConfigurationTests(unittest.TestCase):
         self.assertEqual(alcf["session_policy"], "a128e981-c9a5-417a-97ab-8571c9831bff")
         self.assertEqual(alcf["machines"]["aurora"]["custom_attributes"], {"filesystems": "flare"})
 
+    def test_manager_provider_settings_reject_site_fields(self):
+        """Reject API endpoints and versions in credentials before attempting setup."""
+        for key, value in (("api_url", "https://example.org/api/v2"), ("api_version", 2)):
+            with self.subTest(key=key), self.assertRaisesRegex(ValidationError, key):
+                ManagerConfig.model_validate({
+                    "sandbox_directories": {},
+                    "implementations": {"iri": {"providers": {"nersc": {"token_path": "unused", key: value}}}},
+                })
+
     def test_cache_replaces_whole_definition_and_machine_index_in_place(self):
         """User entries override URL/version and remove obsolete packaged mappings."""
         definitions = config.IRI_IMPLEMENTATIONS
@@ -87,14 +100,7 @@ class IRIConfigurationTests(unittest.TestCase):
         self.assertIs(config.IRI_IMPLEMENTATIONS["nersc"], original)
         discovery.loadCachedImplementations(self.directory)
         with self.assertRaisesRegex(ValueError, "API version"):
-            discovery.configureImplementation("nersc", SimpleNamespace(api_url=None, api_version=1), self.directory)
-
-    def test_configure_provider_applies_override_without_bulk_loading(self):
-        """Single-provider setup selects its cache before checking packaged defaults."""
-        with patch.object(state, "setupImplementationClient", side_effect=AssertionError("Authentication attempted")):
-            discovery.configureImplementation("nersc", {"api_version": 2}, self.directory, cache_only=True)
-        self.assertEqual(config.IRI_IMPLEMENTATIONS["nersc"]["api_version"], 2)
-        self.assertEqual(config.MACHINE_IMPLEMENTATIONS["replacement"], "nersc")
+            discovery.loadCachedImplementation("nersc", cache_directory=self.directory, api_version=1)
 
     def test_new_provider_can_be_loaded_alongside_defaults(self):
         """Additional user providers register without removing unrelated defaults."""
@@ -156,6 +162,60 @@ class IRIConfigurationTests(unittest.TestCase):
         self.assertEqual(config.MACHINE_IMPLEMENTATIONS["perlmutter"], "nersc")
         self.assertEqual(config.MACHINE_IMPLEMENTATIONS["aurora"], "alcf")
 
+    def test_common_setup_loads_each_site_once_and_skips_iri_in_spoof(self):
+        """Check real and simulated startup with one IRI override and a local launcher."""
+        local_path = self.directory / "local.json"
+        local_path.write_text(json.dumps({
+            "schema_version": 2, "name": "local",
+            "configuration": {"api_implementation": "local", "mpi_launcher": "mpiexec"},
+        }))
+        manager_config = ManagerConfig(
+            site_configuration_directory=str(self.directory),
+            implementations={"iri": {"providers": {"nersc": {
+                "token_path": "unused",
+            }}}},
+            sandbox_directories={"replacement": ["/unused"]},
+        )
+        for simulate in (False, True):
+            with self.subTest(simulate=simulate), patch.object(manager_globals, "spoof_enabled", simulate), \
+                 patch.object(manager_globals, "remote_workdir", None), patch.object(local_api, "_mpi_launcher", None), \
+                 patch.object(spoof, "_configured_machines", ()), patch.object(state, "_close_compute_clients"), \
+                 patch.object(state, "_configuration_cache_directory", None), \
+                 patch.object(state, "_transfer_token_path", None), \
+                 patch.object(state, "_configure_personal_globus_endpoint"), \
+                 patch.dict(state._implementation_credentials, {}, clear=True), \
+                 patch.dict(state._implementation_accounts, {}, clear=True), patch.dict(state.tokens), \
+                 patch.object(SiteConfiguration, "fromFile", wraps=SiteConfiguration.fromFile) as read, \
+                 patch.object(discovery, "discoverImplementation", side_effect=AssertionError("Discovery attempted")), \
+                 patch.object(state, "setupImplementationClient", side_effect=AssertionError("Authentication attempted")):
+                setupManager(manager_config)
+                self.assertEqual(manager_globals.getSandboxDirs(), {"replacement": ["/unused"]})
+                self.assertCountEqual([call.args[0] for call in read.call_args_list], [local_path, self.path])
+                self.assertEqual(api_general.getMachineImplementations("local"), ["exec", "mpi"])
+                self.assertEqual(api_general.getMachineImplementations("replacement"), ["iri"])
+                self.assertIn("replacement", api_general.getKnownMachines())
+                self.assertEqual(state.getConfiguredImplementations(), () if simulate else ("nersc",))
+
+    def test_common_setup_rejects_invalid_sites_before_changing_routes(self):
+        """An invalid file or conflicting provider route preserves the current setup."""
+        current_routes = config.MACHINE_IMPLEMENTATIONS.copy()
+        local_path = self.directory / "local.json"
+        local_path.write_text(json.dumps({
+            "schema_version": 2, "name": "local",
+            "configuration": {"api_implementation": "local", "mpi_launcher": "new-launcher"},
+        }))
+        manager_config = ManagerConfig(site_configuration_directory=str(self.directory), sandbox_directories={})
+        with patch.object(local_api, "_mpi_launcher", "current-launcher"):
+            self.path.write_text("{")
+            with self.assertRaisesRegex(ValueError, "nersc.json"):
+                setupManager(manager_config)
+            self.replacement["configuration"]["machines"]["aurora"] = {"iriapi_resource_id": "conflict"}
+            self.path.write_text(json.dumps(self.replacement))
+            with self.assertRaisesRegex(ValueError, "already belongs"):
+                setupManager(manager_config)
+            self.assertEqual(config.MACHINE_IMPLEMENTATIONS, current_routes)
+            self.assertEqual(local_api.getMPILauncher(), "current-launcher")
+
     def test_legacy_cache_is_read_without_rewriting(self):
         """Load both earlier envelopes and preserve their metadata and source files."""
         payload = {key: value for key, value in self.replacement["configuration"].items()
@@ -174,7 +234,7 @@ class IRIConfigurationTests(unittest.TestCase):
                 self.assertEqual(json.loads(self.path.read_text()), legacy)
 
     def test_registered_payloads_load_through_one_site_model(self):
-        """Load and round-trip each payload by tag after adding a second schema."""
+        """Load and round-trip each payload by tag after adding another schema."""
         registry = site_configuration._site_configuration_schema
         with patch.dict(registry.schemas), patch.object(registry, "adapter", registry.adapter):
             @registerSiteConfigurationSchema
@@ -190,7 +250,7 @@ class IRIConfigurationTests(unittest.TestCase):
             self.assertIsInstance(loaded["fixture"].configuration, FixtureConfiguration)
             self.assertEqual(loaded["fixture"].model_dump(exclude_defaults=True), fixture)
             schema = SiteConfiguration.model_json_schema()["properties"]["configuration"]
-            self.assertEqual(set(schema["discriminator"]["mapping"]), {"iri", "fixture"})
+            self.assertEqual(set(schema["discriminator"]["mapping"]), {"iri", "local", "fixture"})
             discovery.loadCachedImplementations(self.directory)
             self.assertNotIn("fixture", config.IRI_IMPLEMENTATIONS)
 

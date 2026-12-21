@@ -125,7 +125,7 @@ class ExplicitPathTests(unittest.TestCase):
     def test_configuration_rejects_ambiguous_path_fields_and_roots(self):
         """Reject ambiguous paths before configuration or registration can change sandbox state."""
         base = {
-            "iri_implementations": {"nersc": {"token_path": "/tokens/nersc.json"}},
+            "implementations": {"iri": {"providers": {"nersc": {"token_path": "/tokens/nersc.json"}}}},
             "sandbox_directories": {"local": ["/safe"]},
             "globus_personal_endpoint": {
                 "endpoint_uuid": "uuid", "staging_directory_local": "/staging",
@@ -133,8 +133,8 @@ class ExplicitPathTests(unittest.TestCase):
             },
         }
         for keys in (
-            ("iri_implementations", "nersc", "token_path"),
-            ("iri_config_cache_directory",), ("transferapi_key_path",),
+            ("implementations", "iri", "providers", "nersc", "token_path"),
+            ("site_configuration_directory",), ("implementations", "iri", "transferapi_key_path"),
             ("globus_personal_endpoint", "staging_directory_local"),
             ("globus_personal_endpoint", "staging_directory_globus"),
         ):

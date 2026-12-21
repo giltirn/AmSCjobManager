@@ -19,39 +19,20 @@ def getUsername(machine: str) -> str:
         return localUsername()
     return "spoof_user"
 
-def setupWorkflowAgentFromConfig(config) -> dict:
-    """Initialize the spoof agent from a manager configuration and return sandboxes."""
-    return setupWorkflowAgent(
-        config.iri_implementations,
-        config.transferapi_key_path,
-        config.sandbox_directories,
-        config.globus_personal_endpoint,
-        iri_config_cache_directory=config.iri_config_cache_directory,
-        local_mpi_launcher=config.local_mpi_launcher,
-    )
+_configured_machines: tuple[str, ...] = ()
 
-def setupWorkflowAgent(iri_implementations: dict, iriapi_transfer_key_path: str,
-                       work_dir: dict, globus_personal_endpoint_config=None,
-                       iri_config_cache_directory: str | None = None,
-                       local_mpi_launcher: str | None = None):
-    """Configure simulated API state and register sandbox roots without directory probes.
 
-    iri_implementations (dict), iriapi_transfer_key_path (str | None), and
-    iri_config_cache_directory (str | None) are accepted for backend parity but
-    unused. work_dir maps machine names to a path string or list of strings.
-    globus_personal_endpoint_config (object | None) configures personal staging;
-    local_mpi_launcher (str | None) selects the local launcher or single-rank mode.
-    Return the lowercase-machine path mapping, without internal validation records.
+def initializeSpoof(personal_endpoint, configured_machines: tuple[str, ...]) -> None:
+    """Configure simulated discovery and optional Globus staging without provider calls.
+
+    personal_endpoint is a staging definition or None. configured_machines
+    lists known site machine names. Return None.
     """
-    from ...local_api import configureMPILauncher
-
-    configureMPILauncher(local_mpi_launcher)
-    globals.addSandboxDirs(work_dir, replace=True)
     from ..iri.state import _configure_personal_globus_endpoint
-    _configure_personal_globus_endpoint(globus_personal_endpoint_config)
-    paths = {machine.lower(): directory for machine, directory in work_dir.items()}
-    wfapiLog("Using SPOOF api with workdir", paths)
-    return paths
+
+    _configure_personal_globus_endpoint(personal_endpoint)
+    global _configured_machines
+    _configured_machines = configured_machines
 
 tid = 0
 transfers = { }
@@ -266,7 +247,7 @@ def queryMachineStatus(machine: str, rtype="compute")-> bool:
     return True
 
 def getKnownMachines():
-    return list(globals.remote_workdir or {}) + ["local"]
+    return list(dict.fromkeys([*_configured_machines, *(globals.remote_workdir or {}), "local"]))
 
 def getUserAccountProjects(machine: str) -> list[str]:
     """Return simulated account names for machine (str), or [] for case-insensitive local."""

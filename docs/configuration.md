@@ -16,10 +16,9 @@ setupManager("manager-config.json")
 `setupManager()` accepts a validated `ManagerConfig` or a JSON filename given as
 a string or `pathlib.Path`. Use `readManagerConfigFile()` to load the object
 separately if you need to inspect or modify it before setup. `setupManager()`
-configures the selected implementation, sets the default resource limits for
-future managers, and returns `None`. For API-only use, call
-`api_general.setupWorkflowAgentFromConfig(config)` to configure the API and get
-the sandbox mapping.
+configures the selected implementations, sets the default resource limits for
+future managers, and returns `None`. For direct IRI use,
+`iri.setupWorkflowAgentFromConfig(config)` returns the sandbox mapping.
 
 Use absolute paths in configuration. Relative token, cache, or database paths
 otherwise depend on the application's working directory. Paths containing `~`
@@ -33,15 +32,20 @@ These are illustrative paths. Choose directories and endpoint IDs you control:
 
 ```json
 {
-  "iri_config_cache_directory": "/home/example/.config/amscjobmanager/iri-cache",
-  "iri_implementations": {
-    "nersc": {
-      "token_type": "globus",
-      "token_path": "/home/example/.config/amscjobmanager/nersc-token.json",
-      "accounts": ["MY_PROJECT"]
+  "schema_version": 2,
+  "site_configuration_directory": "/home/example/.config/amscjobmanager/sites",
+  "implementations": {
+    "iri": {
+      "transferapi_key_path": "/home/example/.config/amscjobmanager/transfer-token.json",
+      "providers": {
+        "nersc": {
+          "token_type": "globus",
+          "token_path": "/home/example/.config/amscjobmanager/nersc-token.json",
+          "accounts": ["MY_PROJECT"]
+        }
+      }
     }
   },
-  "transferapi_key_path": "/home/example/.config/amscjobmanager/transfer-token.json",
   "sandbox_directories": {
     "perlmutter": ["/global/cfs/cdirs/MY_PROJECT/example/workflows"],
     "local": ["/home/example/workflows"]
@@ -56,13 +60,13 @@ These are illustrative paths. Choose directories and endpoint IDs you control:
 
 | Field | Required/default | Meaning |
 | --- | --- | --- |
-| `iri_implementations` | Required mapping | Providers to configure. An empty object permits local-only use. Provider tags are normalized to lowercase. |
+| `schema_version` | `2` | Manager configuration format. |
+| `implementations.iri.providers` | Optional mapping | IRI providers and user credentials. Provider tags are normalized to lowercase. |
 | `sandbox_directories` | Required mapping | Machine names to lists of permitted filesystem roots. Include `local` for local writes and Globus downloads outside staging. |
-| `transferapi_key_path` | Optional, `null` | Token file for IRI movement and Globus Transfer authentication. `null` disables transfer authentication; the first transfer request then fails with a configuration error. |
+| `implementations.iri.transferapi_key_path` | Optional, `null` | Token file for IRI movement and Globus Transfer authentication. `null` disables transfer authentication; the first transfer request then fails with a configuration error. |
 | `globus_personal_endpoint` | Optional, `null` | Personal collection and its two staging paths; needed by the blocking local file transfer helpers and certain provider fallbacks. |
-| `iri_config_cache_directory` | Optional, `null` | Persistent discovery-cache directory. Required when discovering a provider from an API URL. |
+| `site_configuration_directory` | Optional, `null` | User site definitions and discovery results. Required for discovery and for a user `local.json` override. |
 | `resource_limits` | Optional | Default slot counts and per-resource overrides. See below. |
-| `local_mpi_launcher` | Optional, `null` | Local MPI launcher executable, e.g. `"mpiexec"` or `"/usr/bin/mpirun"`. Without one, local executable jobs require exactly one rank. |
 
 For example, this section limits local compute and API actions to two shared
 slots, Frontier compute to eight slots, and one Globus collection to three
@@ -88,9 +92,39 @@ explicit `resource_limits` object to replace that policy for one instance.
 Before setup, or when the config omits `resource_limits`, the built-in defaults
 are 10 compute slots per machine and five transfer slots per collection.
 
-To enable local MPI, add `"local_mpi_launcher": "mpiexec"` at the top level.
-This value is one executable name/path, without command-line options; spaces
-are treated literally, and `~` is rejected. This enables the `mpi`
+### Upgrade an existing manager configuration
+
+```bash
+python utilities/upgrade_manager_config.py manager-config.json
+```
+
+The utility backs up the original bytes to a unique sibling `.bak` file,
+then replaces the manager JSON in place. It writes `local.json` into the old
+`iri_config_cache_directory`, or a `site_configurations/` directory next to
+the manager JSON if none was configured. An existing `local.json` with
+different settings stops the upgrade before the manager JSON is replaced.
+The backup retains legacy provider URLs and versions. If a legacy endpoint
+differs from an existing site definition, align that definition before upgrading.
+
+### Configure local MPI
+
+The packaged `local.json` sets `configuration.mpi_launcher` to `null`.
+To enable MPI, create a `local.json` override in `site_configuration_directory`.
+
+```json
+{
+  "schema_version": 2,
+  "name": "local",
+  "configuration": {
+    "api_implementation": "local",
+    "mpi_launcher": "mpiexec"
+  }
+}
+```
+
+You can also run `python utilities/discover_local_mpi.py manager-config.json`.
+Use `--smoke-test` to check that two local processes launch before saving.
+Set `mpi_launcher` to an executable name or an absolute path. This enables the `mpi`
 implementation alongside `exec`. Select `api_impl="mpi"` for MPI compute stages
 and `api_impl="exec"` for direct execution. MPI executable jobs invoke
 `launcher -n RANKS executable arguments...`, where `RANKS` is
@@ -102,14 +136,12 @@ Launcher lookup happens after pre-launch, allowing environment/module setup
 there. MPI must be installed separately. Omit the setting or use `null` to
 disable it; a new agent setup replaces the previous launcher setting.
 
-Each `iri_implementations` value has:
+Each entry in `implementations.iri.providers` has the following fields.
 
 | Field | Required/default | Meaning |
 | --- | --- | --- |
 | `token_path` | Required | Globus token cache or an existing AMSC PAT JSON file. |
 | `token_type` | `"globus"` | `"globus"` or `"amsc_pat"`. |
-| `api_url` | Optional | API root or Swagger URL used for discovery. Omit for built-in configuration unless deliberately using discovery. |
-| `api_version` | Optional | Integer `1` or `2`; must agree with a registered provider definition. Specify it for unattended setup of an unknown provider. |
 | `accounts` | Optional, `[]` | User account/project names to use alongside discovered names. Case is preserved; blank names are rejected. |
 
 For a provider without account discovery, supply names in your user
@@ -117,11 +149,15 @@ configuration, for example:
 
 ```json
 {
-  "iri_implementations": {
-    "olcf": {
-      "token_type": "amsc_pat",
-      "token_path": "/home/example/.globus/olcf-pat.json",
-      "accounts": ["YOUR_PROJECT"]
+  "implementations": {
+    "iri": {
+      "providers": {
+        "olcf": {
+          "token_type": "amsc_pat",
+          "token_path": "/home/example/.globus/olcf-pat.json",
+          "accounts": ["YOUR_PROJECT"]
+        }
+      }
     }
   }
 }
@@ -212,9 +248,10 @@ registered for use.
 The packaged provider definitions are JSON files in
 [`site_configurations/`](../src/amscjobmanager/site_configurations/).
 These defaults are loaded automatically, including in installed distributions.
-To configure another
-provider, supply its tag, `api_url`, `api_version`, credentials, and a cache
-directory. Fresh compute/filesystem discovery currently requires IRI API v2.
+To configure another provider, add its credentials under
+`implementations.iri.providers` and supply a site JSON file. Alternatively,
+run `utilities/discover_iri.py` with `--api-url` and `--api-version` to create
+the file. Fresh compute/filesystem discovery requires IRI API v2.
 It discovers topology; queues and Globus filesystem routes are not discovered.
 Transfers therefore require suitable route configuration in addition to an
 IRI-discovered machine.
@@ -248,18 +285,23 @@ definition, `name` is also the provider tag. Existing version-1 IRI caches
 with an `implementation` field and version-2 files with a top-level discriminator
 still load. Fresh discovery writes the discriminator inside `configuration`.
 
-Packaged defaults load first. Entries in `iri_config_cache_directory` override providers
+Packaged defaults load first. Entries in `site_configuration_directory` override providers
 with the same name, including their API URL and version. An override replaces
 the **entire** definition, rather than merging fields. Machines removed from the
 replacement also disappear from that provider's machine index. A sparse
 discovered cache can therefore remove packaged queues, authentication settings,
 and filesystem/Globus routes; include all settings needed by your provider.
-Explicit `api_url`/`api_version` settings must agree with the selected definition.
 Invalid overrides raise errors rather than falling back to packaged defaults.
 After applying the overrides, each machine name can belong to only one IRI provider.
 
 Discovery writes only to the user cache; it does not modify packaged defaults.
 Loading definitions does not authenticate or query remote APIs.
+
+Setup reads the site directory once and passes the validated definitions to
+the backends. Local setup applies the launcher from `local.json`. IRI setup
+requires a site definition for each provider in `implementations.iri.providers`.
+In SPOOF mode, configured routes are visible without
+authenticating or requesting live discovery.
 
 ### Machine-specific compute argument preparation
 
@@ -310,7 +352,7 @@ python utilities/discover_iri.py manager-config.json olcf \
 
 The `olcf` entry supplies `token_path` and `token_type` (use `"amsc_pat"` for
 PAT JSON). `--api-url` and `--api-version` can be omitted when configured;
-`--cache-directory` optionally overrides `iri_config_cache_directory`.
+`--cache-directory` optionally overrides `site_configuration_directory`.
 Overrides do not rewrite the configuration. Without `--refresh`, existing
 cached discovery is reused. Run fresh discovery in a terminal so you can answer
 machine-name and filesystem-root prompts. The utility does not initialize other
@@ -329,11 +371,11 @@ before continuing existing workflows.
 
 ## Local-only configuration
 
-With the IRI selection, local execution needs no remote credentials:
+Local execution needs no remote credentials.
 
 ```json
 {
-  "iri_implementations": {},
+  "schema_version": 2,
   "sandbox_directories": {"local": ["/home/example/workflows"]}
 }
 ```

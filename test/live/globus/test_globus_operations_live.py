@@ -96,8 +96,8 @@ def main(argv=None) -> int:
     # Do not silently choose a different sandbox if the first has no route.
     endpoint, sandbox_globus = api.getRemoteGlobusLocation(machine, str(sandbox))
     endpoint = api.replaceSpecialGlobusEndpoint(endpoint)
-    if not config.transferapi_key_path:
-        parser.error("Configuration must provide transferapi_key_path")
+    if not config.implementations.iri.transferapi_key_path:
+        parser.error("Configuration must provide implementations.iri.transferapi_key_path")
     if config.globus_personal_endpoint is None:
         parser.error("Configuration must provide globus_personal_endpoint for upload/download checks")
     print(f"Target: {machine}:{sandbox} -> {endpoint}:{sandbox_globus}", flush=True)

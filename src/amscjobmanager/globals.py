@@ -47,12 +47,15 @@ released before provider API calls and user queries, so those waits do not block
 other sandbox updates.
 """
 
-api_impl = os.getenv("AMSC_JOB_MANAGER_API_IMPL", "IRI")
-"""Backend selector (str), read from AMSC_JOB_MANAGER_API_IMPL at module import.
+_api_impl_override = os.getenv("AMSC_JOB_MANAGER_API_IMPL")
+if _api_impl_override not in (None, "SPOOF"):
+    raise ValueError("AMSC_JOB_MANAGER_API_IMPL must be unset or set to SPOOF")
 
-Defaults to 'IRI'; 'SPOOF' selects the simulated implementation. API modules
-choose their backend during import, so set the environment variable before
-importing the library rather than changing this value on a running server.
+spoof_enabled = _api_impl_override == "SPOOF"
+"""Whether the process-wide SPOOF override was enabled at import.
+
+Set AMSC_JOB_MANAGER_API_IMPL=SPOOF before importing the library to simulate
+operations. An unset variable enables normal machine-based routing.
 """
 
 def checkSafePath(machine: str, path: str | pathlib.Path, *, allow_tmp: bool = True,
@@ -137,7 +140,7 @@ def addSandboxDirs(dirs: Dict[str,str | List[str]], warn_unavailable=True, *,
             if "~" in str(directory):
                 raise ValueError("Sandbox paths containing '~' are not supported")
     configured_machines = None
-    if api_impl == "IRI":
+    if not spoof_enabled:
         from .api_general import getKnownMachines
         configured_machines = set(getKnownMachines())
     with _sandbox_lock:

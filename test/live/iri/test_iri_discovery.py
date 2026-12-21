@@ -5,9 +5,8 @@ Run manually with a manager configuration and implementation tag:
     python3 test/live/iri/test_iri_discovery.py path/to/manager-config.json esnet
     python3 test/live/iri/test_iri_discovery.py path/to/manager-config.json esnet --refresh
 
-The configuration must specify iri_config_cache_directory. The implementation's
-api_url overrides its cached or built-in API root. Unknown providers prompt
-for the URL and version unless these are specified in the configuration.
+The configuration must specify site_configuration_directory. For new providers,
+give --api-url and --api-version. Existing site definitions supply omitted values.
 Discovery results are printed and
 checked for registration and a successful cache reload. Other implementations,
 sandboxes, transfers, and compute jobs are not initialized or exercised.
@@ -34,27 +33,26 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", help="Manager configuration JSON file")
     parser.add_argument("implementation", type=str.lower, help="Configured implementation tag, e.g. esnet")
+    parser.add_argument("--api-url", help="Provider API root or Swagger URL")
+    parser.add_argument("--api-version", type=int, choices=(1, 2), help="Provider API version")
     parser.add_argument("--refresh", action="store_true", help="Run fresh discovery even if cached configuration exists")
     args = parser.parse_args()
     config = readManagerConfigFile(args.config)
-    settings = {name.lower(): entry for name, entry in config.iri_implementations.items()}
+    settings = {name.lower(): entry for name, entry in config.implementations.iri.providers.items()}
     if args.implementation not in settings:
         parser.error(f"Implementation {args.implementation!r} is not configured")
-    if not config.iri_config_cache_directory:
-        parser.error("Configuration must specify iri_config_cache_directory")
-    loadCachedImplementations(config.iri_config_cache_directory)
-    api_url = settings[args.implementation].api_url or IRI_IMPLEMENTATIONS.get(
-        args.implementation, {}
-    ).get("api_base")
+    if not config.site_configuration_directory:
+        parser.error("Configuration must specify site_configuration_directory")
+    loadCachedImplementations(config.site_configuration_directory)
     print(f"Discovering {args.implementation}")
     print(f"Refresh requested: {args.refresh}")
     try:
         definition = discoverImplementation(
-            args.implementation, api_url, config.iri_config_cache_directory,
+            args.implementation, args.api_url, config.site_configuration_directory,
             refresh=args.refresh,
             token_path=settings[args.implementation].token_path,
             token_type=settings[args.implementation].token_type,
-            api_version=settings[args.implementation].api_version,
+            api_version=args.api_version,
         )
     except NotImplementedError as exc:
         print(f"Discovery not completed: {exc}", file=sys.stderr)
@@ -66,14 +64,14 @@ def main() -> int:
         if MACHINE_IMPLEMENTATIONS.get(machine) != args.implementation:
             raise RuntimeError(f"Discovered machine {machine!r} was not registered")
     cached = loadCachedImplementation(
-        args.implementation, definition["api_base"], config.iri_config_cache_directory
+        args.implementation, definition["api_base"], config.site_configuration_directory
     )
     if cached != definition:
         raise RuntimeError("Cached configuration does not match the discovery result")
 
     print(json.dumps(definition, indent=2))
     print(f"Discovered {len(definition['machines'])} compute system(s) and {len(definition['filesystems'])} filesystem mount(s); queue and Globus discovery are pending.")
-    cache_path = Path(config.iri_config_cache_directory).expanduser() / f"{args.implementation}.json"
+    cache_path = Path(config.site_configuration_directory).expanduser() / f"{args.implementation}.json"
     print(f"passed: {args.implementation}: registration and cache reload verified ({cache_path})")
     return 0
 

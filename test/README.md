@@ -40,7 +40,7 @@ python test/run_tests.py all --list        # list paths without importing tests
 
 The runner uses the current Python interpreter and a fresh subprocess for each
 module. It runs children from the repository root, adds `test/` to their
-`PYTHONPATH`, and selects IRI initially; SPOOF modules explicitly switch backend
+`PYTHONPATH`, and clears the process-wide override. SPOOF modules explicitly enable it
 before importing the library. This prevents backend selection, globals, and
 fixtures from leaking between modules. Independent modules continue after a
 failure, and the runner returns a nonzero exit status if any module fails.

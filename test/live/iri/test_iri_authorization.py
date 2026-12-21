@@ -17,7 +17,7 @@ import argparse
 
 from amscjobmanager.api_implementations.iri.auth import setupIRIapiCompute
 from amscjobmanager.api_implementations.iri.config import IRI_IMPLEMENTATIONS
-from amscjobmanager.api_implementations.iri.discovery import configureImplementation, loadCachedImplementations
+from amscjobmanager.api_implementations.iri.discovery import loadCachedImplementations
 from amscjobmanager.manager_config import readManagerConfigFile
 
 
@@ -26,20 +26,17 @@ def main() -> int:
     parser.add_argument("config", help="Manager configuration JSON file")
     args = parser.parse_args()
     config = readManagerConfigFile(args.config)
-    if not config.iri_implementations:
+    if not config.implementations.iri.providers:
         parser.error("No IRI implementations are configured")
 
     failures = []
-    if config.iri_config_cache_directory is not None:
-        loadCachedImplementations(config.iri_config_cache_directory)
-    for implementation, settings in config.iri_implementations.items():
+    if config.site_configuration_directory is not None:
+        loadCachedImplementations(config.site_configuration_directory)
+    for implementation, settings in config.implementations.iri.providers.items():
         implementation = implementation.lower()
         try:
             if implementation not in IRI_IMPLEMENTATIONS:
-                configureImplementation(
-                    implementation, settings, config.iri_config_cache_directory,
-                    cache_only=True,
-                )
+                raise ValueError(f"No site definition for {implementation!r}. Run utilities/discover_iri.py first.")
             client = setupIRIapiCompute(
                 implementation, settings.token_path, token_type=settings.token_type
             )

@@ -4,10 +4,10 @@ r"""Discover one IRI provider using credentials from a manager configuration.
         --api-url https://amsc-moderate.s3m.olcf.ornl.gov/api/v2 \
         --api-version 2 --refresh
 
-The selected iri_implementations entry supplies token_path and token_type.
-API URL/version and cache directory default to configuration values, with the
-discovery API's existing registered-provider defaults or interactive prompts
-when omitted. Cached discovery is reused unless --refresh is supplied. Fresh
+The selected implementations.iri.providers entry supplies token_path and token_type.
+Supply --api-url and --api-version for a new provider. For an existing one,
+the site definition supplies omitted values. Cached discovery is reused unless
+--refresh is supplied. Fresh
 discovery may prompt for machine names and filesystem roots; no jobs are run.
 """
 
@@ -29,7 +29,7 @@ def main(argv=None) -> int:
     parser.add_argument("implementation", type=str.lower, help="Configured provider tag, e.g. olcf")
     parser.add_argument("--api-url", help="Override the configured IRI API root or Swagger URL")
     parser.add_argument("--api-version", type=int, choices=(1, 2), help="Override the configured API version; fresh discovery requires v2")
-    parser.add_argument("--cache-directory", help="Override iri_config_cache_directory")
+    parser.add_argument("--cache-directory", help="Override site_configuration_directory")
     parser.add_argument("--refresh", action="store_true", help="Query the provider even when a cached definition exists")
     args = parser.parse_args(argv)
 
@@ -38,17 +38,17 @@ def main(argv=None) -> int:
     from amscjobmanager.manager_config import readManagerConfigFile
 
     config = readManagerConfigFile(args.config)
-    providers = {name.lower(): settings for name, settings in config.iri_implementations.items()}
+    providers = {name.lower(): settings for name, settings in config.implementations.iri.providers.items()}
     if args.implementation not in providers:
         parser.error(f"Implementation {args.implementation!r} is not configured in {args.config}")
-    cache_directory = args.cache_directory or config.iri_config_cache_directory
+    cache_directory = args.cache_directory or config.site_configuration_directory
     if not cache_directory:
-        parser.error("Set iri_config_cache_directory in the configuration or supply --cache-directory")
+        parser.error("Set site_configuration_directory in the configuration or supply --cache-directory")
     settings = providers[args.implementation]
     definition = discoverImplementation(
         args.implementation,
-        api_url=args.api_url if args.api_url is not None else settings.api_url,
-        api_version=args.api_version if args.api_version is not None else settings.api_version,
+        api_url=args.api_url,
+        api_version=args.api_version,
         cache_directory=cache_directory,
         token_path=settings.token_path,
         token_type=settings.token_type,

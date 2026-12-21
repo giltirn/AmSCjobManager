@@ -22,7 +22,7 @@ The workflow manager stores the effective route when it accepts a submission.
 On first reopen, the manager saves missing routes in existing databases.
 Remote actions use IRI, and local filesystem operations use `exec`. Local
 compute actions use `mpi` if they request multiple ranks per node or if
-`local_mpi_launcher` is configured at reopen. Other local compute actions
+`mpi_launcher` in `local.json` is configured at reopen. Other local compute actions
 use `exec`. A saved `mpi` route requires a configured launcher when used.
 Globus transfer stages specify collections and paths.
 
@@ -38,8 +38,8 @@ the library does not expand paths using the manager host's username.
 | `ManagerConfig.write_template_json(output_path="manager-config-template.json")` | Writes a starter JSON file if absent; returns its `Path`. Does not overwrite an existing file. |
 | `readManagerConfigFile(filename)` in `manager_config` | Loads and validates a JSON file; returns `ManagerConfig`. |
 | `setupManager(config)` in `manager_config` | Accepts a `ManagerConfig` or a JSON filename as a string or `pathlib.Path`. Initializes the selected implementation and sets default resource limits for future manager instances. Returns `None`. |
-| `api.setupWorkflowAgentFromConfig(config)` | Initializes from `ManagerConfig`; returns a sandbox mapping. |
-| `api.setupWorkflowAgent(iri_implementations, iriapi_transfer_key_path, work_dir, globus_personal_endpoint_config=None, iri_config_cache_directory=None)` | Field-based setup; `work_dir` is the machine-to-sandbox mapping. |
+| `iri.setupWorkflowAgentFromConfig(config)` | Direct IRI setup from `ManagerConfig`. Returns a sandbox mapping. |
+| `iri.setupWorkflowAgent(iri_implementations, iriapi_transfer_key_path, work_dir, globus_personal_endpoint_config=None, iri_config_cache_directory=None)` | Direct IRI setup from individual fields. `work_dir` maps machines to sandboxes. Loads `local.json` from the supplied site directory or uses the packaged default. |
 | `globals.getSandboxDirs(machine=None)` | Returns a copied machine-to-path-list mapping, optionally filtered by case-insensitive machine name. Includes unvalidated roots and empty lists; an unmatched name returns `{}`. Performs no directory probes. |
 | `globals.addSandboxDirs(dirs, warn_unavailable=True, *, replace=False)` | Adds machine-to-root string/list registrations without directory probes. Local and remote roots are validated on a subsequent sandbox check. Returns `None`. |
 | `globals.removeSandboxDirs(dirs)` | Removes exact registered root strings and matching pending checks. Missing roots are ignored; files, overlapping roots, and `/tmp` access remain. Returns `None`. |
@@ -304,7 +304,7 @@ name=None, *, ranks=1, pre_launch=None, post_launch=None)` uses the same output 
 and asynchronous runner. It returns a local job ID, preserves literal executable
 arguments, and supports Bash pre/post hooks. Pre-launch failure stops the job;
 post-launch runs only after the executable succeeds. Failure in any stage marks
-the job failed. With `local_mpi_launcher` configured, it invokes that executable
+the job failed. With `mpi_launcher` in `local.json` configured, it invokes that executable
 with `-n ranks` before the application command. Without a launcher, ranks must
 equal one. Ranks must always be positive integers. `api.executeJob("local", ...)`
 requires `nodes=1` and forwards `ranks_per_node` as this total. Both entry points

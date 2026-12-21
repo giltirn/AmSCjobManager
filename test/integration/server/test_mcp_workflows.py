@@ -476,7 +476,7 @@ class MCPWorkflowCLITests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='amsc-mcp-workflows-') as directory:
             root = Path(directory)
             config = root / 'config.json'
-            config.write_text(json.dumps({'iri_implementations': {}, 'sandbox_directories': {'local': [directory]}}))
+            config.write_text(json.dumps({'schema_version': 2, 'sandbox_directories': {'local': [directory]}}))
             with socket.socket() as reserved:
                 reserved.bind(('127.0.0.1', 0))
                 port = reserved.getsockname()[1]

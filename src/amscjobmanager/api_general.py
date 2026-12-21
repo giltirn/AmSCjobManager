@@ -4,38 +4,35 @@ import time
 from functools import wraps
 from inspect import Parameter, signature
 from types import ModuleType
-from typing import Callable
+from typing import Callable, TYPE_CHECKING
 
 from . import globals, local_api
 from .api_implementations import iri, local, spoof
+from .api_implementations.iri import config as iri_config, state as iri_state
 from .api_implementations.local import local_exec, local_mpi
+from .api_implementations.local.configuration import LocalSiteConfiguration, initializeLocal
 from .logging import wfapiLog
 from .job_state import TERMINAL_JOB_STATES
+from .site_configuration import getPackagedSiteConfigurations, loadSiteConfigurations
 
-if globals.api_impl not in ("IRI", "SPOOF"):
-    raise ValueError("Unknown API implementation")
+if TYPE_CHECKING:
+    from .manager_config_models import ManagerConfig
 
-_default_backend = spoof if globals.api_impl == "SPOOF" else iri
+_default_backend = spoof if globals.spoof_enabled else iri
 """Backend module selected at import from `AMSC_JOB_MANAGER_API_IMPL`.
 
-Provides service-level operations such as setup and Globus transfers, and
+Provides service-level operations such as Globus transfers, and
 supplies the public signatures for machine-scoped operations.
 """
 
-_machine_backends: dict[str, dict[str, ModuleType]] = {"local": {"exec": local_exec}}
-"""Map lowercase machine names to explicit mappings of `api_impl` names to backend modules.
-
-The built-in entry maps `local` and `exec` to `local_exec`. Dispatch resolves
-the IRI, MPI, and SPOOF routes separately using the active configuration.
-"""
+_machine_backends: dict[str, dict[str, ModuleType]] = {}
+"""Additional routes indexed by lowercase machine and general API implementation."""
 
 
 class MachineRouteError(ValueError):
     """A machine and implementation selector could not resolve to a backend."""
 
-# Configuring credentials and moving data between collections are service operations.
-setupWorkflowAgentFromConfig = _default_backend.setupWorkflowAgentFromConfig
-setupWorkflowAgent = _default_backend.setupWorkflowAgent
+# Transfers between collections use the selected service backend.
 globusCopy = _default_backend.globusCopy
 globusTransferStatus = _default_backend.globusTransferStatus
 cancelGlobusTransfer = _default_backend.cancelGlobusTransfer
@@ -44,19 +41,60 @@ findGlobusTransfersByLabel = _default_backend.findGlobusTransfersByLabel
 listSpecialGlobusEndpoints = _default_backend.listSpecialGlobusEndpoints
 
 
+def _initializeBackends(config: "ManagerConfig", *, simulate: bool) -> dict:
+    """Initialize backend owners from config and return the lowercase-machine sandbox mapping.
+
+    config supplies user settings and an optional directory of site definitions.
+    simulate selects SPOOF without configuring live IRI clients.
+    """
+    # Parse the user directory once and validate local and IRI definitions
+    # before enabling launchers, configuring credentials, or updating sandboxes.
+    site_directory = config.site_configuration_directory
+    user_sites = {} if site_directory is None else loadSiteConfigurations(pathlib.Path(site_directory))
+    sites = getPackagedSiteConfigurations() | user_sites
+    local_settings = sites["local"].configuration
+    if not isinstance(local_settings, LocalSiteConfiguration):
+        raise ValueError("local.json must use api_implementation='local'")
+    if any(name != "local" and isinstance(site.configuration, LocalSiteConfiguration)
+           for name, site in sites.items()):
+        raise ValueError("The local implementation must be defined in local.json")
+    iri_config.registerSiteDefinitions(sites)
+
+    iri_settings = config.implementations.iri
+    if simulate:
+        providers = {name.lower() for name in iri_settings.providers} | user_sites.keys()
+        machines = tuple(machine for machine, provider in iri.MACHINE_IMPLEMENTATIONS.items() if provider in providers)
+        spoof.initializeSpoof(config.globus_personal_endpoint, machines)
+    else:
+        iri_state.initializeIRI(iri_settings.providers, iri_settings.transferapi_key_path,
+                                config.globus_personal_endpoint, site_directory)
+    initializeLocal(local_settings)
+
+    # Sandbox registration uses the newly initialized machine inventory.
+    sandboxes = {machine.lower(): roots for machine, roots in config.sandbox_directories.items()}
+    globals.addSandboxDirs(sandboxes, warn_unavailable=simulate, replace=True)
+    return sandboxes
+
+
+def _getMachineBackends(machine: str) -> dict[str, ModuleType]:
+    """Return backend modules indexed by implementation for a lowercase machine name."""
+    backends = local.getMachineBackends() if machine == "local" else {}
+    if machine in iri.MACHINE_IMPLEMENTATIONS:
+        backends["iri"] = iri
+    additions = _machine_backends.get(machine, {})
+    duplicate = backends.keys() & additions.keys()
+    if duplicate:
+        raise MachineRouteError(f'Duplicate general API implementations for {machine!r}: {", ".join(sorted(duplicate))}')
+    return backends | additions
+
+
 def getMachineImplementations(machine: str) -> list[str]:
     """Return configured implementation names for machine (str).
 
     Names are matched case-insensitively. Unknown machines have no configured
     routes. The same configured routes are reported in real and simulated runs.
     """
-    machine = machine.lower()
-    implementations = list(_machine_backends.get(machine, {}))
-    if machine == 'local' and local_api.getMPILauncher() is not None:
-        implementations.append('mpi')
-    if machine in iri.MACHINE_IMPLEMENTATIONS:
-        implementations.append('iri')
-    return list(dict.fromkeys(implementations))
+    return list(_getMachineBackends(machine.lower()))
 
 
 def resolveMachineImplementation(machine: str, api_impl: str | None = None) -> str:
@@ -68,7 +106,7 @@ def resolveMachineImplementation(machine: str, api_impl: str | None = None) -> s
     """
     if not isinstance(machine, str) or not machine:
         raise MachineRouteError('A machine name is required')
-    if globals.api_impl == "SPOOF":
+    if globals.spoof_enabled:
         return 'spoof'
     if api_impl is not None and not isinstance(api_impl, str):
         raise MachineRouteError('api_impl must be a general API implementation name or None')
@@ -82,7 +120,7 @@ def resolveMachineImplementation(machine: str, api_impl: str | None = None) -> s
             return api_impl
         if machine == 'local' and api_impl == 'mpi':
             raise MachineRouteError("General API implementation 'mpi' is unavailable for machine 'local'. "
-                                    "Set local_mpi_launcher in the manager configuration.")
+                                    "Set mpi_launcher in the local.json site definition.")
         choices = ', '.join([*implementations, 'spoof'])
         raise MachineRouteError(f'General API implementation {api_impl!r} is unavailable for machine {machine!r}. Available: {choices}')
     if len(implementations) > 1:
@@ -114,14 +152,7 @@ def _routeMachine(operation: Callable) -> Callable:
         operation_signature.bind(machine, *args, **kwargs)
         selected = resolveMachineImplementation(machine, api_impl)
         key = machine.lower()
-        if selected == 'spoof':
-            backend = spoof
-        elif selected == 'mpi':
-            backend = local_mpi
-        elif selected == 'iri':
-            backend = iri
-        else:
-            backend = _machine_backends[key][selected]
+        backend = spoof if selected == 'spoof' else _getMachineBackends(key)[selected]
         method = getattr(backend, operation.__name__, None)
         if method is None and backend in (local_exec, local_mpi):
             method = getattr(local, operation.__name__, None)
@@ -160,7 +191,8 @@ remoteRun = _routeMachine(spoof.remoteRun)
 
 def getKnownMachines() -> list[str]:
     """Return configured machine names, including registered and default backend targets."""
-    return list(dict.fromkeys([*_default_backend.getKnownMachines(), *_machine_backends]))
+    machines = spoof.getKnownMachines() if globals.spoof_enabled else iri.getKnownMachines()
+    return list(dict.fromkeys([*machines, "local", *_machine_backends]))
 
 
 def testExecutablePrivileges(machine: str, *, api_impl: str | None = None) -> bool:

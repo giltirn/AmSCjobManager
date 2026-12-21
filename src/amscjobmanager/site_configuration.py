@@ -1,5 +1,7 @@
 """Shared file format for bundled site definitions and user overrides."""
 
+from functools import cache
+from importlib.resources import files
 from importlib.resources.abc import Traversable
 from pathlib import Path
 from typing import Annotated, Any, Literal, Self
@@ -95,3 +97,9 @@ def loadSiteConfigurations(directory: Path | Traversable) -> dict[str, SiteConfi
                 raise ValueError(f"Cannot load site configuration {str(path)!r}: {exc}") from exc
             definitions[definition.name] = definition
     return definitions
+
+
+@cache
+def getPackagedSiteConfigurations() -> dict[str, SiteConfiguration]:
+    """Return the bundled site definitions keyed by name after backend schemas register."""
+    return loadSiteConfigurations(files("amscjobmanager").joinpath("site_configurations"))

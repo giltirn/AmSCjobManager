@@ -66,7 +66,7 @@ if rank == 0:
 
 def main() -> None:
     """Stage fake inputs, enqueue three actions, and watch WorkflowManager run them."""
-    if manager_globals.api_impl != "SPOOF":
+    if not manager_globals.spoof_enabled:
         raise RuntimeError("Run this example in a fresh Python process with the SPOOF backend")
 
     # Use SPOOF's default randomized 1–3 second compute and transfer durations.
@@ -84,11 +84,13 @@ def main() -> None:
         local_dir = Path(temporary_directory)
         config = ManagerConfig(
             # These token paths are illustrative only: SPOOF never reads them.
-            iri_implementations={
-                "nersc": {"api_version": 1, "token_path": str(local_dir / "unused-nersc-token.json")},
-                "alcf": {"api_version": 1, "token_path": str(local_dir / "unused-alcf-token.json")},
-            },
-            transferapi_key_path=str(local_dir / "unused-transfer-token.json"),
+            implementations={"iri": {
+                "providers": {
+                    "nersc": {"token_path": str(local_dir / "unused-nersc-token.json")},
+                    "alcf": {"token_path": str(local_dir / "unused-alcf-token.json")},
+                },
+                "transferapi_key_path": str(local_dir / "unused-transfer-token.json"),
+            }},
             sandbox_directories={
                 "perlmutter": [str(perlmutter_sandbox)],
                 "polaris": [str(polaris_sandbox)],

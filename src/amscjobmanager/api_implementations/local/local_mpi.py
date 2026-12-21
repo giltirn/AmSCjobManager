@@ -27,7 +27,7 @@ def executeJob(machine: str, executable: str, arguments: list[str], nodes: int,
         raise ValueError('Local ranks_per_node must be a positive integer')
     launcher = local_api.getMPILauncher()
     if launcher is None:
-        raise ValueError('MPI execution requires local_mpi_launcher in the manager configuration')
+        raise ValueError('MPI execution requires mpi_launcher in the local.json site definition')
     command = [launcher, '-n', str(ranks_per_node), executable, *arguments]
     return local_api.executeCommand(command, job_run_dir, allow_unsafe=allow_unsafe, name=name,
                                     pre_launch=pre_launch, post_launch=post_launch, machine=machine)
@@ -49,6 +49,6 @@ def executeBatchJobCompat(machine: str, script_body: str, nodes: int, ranks_per_
         raise ValueError('Local execution requires nodes=1')
     launcher = local_api.getMPILauncher()
     if launcher is None:
-        raise ValueError('MPI execution requires local_mpi_launcher in the manager configuration')
+        raise ValueError('MPI execution requires mpi_launcher in the local.json site definition')
     script_body = script_body.replace('<MPIEXEC>', shlex.quote(launcher))
     return local_api.executeJobScript(script_body, job_run_dir, allow_unsafe, name=name, machine=machine)

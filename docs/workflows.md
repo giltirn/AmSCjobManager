@@ -228,7 +228,7 @@ requires the relevant Bash/MPI tools, `flock`, and shared writable storage. A
 rank failing before the barrier can prevent it from completing.
 
 For `machine="local"`, `nodes` must equal one and `ranks_per_node` sets the
-number of local MPI processes when `local_mpi_launcher` is configured. With the
+number of local MPI processes when `mpi_launcher` in `local.json` is configured. With the
 default `null` setting, the total must equal one. Pre-launch and post-launch run
 once around the launcher; local execution does not allocate scheduler nodes.
 
@@ -253,13 +253,10 @@ permissions; the run-directory check does not restrict their behavior.
 
 ## Real local hello-world
 
-This standalone Python example uses the IRI selection's local runner, executes
-real commands, and needs no remote credentials:
+This standalone Python example uses the local runner, executes real commands,
+and needs no remote credentials. Leave `AMSC_JOB_MANAGER_API_IMPL` unset.
 
 ```python
-import os
-os.environ["AMSC_JOB_MANAGER_API_IMPL"] = "IRI"
-
 from pathlib import Path
 import tempfile
 import time
@@ -273,7 +270,7 @@ from amscjobmanager.manager_config_models import ManagerConfig
 with tempfile.TemporaryDirectory() as directory:
     root = Path(directory)
     setupManager(ManagerConfig(
-        iri_implementations={}, sandbox_directories={"local": [str(root)]},
+        sandbox_directories={"local": [str(root)]},
     ))
     setStatusManagerDatabasePath(str(root / "localjobs.sqlite"))
     action = ExecuteBatchScriptComputeAction(

@@ -9,7 +9,7 @@ from .api_general import (
     cancelGlobusTransfer, findGlobusTransferByLabel, globusCopy,
     globusTransferStatus,
 )
-from .globals import api_impl
+from .globals import spoof_enabled
 from .action_manager import ActionStatus
 from .async_action_manager import AsyncActionManager
 import sqlite3
@@ -93,7 +93,7 @@ class GlobusDataTransfers(AsyncActionManager):
         endpoints = set()
         for endpoint, path, path_type in ((action.source_endpoint, action.source_path, action.source_path_type),
                                           (action.dest_endpoint, action.dest_path, action.dest_path_type)):
-            if api_impl == 'IRI':
+            if not spoof_enabled:
                 from .api_implementations.iri.globus import _resolve_transfer_path
                 path = replaceWorkflowIdSubstring(path, workflow_id)
                 endpoint, _ = _resolve_transfer_path(endpoint, path, path_type)

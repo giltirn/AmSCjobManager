@@ -1,7 +1,10 @@
 """Exercise route selection, persistence, and recovery with a pre-selector database."""
 
+import os
 import pickle
 import sqlite3
+import subprocess
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -18,6 +21,27 @@ from support.action_manager_helpers import DirectAPIActions, DirectComputeAction
 
 
 class ImplementationRouteTests(unittest.TestCase):
+    def test_spoof_is_the_only_process_wide_override(self):
+        """Import with the override unset or SPOOF, and reject the former IRI mode."""
+        program = (
+            "from amscjobmanager.api_general import resolveMachineImplementation; "
+            "print(resolveMachineImplementation('local', api_impl='exec'))"
+        )
+        environment = os.environ.copy()
+        environment.pop("AMSC_JOB_MANAGER_API_IMPL", None)
+        default = subprocess.run([sys.executable, "-c", program], env=environment, text=True,
+                                 capture_output=True, check=True, timeout=10)
+        self.assertEqual(default.stdout.strip(), "exec")
+        environment["AMSC_JOB_MANAGER_API_IMPL"] = "SPOOF"
+        spoofed = subprocess.run([sys.executable, "-c", program], env=environment, text=True,
+                                 capture_output=True, check=True, timeout=10)
+        self.assertEqual(spoofed.stdout.strip(), "spoof")
+        environment["AMSC_JOB_MANAGER_API_IMPL"] = "IRI"
+        rejected = subprocess.run([sys.executable, "-c", program], env=environment, text=True,
+                                  capture_output=True, timeout=10)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("AMSC_JOB_MANAGER_API_IMPL must be unset or set to SPOOF", rejected.stderr)
+
     def test_ambiguous_submission_and_independent_operation_routes(self):
         """Reject ambiguity atomically, then store each API operation's selected route."""
         with patch.object(local_api, '_mpi_launcher', 'mpiexec'):
@@ -42,7 +66,7 @@ class ImplementationRouteTests(unittest.TestCase):
              patch.object(spoof, 'executeJob', return_value='simulated-job') as submit:
             args = ('unconfigured-machine', '/bin/true', [], 1, 1, 0, '60', '', '', '/tmp')
             self.assertEqual(api.executeJob(*args, api_impl='spoof'), 'simulated-job')
-            with patch.object(api.globals, 'api_impl', 'SPOOF'):
+            with patch.object(api.globals, 'spoof_enabled', True):
                 self.assertEqual(api.getMachineImplementations('LOCAL'), ['exec', 'mpi'])
                 self.assertEqual(api.getMachineImplementations('perlmutter'), ['iri'])
                 self.assertEqual(api.getMachineImplementations('unconfigured-machine'), [])
@@ -188,7 +212,7 @@ class ImplementationRouteTests(unittest.TestCase):
             self.assertEqual(restored.getActionDetails(single_id).definition.api_impl, 'exec')
             multi = restored.getActionDetails(multi_id).definition
             self.assertEqual(multi.api_impl, 'mpi')
-            with self.assertRaisesRegex(ValueError, 'local_mpi_launcher'):
+            with self.assertRaisesRegex(ValueError, 'mpi_launcher'):
                 multi.queryResourceStatus()
             restored.conn.close()
 

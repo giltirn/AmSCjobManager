@@ -95,7 +95,7 @@ def serve_local_workflow(directory, ready, stop):
          patch.object(manager_logging, 'api_log_func', partial(print, file=log, flush=True)), \
          patch.object(manager_logging, 'api_query_user_func'):
         config = root / 'config.json'
-        config.write_text(json.dumps({'iri_implementations': {}, 'sandbox_directories': {'local': [directory]}}))
+        config.write_text(json.dumps({'schema_version': 2, 'sandbox_directories': {'local': [directory]}}))
         setupManager(readManagerConfigFile(config))
         setStatusManagerDatabasePath(str(root / 'local.sqlite'))
         manager = WorkflowManager(str(root / 'workflows.sqlite'), poll_freq=1)
@@ -1026,7 +1026,7 @@ class MCPSubprocessTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='amsc-mcp-launcher-') as directory:
             directory = Path(directory)
             config = directory / 'config.json'
-            config.write_text(json.dumps({'iri_implementations': {}, 'sandbox_directories': {'local': [str(directory)]}}))
+            config.write_text(json.dumps({'schema_version': 2, 'sandbox_directories': {'local': [str(directory)]}}))
             with socket.socket() as reserved:
                 reserved.bind(('127.0.0.1', 0))
                 port = reserved.getsockname()[1]

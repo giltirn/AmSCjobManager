@@ -8,11 +8,9 @@ from typing import TYPE_CHECKING, Union
 
 import httpx
 from .config import MACHINE_IMPLEMENTATIONS,IRI_IMPLEMENTATIONS
-from .discovery import configureImplementation, loadCachedImplementations
-from ...globals import addSandboxDirs
 
 if TYPE_CHECKING:
-    from ...manager_config_models import ManagerConfig
+    from ...manager_config_models import IRIImplementationConfig, ManagerConfig
 
 tokens = { "iriapi_transfer_base" : None, "globus_transfer" : None }
 
@@ -154,7 +152,7 @@ def addImplementationAccount(implementation: str, account: str) -> None:
 def getConfigurationCacheDirectory() -> str:
     """Return the configured discovery cache directory, or explain how to set it."""
     if _configuration_cache_directory is None:
-        raise ValueError("Configure iri_config_cache_directory or supply cache_directory explicitly")
+        raise ValueError("Configure site_configuration_directory or supply cache_directory explicitly")
     return _configuration_cache_directory
 
 
@@ -171,7 +169,7 @@ def getTransferToken(service: str, *, authorization_parameters: dict | None = No
             raise ValueError(f"Unknown transfer service: {service!r}")
         if tokens[service] is None or authorization_parameters is not None:
             if _transfer_token_path is None:
-                raise RuntimeError("Globus transfers require transferapi_key_path in the manager configuration")
+                raise RuntimeError("Globus transfers require implementations.iri.transferapi_key_path in the manager configuration")
             if authorization_parameters is None:
                 setupIRIapiGlobusTransfer(_transfer_token_path)
             else:
@@ -239,84 +237,72 @@ def setupWorkflowAgentFromConfig(config: "ManagerConfig") -> dict:
     Preserves lazy authentication and deferred remote sandbox validation.
     The field-based setupWorkflowAgent remains available for explicit setup.
     """
-    return setupWorkflowAgent(
-        config.iri_implementations,
-        config.transferapi_key_path,
-        config.sandbox_directories,
-        config.globus_personal_endpoint,
-        iri_config_cache_directory=config.iri_config_cache_directory,
-        local_mpi_launcher=config.local_mpi_launcher,
-    )
+    from ...api_general import _initializeBackends
+
+    return _initializeBackends(config, simulate=False)
 
 
 def setupWorkflowAgent(iri_implementations: dict, iriapi_transfer_key_path: str | None,
                        work_dir: dict, globus_personal_endpoint_config=None,
-                       iri_config_cache_directory: str | None = None,
-                       local_mpi_launcher: str | None = None):
+                       iri_config_cache_directory: str | None = None):
+    """Configure IRI and local execution from individual settings.
+
+    iri_implementations maps provider names to credential and discovery settings.
+    iriapi_transfer_key_path is the optional transfer token path. work_dir maps
+    machines to sandbox roots. globus_personal_endpoint_config configures optional
+    staging. iri_config_cache_directory selects optional user site definitions.
+    Return the normalized sandbox mapping.
     """
-    Configure the workflow agent without eager authentication or directory probes.
+    from ...manager_config_models import GlobusPersonalEndpointConfig, ManagerConfig
 
-    Clients authenticate when first requested. Sandbox checks validate outstanding
-    directories on their target machine. Fresh discovery authenticates when it must
-    query a provider; the explicit authorization test also remains eager.
-    Both local and remote sandbox directory probes wait until a sandbox check.
-    Args:
-       iri_implementations: Mapping of implementation names to configuration
-           objects containing a token_path and an optional token_type
-           (globus by default, or amsc_pat), and optional accounts. Discovered
-           accounts augment these names for this process only. Implementations may share a PAT.
-       iriapi_transfer_key_path: Optional IRI transfer token file path. None
-           disables transfer authentication; login and token generation are
-           deferred until the first transfer operation.
-       work_dir: The remote work directories, by machine as a dict, e.g. { "perlmutter" : "/path/to/dir" }. Use a list of directories if more than one. The API is only allowed to modify the contents of files within this directory or its children
-       globus_personal_endpoint_config: Optional personal endpoint UUID and
-           staging-directory paths used by blocking Globus file transfers.
-       iri_config_cache_directory: Cache directory for implementations whose
-           configuration must be discovered from an API URL. All provider
-           caches are loaded before configuring lazy clients.
-           Unknown providers prompt for missing API URL and version.
-       local_mpi_launcher: Optional executable used as launcher -n ranks for
-           local jobs. None resets local execution to single-rank only.
-    """    
+    # Convert the field-based interface while preserving its returned path shapes.
+    sandboxes = {machine.lower(): roots for machine, roots in work_dir.items()}
+    config = ManagerConfig(
+        implementations={"iri": {"providers": iri_implementations,
+                                 "transferapi_key_path": iriapi_transfer_key_path}},
+        sandbox_directories={machine: [roots] if isinstance(roots, str) else roots
+                             for machine, roots in sandboxes.items()},
+        globus_personal_endpoint=None if globus_personal_endpoint_config is None else
+        GlobusPersonalEndpointConfig.model_validate(globus_personal_endpoint_config, from_attributes=True),
+        site_configuration_directory=None if iri_config_cache_directory is None else str(iri_config_cache_directory),
+    )
+    setupWorkflowAgentFromConfig(config)
+    return sandboxes
+
+
+def initializeIRI(iri_implementations: dict[str, "IRIImplementationConfig"],
+                  transfer_token_path: str | None, personal_endpoint,
+                  site_directory: str | None) -> None:
+    """Install credentials for configured IRI providers after loading their site definitions.
+
+    iri_implementations maps provider names to user settings. transfer_token_path
+    and personal_endpoint configure optional transfer services. site_directory
+    is the optional site definition directory. Return None. Authenticate lazily
+    when the APIs are used.
+    """
     global _transfer_token_path, _configuration_cache_directory
-    from ...local_api import configureMPILauncher
-
-    configureMPILauncher(local_mpi_launcher)
-    _configuration_cache_directory = iri_config_cache_directory
     normalized_implementations = {
         name.lower(): settings for name, settings in iri_implementations.items()
     }
-    _configure_personal_globus_endpoint(globus_personal_endpoint_config)
+    missing = normalized_implementations.keys() - IRI_IMPLEMENTATIONS.keys()
+    if missing:
+        raise ValueError(f"No IRI site definition for {', '.join(sorted(missing))}. "
+                         "Add a site JSON file or run utilities/discover_iri.py with --api-url and --api-version.")
+
+    _configuration_cache_directory = site_directory
+    _configure_personal_globus_endpoint(personal_endpoint)
     _close_compute_clients()
-    # Discard old registrations before installing new machine configuration.
-    addSandboxDirs({}, warn_unavailable=False, replace=True)
     _implementation_credentials.clear()
     _implementation_accounts.clear()
     for implementation, settings in normalized_implementations.items():
-        accounts = settings.get("accounts", []) if isinstance(settings, dict) else getattr(settings, "accounts", [])
-        if not isinstance(accounts, list) or any(not isinstance(name, str) or not name.strip() for name in accounts):
-            raise ValueError(f"Accounts for {implementation!r} must be a list of nonempty strings")
-        _implementation_accounts[implementation] = list(dict.fromkeys(name.strip() for name in accounts))
+        _implementation_accounts[implementation] = list(dict.fromkeys(settings.accounts))
         _implementation_credentials[implementation] = {
-            "token_path": settings["token_path"] if isinstance(settings, dict) else settings.token_path,
-            "token_type": settings.get("token_type", "globus") if isinstance(settings, dict) else settings.token_type,
+            "token_path": settings.token_path,
+            "token_type": settings.token_type,
         }
-    if iri_config_cache_directory is not None:
-        loadCachedImplementations(iri_config_cache_directory)
-    for implementation, settings in normalized_implementations.items():
-        configureImplementation(implementation, settings, iri_config_cache_directory)
-    unknown_implementations = set(normalized_implementations) - set(IRI_IMPLEMENTATIONS)
-    if unknown_implementations:
-        raise ValueError(f"Unknown IRI implementations: {sorted(unknown_implementations)}")
 
-    normalized_work_dir = {
-        machine.lower(): directory for machine, directory in work_dir.items()
-    }
     tokens.update(iriapi_transfer_base=None, globus_transfer=None)
-    _transfer_token_path = iriapi_transfer_key_path
-    addSandboxDirs(normalized_work_dir, warn_unavailable=False,
-                   replace=True)
-    return normalized_work_dir
+    _transfer_token_path = transfer_token_path
 
 
 def requireGlobusFallback(machine: str, operation: str) -> None:

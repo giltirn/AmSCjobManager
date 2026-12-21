@@ -24,7 +24,7 @@ class ResourceLimitsTests(unittest.TestCase):
 
     def test_setup_from_filename_loads_config_and_sets_default_limits(self):
         """Load JSON using both filename types and verify the API and scheduler settings."""
-        config = ManagerConfig(iri_implementations={}, sandbox_directories={'local': ['/tmp']},
+        config = ManagerConfig(sandbox_directories={'local': ['/tmp']},
                                resource_limits=ResourceLimits(compute={'local': 2}))
         with tempfile.TemporaryDirectory() as directory:
             filename = Path(directory) / 'manager-config.json'
@@ -32,9 +32,9 @@ class ResourceLimitsTests(unittest.TestCase):
             for path in (str(filename), filename):
                 with self.subTest(path_type=type(path)), \
                      patch.object(manager_config, '_default_resource_limits', ResourceLimits()), \
-                     patch.object(manager_config, 'setupWorkflowAgentFromConfig') as setup_api:
+                     patch.object(manager_config, '_initializeBackends') as setup_api:
                     manager_config.setupManager(path)
-                    setup_api.assert_called_once_with(config)
+                    setup_api.assert_called_once_with(config, simulate=False)
                     workflows = WorkflowData()
                     self.addCleanup(workflows.conn.close)
                     self.assertEqual(workflows.getManager(ActionClass.COMPUTE).resource_limits, config.resource_limits)
@@ -45,11 +45,11 @@ class ResourceLimitsTests(unittest.TestCase):
         Mock API setup to isolate the process default. Verify that config changes
         and failed setup cannot alter the policy used by subsequent constructors.
         """
-        config = ManagerConfig(iri_implementations={}, sandbox_directories={},
+        config = ManagerConfig(sandbox_directories={},
                                resource_limits=ResourceLimits(compute={'local': 2}, default_transfers=3))
         override = ResourceLimits(compute={'local': 1})
         with patch.object(manager_config, '_default_resource_limits', ResourceLimits()), \
-             patch.object(manager_config, 'setupWorkflowAgentFromConfig') as setup_api:
+             patch.object(manager_config, '_initializeBackends') as setup_api:
             original = WorkflowData()
             self.addCleanup(original.conn.close)
             manager_config.setupManager(config)
@@ -69,7 +69,7 @@ class ResourceLimitsTests(unittest.TestCase):
 
             # A config without limits restores the built-in defaults for new instances.
             setup_api.side_effect = None
-            manager_config.setupManager(ManagerConfig(iri_implementations={}, sandbox_directories={}))
+            manager_config.setupManager(ManagerConfig(sandbox_directories={}))
             reset = WorkflowData()
             self.addCleanup(reset.conn.close)
             for action_class in (ActionClass.COMPUTE, ActionClass.API):
@@ -84,7 +84,7 @@ class ResourceLimitsTests(unittest.TestCase):
     def test_compute_and_api_share_local_capacity_while_other_machines_progress(self):
         """Cap local compute and API together, then admit a later stage after the slot frees."""
         limits = ManagerConfig.model_validate({
-            'iri_implementations': {}, 'sandbox_directories': {},
+            'schema_version': 2, 'sandbox_directories': {},
             'resource_limits': {'compute': {'LOCAL': 1}, 'default_compute': 2},
         }).resource_limits
         self.enterContext(patch.dict(iri.MACHINE_IMPLEMENTATIONS, {"other": "nersc"}))

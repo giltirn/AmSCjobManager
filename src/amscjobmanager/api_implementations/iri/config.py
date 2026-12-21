@@ -3,9 +3,7 @@
 User cache entries loaded during setup replace same-name packaged definitions.
 """
 
-from importlib.resources import files
-
-from ...site_configuration import loadSiteConfigurations
+from ...site_configuration import SiteConfiguration, getPackagedSiteConfigurations
 from .configuration_models import DiscoveredImplementation
 
 IRI_IMPLEMENTATIONS = {}
@@ -58,11 +56,16 @@ def getImplementationAPIVersion(name: str) -> int:
     """Read the explicitly configured integer IRI version."""
     return IRI_IMPLEMENTATIONS[name]["api_version"]
 
-# Package resources remain accessible when installed without a source checkout.
-registerImplementations({
-    name: definition.configuration.model_dump(exclude={"api_implementation"})
-    for name, definition in loadSiteConfigurations(
-        files("amscjobmanager").joinpath("site_configurations"),
-    ).items()
-    if isinstance(definition.configuration, DiscoveredImplementation)
-})
+
+def registerSiteDefinitions(sites: dict[str, SiteConfiguration]) -> None:
+    """Register the IRI payloads in sites, a mapping of site names to validated definitions."""
+    registerImplementations({
+        name: entry.configuration.model_dump(exclude={"api_implementation"}) |
+        {"api_base": entry.configuration.api_base.rstrip("/")}
+        for name, entry in sites.items()
+        if isinstance(entry.configuration, DiscoveredImplementation)
+    })
+
+
+# Keep the bundled definitions available for direct IRI queries before setup.
+registerSiteDefinitions(getPackagedSiteConfigurations())

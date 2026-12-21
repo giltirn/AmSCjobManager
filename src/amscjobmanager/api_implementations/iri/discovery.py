@@ -17,9 +17,8 @@ and token_type arguments to create one. Cache hits do not authenticate.
 
 Manager configuration can select this through an implementation entry with
 api_url and the top-level iri_config_cache_directory setting. Unknown providers
-prompt for their API URL and version if omitted. Cached definitions use the existing
-IRI_IMPLEMENTATIONS layout, wrapped with schema_version, implementation,
-configuration, and metadata fields. Only configuration is registered;
+prompt for their API URL and version if omitted. Cached definitions use the shared
+site configuration format. Only the IRI payload is registered;
 metadata preserves raw API responses and records which sections were discovered.
 """
 
@@ -30,9 +29,10 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 from ...logging import wfapiLog, wfapiUserQuery
+from ...site_configuration import SiteConfiguration, loadSiteConfigurations
 
-from .config import IRI_IMPLEMENTATIONS, registerImplementation
-from .configuration_models import DiscoveredImplementation, ImplementationCache
+from .config import IRI_IMPLEMENTATIONS, buildMachineIndex, registerImplementation, registerImplementations
+from .configuration_models import DiscoveredImplementation
 
 
 def _discovery_location(name: str, api_url: str, cache_directory: str | Path):
@@ -74,13 +74,16 @@ def loadCachedImplementation(
     cache_path = Path(cache_directory) / f"{name}.json"
     if not cache_path.exists():
         return None
-    cache = ImplementationCache.fromFile(cache_path)
+    cache = SiteConfiguration.fromFile(cache_path)
+    configuration = cache.configuration
+    if not isinstance(configuration, DiscoveredImplementation):
+        raise ValueError(f"Site configuration {str(cache_path)!r} does not define an IRI provider")
     if api_url is None:
-        api_url = cache.configuration.api_base
+        api_url = configuration.api_base
     name, api_base, cache_path = _discovery_location(name, api_url, cache_directory)
-    if cache.implementation != name or cache.configuration.api_base.rstrip("/") != api_base:
+    if cache.name != name or configuration.api_base.rstrip("/") != api_base:
         raise ValueError(f"IRI configuration cache {str(cache_path)!r} belongs to a different implementation or API URL; use refresh=True to replace it")
-    definition = cache.configuration.model_dump()
+    definition = configuration.model_dump(exclude={"api_implementation"})
     definition["api_base"] = api_base
     if api_version is not None and (type(api_version) is not int or api_version != definition["api_version"]):
         raise ValueError(f"API version for {name!r} conflicts with its cached configuration")
@@ -101,17 +104,13 @@ def loadCachedImplementations(cache_directory: str | Path | None = None) -> None
         cache_directory = getConfigurationCacheDirectory()
     if "~" in str(cache_directory):
         raise ValueError("Cache paths containing '~' are not supported")
-    for path in sorted(Path(cache_directory).glob("*.json")):
-        try:
-            cache = ImplementationCache.fromFile(path)
-            name, api_base, expected_path = _discovery_location(
-                cache.implementation, cache.configuration.api_base, cache_directory
-            )
-            if path != expected_path:
-                raise ValueError("Cache filename must match its implementation tag")
-            loadCachedImplementation(name, api_base, cache_directory)
-        except (ValueError, OSError) as exc:
-            raise ValueError(f"Cannot load IRI configuration cache {str(path)!r}: {exc}") from exc
+    entries = loadSiteConfigurations(Path(cache_directory))
+    registerImplementations({
+        name: entry.configuration.model_dump(exclude={"api_implementation"}) |
+        {"api_base": entry.configuration.api_base.rstrip("/")}
+        for name, entry in entries.items()
+        if isinstance(entry.configuration, DiscoveredImplementation)
+    })
 
 
 def _linked_resources(resource: dict, relation: str, inventory: dict) -> list[dict]:
@@ -337,19 +336,20 @@ def discoverImplementation(
 
             setupImplementationClient(name, token_path, token_type)
         definition, metadata = _query_implementation_configuration(name, api_base)
-        configuration = DiscoveredImplementation.model_validate(definition)
+        configuration = DiscoveredImplementation.model_validate({**definition, "api_implementation": "iri"})
+        if configuration.api_base.rstrip("/") != api_base:
+            raise ValueError("Discovered configuration API root does not match the requested API URL")
+        definition = configuration.model_dump(exclude={"api_implementation"})
+        definition["api_base"] = api_base
+        # Reject conflicting machine routes before replacing the existing cache.
+        buildMachineIndex({name: definition})
+        cache = SiteConfiguration(
+            schema_version=2, name=name, configuration=configuration, metadata=metadata,
+        )
     except Exception:
         if bootstrap_required and previous is not None:
             registerImplementation(name, previous)
         raise
-    if configuration.api_base.rstrip("/") != api_base:
-        raise ValueError("Discovered configuration API root does not match the requested API URL")
-    definition = configuration.model_dump()
-    definition["api_base"] = api_base
-    cache = ImplementationCache(
-        implementation=name, configuration=configuration,
-        metadata=metadata,
-    )
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     temporary_path = None
     try:

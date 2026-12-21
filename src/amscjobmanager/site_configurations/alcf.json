@@ -1,7 +1,8 @@
 {
-  "schema_version": 1,
-  "implementation": "alcf",
+  "schema_version": 2,
+  "name": "alcf",
   "configuration": {
+    "api_implementation": "iri",
     "api_version": 1,
     "resource_server": "6be511f6-a071-471f-9bc0-02a0d0836723",
     "api_base": "https://api.alcf.anl.gov/api/v1",

@@ -15,6 +15,7 @@ from amscjobmanager import api_general
 from amscjobmanager.api_implementations.iri import compute, discovery, filesystem, resources, rest, state
 from amscjobmanager.api_implementations.iri.config import IRI_IMPLEMENTATIONS, MACHINE_IMPLEMENTATIONS
 from amscjobmanager.api_implementations.iri.discovery import DiscoveredImplementation
+from amscjobmanager.site_configuration import SiteConfiguration
 
 
 class IRIQueryTests(unittest.TestCase):
@@ -236,7 +237,8 @@ class IRIQueryTests(unittest.TestCase):
     def test_version_validation_and_implementation_task_retries(self):
         for version in (True, "2", 3):
             with self.subTest(version=version), self.assertRaises(ValidationError):
-                DiscoveredImplementation(api_base="https://example.invalid", api_version=version, machines={}, status_resources_supports_filters=True)
+                DiscoveredImplementation(api_implementation="iri", api_base="https://example.invalid",
+                                         api_version=version, machines={}, status_resources_supports_filters=True)
         attempts = []
 
         def action():
@@ -264,8 +266,12 @@ class IRIQueryTests(unittest.TestCase):
             self.assertEqual(set(result["machines"]), {"esnet_test-compute", "esnet_unnamed-system"})
             self.assertEqual(result["machines"]["esnet_test-compute"]["iriapi_resource_id"], "system-id")
             cache = json.loads((Path(directory) / "esnet.json").read_text())
+            self.assertEqual((cache["schema_version"], cache["name"], cache["configuration"]["api_implementation"]),
+                             (2, "esnet", "iri"))
+            self.assertNotIn("implementation", cache)
+            self.assertNotIn("api_implementation", cache)
             self.assertNotIn("api_base", cache)
-            self.assertEqual(cache["configuration"], result)
+            self.assertEqual(cache["configuration"], {"api_implementation": "iri", **result})
             self.assertEqual(cache["metadata"]["resources"], inventory)
             self.assertEqual(cache["metadata"]["discovered_sections"], ["compute", "filesystems"])
             self.assertNotIn("discovered_sections", result)
@@ -467,9 +473,10 @@ class IRIQueryTests(unittest.TestCase):
 
     def test_machine_tests_initialize_the_full_configuration_before_machine_lookup(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(IRI_IMPLEMENTATIONS), patch.dict(MACHINE_IMPLEMENTATIONS):
-            cache = discovery.ImplementationCache(
-                implementation="cached-provider",
+            cache = SiteConfiguration(
+                schema_version=2, name="cached-provider",
                 configuration=DiscoveredImplementation(
+                    api_implementation="iri",
                     api_base="https://cached.example/api/v2", api_version=2,
                     status_resources_supports_filters=True,
                     machines={"cached-machine": {"iriapi_resource_id": "cached-id"}},

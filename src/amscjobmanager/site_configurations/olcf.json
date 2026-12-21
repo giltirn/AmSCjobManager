@@ -1,7 +1,8 @@
 {
-  "schema_version": 1,
-  "implementation": "olcf",
+  "schema_version": 2,
+  "name": "olcf",
   "configuration": {
+    "api_implementation": "iri",
     "api_base": "https://amsc-moderate.s3m.olcf.ornl.gov/api/v2",
     "api_version": 2,
     "status_resources_supports_filters": true,

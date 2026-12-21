@@ -28,4 +28,4 @@ package-dir = {"" = "src"}
 where = ["src"]
 
 [tool.setuptools.package-data]
-"amscjobmanager.api_implementations.iri" = ["implementations/*.json"]
+"amscjobmanager" = ["site_configurations/*.json"]

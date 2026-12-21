@@ -28,7 +28,7 @@ Globus collection UUIDs identify data access locations and are a third kind of
 identifier.
 
 Built-in definitions include NERSC, ALCF, and OLCF machines. Treat the definitions in
-[`api_implementations/iri/implementations/`](../src/amscjobmanager/api_implementations/iri/implementations/) as the
+[`site_configurations/`](../src/amscjobmanager/site_configurations/) as the
 source for default names and routes. Same-name definitions in the user cache
 replace those defaults in full. Calls requiring a provider fail if its credentials
 were not configured. API v1 and v2 differ in available queries and request

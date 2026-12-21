@@ -210,7 +210,7 @@ registered for use.
 ## Provider discovery
 
 The packaged provider definitions are JSON files in
-[`api_implementations/iri/implementations/`](../src/amscjobmanager/api_implementations/iri/implementations/).
+[`site_configurations/`](../src/amscjobmanager/site_configurations/).
 These defaults are loaded automatically, including in installed distributions.
 To configure another
 provider, supply its tag, `api_url`, `api_version`, credentials, and a cache
@@ -224,13 +224,14 @@ result for the process. All configured cache entries are loaded before lazy
 client setup. Invalid or mismatched caches raise errors rather than silently
 being replaced.
 
-Packaged definitions and user caches use the same JSON structure:
+Packaged definitions and new discovery caches use the same version-2 site configuration format.
 
 ```json
 {
-  "schema_version": 1,
-  "implementation": "example",
+  "schema_version": 2,
+  "name": "example",
   "configuration": {
+    "api_implementation": "iri",
     "api_base": "https://example.org/api/v2",
     "api_version": 2,
     "status_resources_supports_filters": true,
@@ -241,8 +242,13 @@ Packaged definitions and user caches use the same JSON structure:
 }
 ```
 
-The filename must match the implementation tag (`example.json`). Packaged
-defaults load first; entries in `iri_config_cache_directory` override providers
+The filename must match the definition name (`example.json`). The
+`configuration.api_implementation` field identifies the payload schema. For an IRI
+definition, `name` is also the provider tag. Existing version-1 IRI caches
+with an `implementation` field and version-2 files with a top-level discriminator
+still load. Fresh discovery writes the discriminator inside `configuration`.
+
+Packaged defaults load first. Entries in `iri_config_cache_directory` override providers
 with the same name, including their API URL and version. An override replaces
 the **entire** definition, rather than merging fields. Machines removed from the
 replacement also disappear from that provider's machine index. A sparse
@@ -250,7 +256,7 @@ discovered cache can therefore remove packaged queues, authentication settings,
 and filesystem/Globus routes; include all settings needed by your provider.
 Explicit `api_url`/`api_version` settings must agree with the selected definition.
 Invalid overrides raise errors rather than falling back to packaged defaults.
-Machine names cannot belong to two different providers.
+After applying the overrides, each machine name can belong to only one IRI provider.
 
 Discovery writes only to the user cache; it does not modify packaged defaults.
 Loading definitions does not authenticate or query remote APIs.

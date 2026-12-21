@@ -1,10 +1,11 @@
 """Shared schema for packaged and user-cached IRI implementation definitions."""
 
-import re
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator, model_validator
+
+from ...site_configuration import SiteConfigurationPayload, registerSiteConfigurationSchema
 
 
 class DiscoveredMachine(BaseModel):
@@ -40,11 +41,13 @@ class DiscoveredMachine(BaseModel):
         return self
 
 
-class DiscoveredImplementation(BaseModel):
-    """Configuration consumed by the existing resource and path routers."""
+@registerSiteConfigurationSchema
+class DiscoveredImplementation(SiteConfigurationPayload):
+    """IRI configuration used by the resource and filesystem routers."""
 
     model_config = ConfigDict(extra="allow")
 
+    api_implementation: Literal["iri"]
     api_base: str
     api_version: int = Field(strict=True, ge=1, le=2)
     status_resources_supports_filters: bool
@@ -62,34 +65,12 @@ class DiscoveredImplementation(BaseModel):
         return self
 
 
-class ImplementationCache(BaseModel):
-    """Keep operational configuration separate from discovery observations."""
-
-    schema_version: Literal[1] = 1
-    implementation: str
-    configuration: DiscoveredImplementation
-    metadata: dict[str, Any] = Field(default_factory=dict)
-
     @model_validator(mode="after")
-    def _validate_identity(self):
-        """Require a valid provider tag and an HTTP API root in the configuration."""
-        if not re.fullmatch(r"[a-z][a-z0-9_-]*", self.implementation):
-            raise ValueError("Implementation tags must start with a letter and contain only lowercase letters, digits, '-' or '_'")
-        url = urlsplit(self.configuration.api_base)
+    def _validate_api_root(self):
+        """Return the validated definition after checking its configured HTTP(S) API root."""
+        url = urlsplit(self.api_base)
         if url.scheme not in {"http", "https"} or not url.netloc or url.username or url.password or url.query or url.fragment:
             raise ValueError("IRI API root must be an HTTP(S) URL without credentials, query parameters, or fragments")
         return self
-
-    @classmethod
-    def fromFile(cls, path):
-        """Read and validate a Path or package resource, returning its definition.
-
-        The JSON filename must match its implementation tag. Invalid JSON,
-        schema violations, and read errors propagate to the calling loader.
-        """
-        configuration = cls.model_validate_json(path.read_text(encoding="utf-8"))
-        if path.name != f"{configuration.implementation}.json":
-            raise ValueError("Configuration filename must match its implementation tag")
-        return configuration
 
 

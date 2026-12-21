@@ -1,7 +1,8 @@
 {
-  "schema_version": 1,
-  "implementation": "nersc",
+  "schema_version": 2,
+  "name": "nersc",
   "configuration": {
+    "api_implementation": "iri",
     "api_version": 1,
     "resource_server": "ed3e577d-f7f3-4639-b96e-ff5a8445d699",
     "api_base": "https://api.iri.nersc.gov/api/v1",

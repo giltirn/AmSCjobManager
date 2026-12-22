@@ -14,6 +14,7 @@ from amscjobmanager import api_general, globals as manager_globals, local_api, s
 from amscjobmanager.api_implementations import spoof
 from amscjobmanager.api_implementations.iri import config, discovery, state
 from amscjobmanager.api_implementations.iri.configuration_models import DiscoveredImplementation
+from amscjobmanager.api_implementations.local_slurm.configuration import LocalSlurmSiteConfiguration
 from amscjobmanager.manager_config import setupManager
 from amscjobmanager.manager_config_models import ManagerConfig
 from amscjobmanager.site_configuration import SiteConfiguration, SiteConfigurationPayload, registerSiteConfigurationSchema
@@ -244,15 +245,21 @@ class IRIConfigurationTests(unittest.TestCase):
 
             fixture = {"schema_version": 2, "name": "fixture",
                        "configuration": {"api_implementation": "fixture", "launcher": "/bin/true"}}
+            slurm = {"schema_version": 2, "name": "local-slurm",
+                     "configuration": {"api_implementation": "local_slurm", "machine": "mylaptop"}}
             (self.directory / "fixture.json").write_text(json.dumps(fixture))
+            (self.directory / "local-slurm.json").write_text(json.dumps(slurm))
             loaded = site_configuration.loadSiteConfigurations(self.directory)
             self.assertIsInstance(loaded["nersc"].configuration, DiscoveredImplementation)
             self.assertIsInstance(loaded["fixture"].configuration, FixtureConfiguration)
+            self.assertIsInstance(loaded["local-slurm"].configuration, LocalSlurmSiteConfiguration)
             self.assertEqual(loaded["fixture"].model_dump(exclude_defaults=True), fixture)
+            self.assertEqual(loaded["local-slurm"].model_dump(exclude_defaults=True), slurm)
             schema = SiteConfiguration.model_json_schema()["properties"]["configuration"]
-            self.assertEqual(set(schema["discriminator"]["mapping"]), {"iri", "local", "fixture"})
+            self.assertEqual(set(schema["discriminator"]["mapping"]), {"iri", "local", "local_slurm", "fixture"})
             discovery.loadCachedImplementations(self.directory)
             self.assertNotIn("fixture", config.IRI_IMPLEMENTATIONS)
+            self.assertNotIn("local-slurm", config.IRI_IMPLEMENTATIONS)
 
     def test_bulk_overrides_validate_the_final_machine_index(self):
         """Move a machine between two overrides regardless of filename order."""

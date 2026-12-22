@@ -1,14 +1,14 @@
-# IRI, local execution, and SPOOF
+# IRI, local execution, Slurm, and SPOOF
 
 [Documentation home](../README.md#documentation)
 
-The backend selector supports `IRI` and `SPOOF`. Within IRI, supported operations
-on `machine="local"` dispatch to the local OS. Configuration, authentication,
-and backend selection are process-wide; use a fresh process to switch backends.
+General API calls select a backend by machine and optional `api_impl`.
+IRI targets use `iri`, and manager-host targets can offer `exec`, `mpi`, or
+`slurm`. The `SPOOF` environment override selects simulation process-wide.
 
 ## Capability summary
 
-| Behavior | IRI remote machines | IRI with `machine="local"` | SPOOF |
+| Behavior | IRI remote machines | Local exec/MPI | SPOOF |
 | --- | --- | --- | --- |
 | Compute submission | Real provider jobs | Real shell processes on the manager host | Simulated completion |
 | Globus collection transfers | Real transfers through the IRI movement service | Use a configured personal collection for OS-visible files | Simulated tasks |
@@ -106,11 +106,10 @@ does not preserve manually supplied filesystem routes.
 
 ## Local execution
 
-Select IRI, configure a `local` sandbox, and construct a compute action with
-`machine="local"`. Executable actions use `local_api.executeJob()` and batch
-script actions use `local_api.executeJobScript()`. Both share a background
+Configure a `local` sandbox and select `api_impl="exec"` for direct execution
+or `api_impl="mpi"` for the configured MPI launcher. Both use a background
 runner that starts a Bash process and manages status, logs, and cancellation.
-There is no local batch scheduler. Local executable jobs use
+These two backends run without a scheduler. Local executable jobs use
 `ranks_per_node` as their total rank count and require `nodes=1`. With `mpi_launcher` in `local.json`
 configured, execution uses `launcher -n RANKS executable arguments...`;
 otherwise only one rank is accepted and execution is direct. All processes
@@ -163,6 +162,59 @@ only in memory and cannot be recovered after a restart. Worker exceptions mark
 the job failed; signaling errors are raised to the caller while the worker stays
 alive with its handles for cancellation retries.
 See [troubleshooting](troubleshooting.md).
+
+## Local Slurm
+
+The `slurm` general API implementation submits jobs using the Slurm client on
+the manager host. Start your controller and configure persistent accounting
+through SlurmDBD so the manager can recover jobs after they leave the queue and
+read terminal exit codes and timestamps.
+
+Generate an opt-in site definition in the manager's `site_configuration_directory`.
+
+```bash
+python utilities/discover_local_slurm.py manager-config.json mylaptop
+```
+
+Use `machine="mylaptop", api_impl="slurm"` in existing executable or batch-script
+compute actions, and configure its sandbox directories and resource limits under
+`mylaptop`. You can also register `slurm` under `local` alongside `exec` and any
+configured `mpi` backend. Calls to a machine with multiple implementations
+require an explicit `api_impl`.
+
+Structured jobs launch through `srun`. Compatibility batch scripts provide
+their own launch commands, with resource requests taken from the action.
+An empty queue or account uses Slurm's defaults. Logs go to `run.log` and
+`err.log` in the working directory. Use a separate working directory for
+each concurrent job. Account listing uses Slurm associations.
+
+For Globus copy-in and copy-out, add an optional `globus_filesystems` list
+inside the Slurm site file's `configuration` object.
+
+```json
+{
+  "globus_filesystems": [
+    {
+      "endpoint": "<collection UUID>",
+      "filesystem_roots": ["/home/alice/slurm-work"],
+      "globus_root": "/work"
+    }
+  ]
+}
+```
+
+Use the configured machine name in a `GlobusTransfer` and set that side's
+path type to `"filesystem"` to translate the local path. The other collection
+can be supplied by UUID with its Globus-visible path. A known destination
+still requires a sandbox. The personal staging collection retains its staging
+root requirements. Configure the manager's transfer credentials for Globus
+transfers.
+
+Run the live test with a writable sandbox on the manager host.
+
+```bash
+python test/live/slurm/test_local_slurm_live.py manager-config.json mylaptop --sandbox /path/to/sandbox
+```
 
 ## SPOOF
 

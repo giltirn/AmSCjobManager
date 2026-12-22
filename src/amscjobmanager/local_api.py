@@ -1,6 +1,7 @@
 #Implement local versions of API functions
 from .globals import checkSafePath
 from .job_state import JobState, TERMINAL_JOB_STATES
+from .utils import buildJobScript
 import subprocess
 import os
 import shlex
@@ -421,21 +422,7 @@ def executeCommand(command: list[str], job_run_dir: str, *, allow_unsafe=False,
     name labels the job. pre_launch and post_launch are optional shell
     commands. The wrapper stops after a failed pre-launch or command.
     """
-    # Preserve hook environment changes while keeping executable arguments literal.
-    script_body = f"""#!/bin/bash
-{pre_launch or ':'}
-amsc_pre_status=$?
-if (( amsc_pre_status != 0 )); then
-    exit "$amsc_pre_status"
-fi
-
-# Stop before postprocessing if the executable fails.
-{shlex.join(command)} || exit $?
-
-(
-{post_launch or ':'}
-)
-"""
+    script_body = "#!/bin/bash\n" + buildJobScript(command, pre_launch, post_launch)
     return _startLocalJob(script_body, job_run_dir, allow_unsafe=allow_unsafe, name=name, machine=machine)
 
 

@@ -121,6 +121,17 @@ def _absolute_remote_path(remote_path: str) -> pathlib.PurePosixPath:
     return path
 
 
+def _globusFilesystems(machine: str) -> list[dict]:
+    """Return the Globus endpoint and root mappings for a lowercase machine name."""
+    from ...api_general import getSlurmGlobusFilesystems
+
+    mappings = [route.model_dump(mode="json") for route in getSlurmGlobusFilesystems().get(machine, ())]
+    if machine in MACHINE_IMPLEMENTATIONS:
+        mappings.extend(route for filesystem in getMountedFilesystems(machine).values()
+                        for route in filesystem.get("globus_filesystems", []))
+    return mappings
+
+
 def getRemoteGlobusLocation(machine: str, remote_filesystem_path: str) -> tuple[str, str]:
     """Translate an absolute machine path to a Globus endpoint tag/UUID and path.
 
@@ -129,30 +140,23 @@ def getRemoteGlobusLocation(machine: str, remote_filesystem_path: str) -> tuple[
     matching root alias among mounted filesystems. Raises
     ValueError if the path is relative, unmounted, or has no configured route.
     """
+    machine = machine.lower()
     path = _absolute_remote_path(remote_filesystem_path)
-
-    filesystems = [
-        {**route, "filesystem_root": root}
-        for filesystem in getMountedFilesystems(machine).values()
-        for route in filesystem.get("globus_filesystems", [])
-        for root in route["filesystem_roots"]
-    ]
-    matches = [
-        filesystem for filesystem in filesystems
-        if path.is_relative_to(pathlib.PurePosixPath(filesystem["filesystem_root"]))
-    ]
+    matches = [(len(root.parts), route["endpoint"],
+                str(pathlib.PurePosixPath(route["globus_root"]) / path.relative_to(root)))
+               for route in _globusFilesystems(machine) for name in route["filesystem_roots"]
+               if path.is_relative_to(root := pathlib.PurePosixPath(name))]
     if not matches:
-        if error := getUnmountedFilesystemError(
+        if machine in MACHINE_IMPLEMENTATIONS and (error := getUnmountedFilesystemError(
             machine, path, "globus_filesystems"
-        ):
+        )):
             raise error
         raise ValueError(f"No Globus endpoint is configured for {machine}:{path}")
-    filesystem = max(
-        matches,
-        key=lambda item: len(pathlib.PurePosixPath(item["filesystem_root"]).parts),
-    )
-    root = pathlib.PurePosixPath(filesystem["filesystem_root"])
-    return filesystem["endpoint"], str(pathlib.PurePosixPath(filesystem["globus_root"]) / path.relative_to(root))
+    longest_root = max(length for length, _, _ in matches)
+    locations = {(endpoint, globus_path) for length, endpoint, globus_path in matches if length == longest_root}
+    if len(locations) != 1:
+        raise ValueError(f"Ambiguous filesystem-to-Globus routes for machine {machine!r} and path {path!s}")
+    return locations.pop()
 
 
 def pathStatGlobus(machine: str, remote_path: str, dereference=True) -> dict:
@@ -275,8 +279,7 @@ def _file_transfer_location(machine, remote_path, remote_path_type, remote_endpo
     globus_path = _absolute_remote_path(remote_path)
     endpoints = {
         replaceSpecialGlobusEndpoint(route["endpoint"])
-        for filesystem in getMountedFilesystems(machine).values()
-        for route in filesystem.get("globus_filesystems", [])
+        for route in _globusFilesystems(machine.lower())
         if globus_path.is_relative_to(pathlib.PurePosixPath(route["globus_root"]))
     }
     if remote_endpoint is not None:
@@ -335,13 +338,18 @@ def uploadFileGlobus(machine: str, remote_path: str, local_filesystem_path: str,
     Uploads must fall within a configured sandbox in the selected namespace.
     Returns the transfer ID. Local staging and filename changes are automatic.
     """
+    from ...api_general import getSlurmGlobusFilesystems
+
     source_filesystem_path = Path(getAbsoluteLocalPath(local_filesystem_path))
     if not source_filesystem_path.is_file():
         raise ValueError(f"Local upload source is not a file: {local_filesystem_path!r}")
     remote_endpoint, remote_globus_path = _file_transfer_location(
         machine, remote_path, remote_path_type, remote_endpoint
     )
-    if remote_path_type == "filesystem":
+    slurm_routes = getSlurmGlobusFilesystems().get(machine.lower(), ())
+    if remote_path_type == "filesystem" and not any(
+        str(route.endpoint) == replaceSpecialGlobusEndpoint(remote_endpoint) for route in slurm_routes
+    ):
         safe = checkSafePath(machine, remote_path)
     else:
         safe = checkSafeGlobusPath(remote_endpoint, remote_globus_path, machine=machine)
@@ -456,10 +464,12 @@ def _resolve_globus_endpoint(endpoint: str, globus_path: str) -> str:
         ValueError: When ``endpoint`` is a machine name and ``globus_path``
             is invalid or matches zero or multiple configured collections.
     """
+    from ...api_general import getSlurmGlobusFilesystems
+
     endpoint = endpoint.lower()
     if endpoint in special_globus_endpoints:
         return replaceSpecialGlobusEndpoint(endpoint)
-    if endpoint in MACHINE_IMPLEMENTATIONS:
+    if endpoint in MACHINE_IMPLEMENTATIONS or endpoint in getSlurmGlobusFilesystems():
         try:
             return _file_transfer_location(endpoint, globus_path, "globus", None)[0]
         except ValueError as exc:
@@ -492,6 +502,8 @@ def _resolve_transfer_path(endpoint: str, path: str, path_type: str) -> tuple[st
         ValueError: The path or path type is invalid, a personal endpoint path
             is outside staging, or a filesystem route is missing or ambiguous.
     """
+    from ...api_general import getSlurmGlobusFilesystems
+
     if path_type not in {"filesystem", "globus"}:
         raise ValueError("path type must be 'filesystem' or 'globus'")
 
@@ -514,32 +526,38 @@ def _resolve_transfer_path(endpoint: str, path: str, path_type: str) -> tuple[st
 
     if path_type == "globus":
         globus_path = str(validated_path)
-        return _resolve_globus_endpoint(endpoint, globus_path), globus_path
+        collection = _resolve_globus_endpoint(endpoint, globus_path)
+        if personal_uuid is not None and collection == personal_uuid.lower():
+            return _resolve_transfer_path("personal", globus_path, "globus")
+        return collection, globus_path
 
     filesystem_path = validated_path
-    machine_endpoint = endpoint in MACHINE_IMPLEMENTATIONS
+    machines = MACHINE_IMPLEMENTATIONS.keys() | getSlurmGlobusFilesystems().keys()
+    machine_endpoint = endpoint in machines
     collection = None if machine_endpoint else replaceSpecialGlobusEndpoint(endpoint)
     matches = []
-    for machine in ([endpoint] if machine_endpoint else MACHINE_IMPLEMENTATIONS):
-        for filesystem in getMountedFilesystems(machine).values():
-            for route in filesystem.get("globus_filesystems", []):
-                route_collection = replaceSpecialGlobusEndpoint(route["endpoint"])
-                if collection is not None and route_collection != collection:
-                    continue
-                for root_name in route["filesystem_roots"]:
-                    root = pathlib.PurePosixPath(root_name)
-                    if filesystem_path.is_relative_to(root):
-                        globus_path = str(pathlib.PurePosixPath(route["globus_root"]) / filesystem_path.relative_to(root))
-                        matches.append((len(root.parts), route_collection, globus_path))
+    for machine in ([endpoint] if machine_endpoint else machines):
+        for route in _globusFilesystems(machine):
+            route_collection = replaceSpecialGlobusEndpoint(route["endpoint"])
+            if collection is not None and route_collection != collection:
+                continue
+            for root_name in route["filesystem_roots"]:
+                root = pathlib.PurePosixPath(root_name)
+                if filesystem_path.is_relative_to(root):
+                    globus_path = str(pathlib.PurePosixPath(route["globus_root"]) / filesystem_path.relative_to(root))
+                    matches.append((len(root.parts), route_collection, globus_path))
     if not matches:
-        if machine_endpoint and (error := getUnmountedFilesystemError(endpoint, filesystem_path, "globus_filesystems")):
+        if endpoint in MACHINE_IMPLEMENTATIONS and (error := getUnmountedFilesystemError(endpoint, filesystem_path, "globus_filesystems")):
             raise error
         raise ValueError(f"No configured filesystem-to-Globus route for endpoint {endpoint!r} and path {path!r}")
     longest_root = max(length for length, _, _ in matches)
     locations = {(route_collection, globus_path) for length, route_collection, globus_path in matches if length == longest_root}
     if len(locations) != 1:
         raise ValueError(f"Ambiguous filesystem-to-Globus routes for endpoint {endpoint!r} and path {path!r}")
-    return locations.pop()
+    collection, globus_path = locations.pop()
+    if personal_uuid is not None and collection == personal_uuid.lower():
+        return _resolve_transfer_path("personal", globus_path, "globus")
+    return collection, globus_path
 
 
 def checkSafeGlobusPath(endpoint: str, destination_globus_path: str, *, machine=None) -> bool:
@@ -570,11 +588,41 @@ def checkSafeGlobusPath(endpoint: str, destination_globus_path: str, *, machine=
         root, validate outstanding directories on its machine. This can require
         authentication or a missing-directory creation query on first use.
     """
+    from ...api_general import getSlurmGlobusFilesystems
+
     endpoint_uuid = _resolve_globus_endpoint(endpoint, destination_globus_path)
     destination = _absolute_remote_path(destination_globus_path)
     known_endpoint = machine is not None
+    if machine is None and endpoint_uuid == special_globus_endpoints.get("personal"):
+        staging = getPersonalStagingConfiguration()
+        return destination.is_relative_to(_absolute_remote_path(staging["staging_directory_globus"]))
+
+    # Slurm paths are local, so validate the translated destination with the
+    # filesystem sandbox check, including its symlink resolution.
+    local_machines = set()
+    for slurm_machine, routes in getSlurmGlobusFilesystems().items():
+        if machine is not None and slurm_machine != machine.lower():
+            continue
+        collection_routes = [route for route in routes if str(route.endpoint) == endpoint_uuid]
+        if not collection_routes:
+            continue
+        local_machines.add(slurm_machine)
+        known_endpoint = True
+        if not manager_globals.getSandboxDirs(slurm_machine).get(slurm_machine):
+            continue
+        local_paths = [
+            Path(filesystem_root) / destination.relative_to(root)
+            for route in collection_routes
+            if destination.is_relative_to(root := pathlib.PurePosixPath(route.globus_root))
+            for filesystem_root in route.filesystem_roots
+        ]
+        # Every local alias for the collection path must stay in the sandbox.
+        if local_paths and all(checkSafePath(slurm_machine, path, allow_tmp=False, api_impl="slurm")
+                               for path in local_paths):
+            return True
     for sandbox_machine, directories in (manager_globals.remote_workdir or {}).items():
-        if sandbox_machine not in MACHINE_IMPLEMENTATIONS or (machine is not None and sandbox_machine != machine.lower()):
+        if (sandbox_machine not in MACHINE_IMPLEMENTATIONS or sandbox_machine in local_machines
+                or (machine is not None and sandbox_machine != machine.lower())):
             continue
         # An empty registration still identifies a known, restricted collection.
         # Removing its last sandbox must not turn it into an unrestricted UUID.
@@ -639,7 +687,11 @@ def globusCopy(dest_endpoint: str, dest_path: str,
     source_uuid, source_globus_path = _resolve_transfer_path(source_endpoint, source_path, source_path_type)
     dest_globus_path = dest_globus_path.rstrip("/") + "/"
     wfapiLog(f"Initiating globus copy from {source_uuid}:{source_globus_path} to {destination_uuid}:{dest_globus_path}")
-    machine = dest_endpoint.lower() if dest_endpoint.lower() in MACHINE_IMPLEMENTATIONS else None
+    from ...api_general import getSlurmGlobusFilesystems
+
+    machine = dest_endpoint.lower()
+    if machine not in MACHINE_IMPLEMENTATIONS and machine not in getSlurmGlobusFilesystems():
+        machine = None
     if not allow_unsafe and not checkSafeGlobusPath(destination_uuid, dest_globus_path, machine=machine):
         raise Exception(f"Attempting to copy data to a disallowed Globus location on {dest_endpoint}")
 

@@ -217,12 +217,11 @@ def validateSandboxDirs(machine: str, *, api_impl: str | None = None) -> None:
     """
     global remote_workdir
     machine = machine.lower()
-    from .api_general import isDirectory, remoteMkdir
-    from .local_api import getMPILauncher
+    from .api_general import getMachineImplementations, isDirectory, remoteMkdir
     from .utils import queryYesNo
 
-    # Both local execution implementations use the manager host's filesystem.
-    if api_impl is None and machine == 'local' and getMPILauncher() is not None:
+    # All implementations on the local target share the host filesystem.
+    if api_impl is None and machine == 'local' and len(getMachineImplementations(machine)) > 1:
         api_impl = 'exec'
     route = {} if api_impl is None else {'api_impl': api_impl}
 

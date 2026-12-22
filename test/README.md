@@ -15,6 +15,7 @@ use the optional extra: `python -m pip install -e '.[server]'`.
 | `integration/server/` | Backend function registry, MCP tools, CLI subprocesses, user queries, and admin protocol | Loopback/Unix sockets; optional server dependencies for transport checks |
 | `live/iri/` | Actual IRI authentication, discovery, filesystem, and compute checks; configured local smoke test | Explicit user configuration; credentials and allocation/account access as applicable |
 | `live/globus/` | Actual file operations, transfers, and transfer-label lookup | Explicit configuration, collection authentication, and personal staging as applicable |
+| `live/slurm/` | Local Slurm rank launch, exit metadata, recovery by submission name, and cancellation | Running Slurm controller and accounting, configured Slurm site, and a writable sandbox |
 | `support/` | Shared deterministic action adapters, remote-transfer fixtures, MCP diagnostics, and repository paths | Imported by tests; contains no test cases |
 
 Unit versus integration describes the scope. Local versus remote describes the

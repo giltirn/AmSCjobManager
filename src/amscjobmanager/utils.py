@@ -1,5 +1,28 @@
 from datetime import datetime, timezone
 import re
+import shlex
+
+
+def buildJobScript(command: list[str], pre_launch: str | None, post_launch: str | None) -> str:
+    """Return a Bash script body for a command and optional pre- and post-launch hooks.
+
+    command is a nonempty vector of literal arguments, starting with the
+    executable. pre_launch and post_launch are Bash source strings or None.
+    Preserve pre-launch environment changes and stop after a failed stage.
+    """
+    return f"""{pre_launch or ':'}
+amsc_pre_status=$?
+if (( amsc_pre_status != 0 )); then
+    exit "$amsc_pre_status"
+fi
+
+# Stop before postprocessing if the executable fails.
+{shlex.join(command)} || exit $?
+
+(
+{post_launch or ':'}
+)
+"""
 
 #Default user comms methods
 def cmdlinePrint(*args, **kwargs):

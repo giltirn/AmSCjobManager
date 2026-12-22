@@ -174,8 +174,6 @@ Generate an opt-in site definition in the manager's `site_configuration_director
 
 ```bash
 python utilities/discover_local_slurm.py manager-config.json mylaptop partition
-python utilities/discover_local_slurm.py manager-config.json perlmutter qos \
-    --account YOUR_PROJECT --constraint cpu --queue regular
 ```
 
 The required `queue_map` field selects how workflow queue names are sent to
@@ -193,9 +191,7 @@ candidates when a site's public QoS names differ from its Slurm associations.
 Each name is probed once.
 Discovery reports the assigned QoS if Slurm rewrites a requested name and
 saves the original submission name. The optional `--constraint` applies to
-both the probe and later workflow jobs on that site. The Perlmutter example
-targets CPU nodes and uses the specified project for the probes. Set the
-account on Perlmutter workflow actions too. [NERSC job submission guide](https://docs.nersc.gov/systems/perlmutter/running-jobs/)
+both the probe and later workflow jobs on that site.
 
 Use `machine="mylaptop", api_impl="slurm"` in existing executable or batch-script
 compute actions, and configure its sandbox directories and resource limits under
@@ -238,12 +234,21 @@ configured sandbox. Use `--sandbox` to select a different writable root.
 python test/live/slurm/test_local_slurm_live.py manager-config.json mylaptop
 ```
 
-For a Perlmutter site configured with the `gpu` constraint, use a GPU account
-and request one GPU for each test job.
+### Verified Perlmutter GPU commands
+
+Run these commands from the repository root on a Perlmutter login node.
+The verified run used the GPU account `gen0069_g`. Substitute your own GPU
+account if needed, and configure a `perlmutter` sandbox in `man_config.json`
+on a filesystem visible from the compute nodes. Discovery adds the public
+`regular` QoS to its candidates and saves the `gpu` constraint in the site
+file. The live test uses `debug` and requests one GPU per job. [NERSC job submission guide](https://docs.nersc.gov/systems/perlmutter/running-jobs/)
 
 ```bash
-python test/live/slurm/test_local_slurm_live.py manager-config.json perlmutter \
-    --queue shared --account YOUR_GPU_PROJECT \
+python utilities/discover_local_slurm.py man_config.json perlmutter qos \
+    --queue regular --account gen0069_g --constraint gpu
+
+python test/live/slurm/test_local_slurm_live.py man_config.json perlmutter \
+    --queue debug --account gen0069_g \
     --gpus-per-rank 1 --ranks-per-node 1 --poll-interval 10 --timeout 1800
 ```
 

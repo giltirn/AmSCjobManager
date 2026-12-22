@@ -252,6 +252,21 @@ python test/live/slurm/test_local_slurm_live.py man_config.json perlmutter \
     --gpus-per-rank 1 --ranks-per-node 1 --poll-interval 10 --timeout 1800
 ```
 
+### Verified BNL IC2 GPU commands
+
+Run these commands from the repository root on a BNL Institutional Cluster
+(IC2) login node. Configure an `ic2` sandbox on a filesystem visible from
+the compute nodes. Discovery uses partition names. The verified live test
+used the `csi` partition and the `csihpc` account.
+
+```bash
+python utilities/discover_local_slurm.py man_config.json ic2 partition
+
+python test/live/slurm/test_local_slurm_live.py man_config.json ic2 \
+    --queue csi --account csihpc \
+    --gpus-per-rank 1 --ranks-per-node 1 --poll-interval 10 --timeout 1800
+```
+
 ## SPOOF
 
 SPOOF exercises real workflow orchestration with fake remote services. Compute

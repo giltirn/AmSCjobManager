@@ -109,8 +109,11 @@ def executeBatchJobCompat(machine: str, script_body: str, nodes: int, ranks_per_
                "--output=" + str(stdout).replace("%", "%%"), "--error=" + str(stderr).replace("%", "%%"),
                f"--nodes={nodes}", f"--ntasks={nodes * ranks_per_node}", f"--ntasks-per-node={ranks_per_node}",
                f"--time={(seconds + 59) // 60}"]
+    site = _sites[machine.lower()]
     if queue:
-        command.append(f"--{_sites[machine.lower()].queue_map}={queue}")
+        command.append(f"--{site.queue_map}={queue}")
+    if site.constraint is not None:
+        command.append(f"--constraint={site.constraint}")
     if account:
         command.append(f"--account={account}")
     if name:
@@ -193,6 +196,13 @@ def getJobState(machine: str, jobid: str) -> JobState:
     raise RuntimeError(f"Slurm job {machine}:{jobid} has no terminal accounting record yet")
 
 
+def _findQueuedJobs(name: str, user: str) -> set[str]:
+    """Return live Slurm job IDs whose name and submitting username match name and user."""
+    queue = _run(["squeue", "--noheader", "--states=all", f"--user={user}", f"--name={name}", "--format=%i|%j"])
+    return {identifier for line in queue.splitlines()
+            for identifier, job_name in [line.split("|", 1)] if job_name.strip() == name}
+
+
 def findJobByName(machine: str, name: str) -> str | None:
     """Return the unique ID for an exact submission name, or None after both queries succeed.
 
@@ -200,11 +210,11 @@ def findJobByName(machine: str, name: str) -> str | None:
     in the controller and in accounting, including jobs already purged from the queue.
     """
     user = localUsername()
-    queue = _run(["squeue", "--noheader", "--states=all", f"--user={user}", f"--name={name}", "--format=%i|%j"])
+    identifiers = _findQueuedJobs(name, user)
     history = _run(["sacct", "-nPX", "--starttime=1970-01-02", f"--user={user}",
                     f"--name={name}", "--format=JobIDRaw,JobName%128"])
-    identifiers = {identifier for line in (queue + "\n" + history).splitlines() if line
-                   for identifier, job_name in [line.split("|", 1)] if job_name.strip() == name}
+    identifiers.update(identifier for line in history.splitlines() if line
+                       for identifier, job_name in [line.split("|", 1)] if job_name.strip() == name)
     if len(identifiers) > 1:
         raise RuntimeError(f"Multiple Slurm jobs on {machine!r} have the submission name {name!r}: {sorted(identifiers)}")
     return next(iter(identifiers), None)
@@ -246,11 +256,13 @@ def discoverQueueNames(machine: str, queue_map: SlurmQueueMap, account: str = ""
                    for name in line.split(",") if name.strip()})
 
 
-def probeQueue(machine: str, queue_map: SlurmQueueMap, queue: str, account: str = "") -> str:
+def probeQueue(machine: str, queue_map: SlurmQueueMap, queue: str, account: str = "", *,
+               constraint: str | None = None) -> str:
     """Verify submission, lookup, and cancellation of a held job and return its job ID.
 
     machine is the workflow target. queue_map selects the Slurm option for queue,
     its name. account selects a Slurm account or leaves the scheduler default.
+    constraint selects node features or leaves the scheduler default when None.
     Run as the current user and wait up to 15 seconds for cancellation to
     appear in accounting between status calls. Try to cancel even if lookup fails.
     """
@@ -261,24 +273,32 @@ def probeQueue(machine: str, queue_map: SlurmQueueMap, queue: str, account: str 
                f"--job-name={name}", f"--{queue_map}={queue}"]
     if account:
         command.append(f"--account={account}")
+    if constraint is not None:
+        command.append(f"--constraint={constraint}")
     try:
         jobid = _submit(command)
     except RuntimeError as exc:
-        # A transport failure can occur after Slurm accepts a job. Reconcile
-        # by its unique name before moving on to the next queue.
+        # An accepted probe is held and should still be visible to the controller.
+        # Checking accounting history adds no evidence for a freshly held job.
         try:
-            jobid = findJobByName(machine, name)
+            identifiers = _findQueuedJobs(name, localUsername())
         except RuntimeError as lookup_error:
             raise RuntimeError(f"{exc}. Check for a held job named {name}: {lookup_error}") from exc
-        if jobid is None:
+        if not identifiers:
             raise
+        if len(identifiers) != 1:
+            raise RuntimeError(f"{exc}. Multiple held jobs match {name}: {sorted(identifiers)}") from exc
+        jobid = identifiers.pop()
 
     wfapiLog(f"Slurm accepted {queue_map} {queue!r} as held job {jobid}")
     try:
         queue_format = "%q" if queue_map == "qos" else "%P"
         output = _run(["squeue", "--noheader", f"--jobs={jobid}", f"--format={queue_format}"])
-        if queue not in {value.strip() for value in output.splitlines()}:
+        assignments = {value.strip() for value in output.splitlines()} - {"", "N/A", "(null)"}
+        if not assignments or (queue_map == "partition" and queue not in assignments):
             raise RuntimeError(f"Slurm job {jobid} did not use {queue_map} {queue!r}: {output.strip()!r}")
+        if queue_map == "qos" and queue not in assignments:
+            wfapiLog(f"Slurm assigned QoS {', '.join(sorted(assignments))} to job {jobid} requested with {queue!r}")
     finally:
         try:
             cancelJob(machine, jobid)

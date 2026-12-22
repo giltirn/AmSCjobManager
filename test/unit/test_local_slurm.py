@@ -49,7 +49,7 @@ class LocalSlurmTests(unittest.TestCase):
     def test_qos_submission_and_saved_queue_list(self):
         """Send QoS rather than partition options, and read queue names without scheduler calls."""
         site = LocalSlurmSiteConfiguration(api_implementation="local_slurm", machine="local",
-                                           queue_map="qos", queues=["debug"])
+                                           queue_map="qos", queues=["debug"], constraint="cpu")
         with TemporaryDirectory() as directory, patch.object(local_slurm, "_sites", {"local": site}), \
              patch.object(local_slurm, "_run", return_value="123\n") as run:
             self.assertEqual(local_slurm.getMachineQueues("local"), [("debug", "Slurm QoS")])
@@ -58,6 +58,7 @@ class LocalSlurmTests(unittest.TestCase):
                 local_slurm.executeBatchJobCompat("local", "true", 1, 1, 0, "60", queue, "", directory)
                 flags = [arg for arg in run.call_args.args[0] if arg.startswith(("--qos", "--partition"))]
                 self.assertEqual(flags, ["--qos=debug"] if queue else [])
+                self.assertIn("--constraint=cpu", run.call_args.args[0])
 
     def test_queue_configuration_requires_a_valid_mapping_and_list(self):
         """Reject a missing or unsupported queue_map and a missing queues list."""
@@ -96,6 +97,22 @@ class LocalSlurmTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "lookup failed"):
                 local_slurm.probeQueue("local", "partition", "debug")
         self.assertEqual(run.call_args_list[-1].args[0], ["scancel", "--", "123"])
+
+    def test_probe_allows_a_site_rewritten_qos(self):
+        """Keep the submitted alias when Slurm reports a different assigned QoS."""
+        with patch.object(local_slurm, "_run", side_effect=["123\n", "regular_0\n", ""]) as run, \
+             patch.object(local_slurm, "getJobState", return_value={"state": "canceled"}):
+            self.assertEqual(local_slurm.probeQueue("local", "qos", "regular", "project", constraint="cpu"), "123")
+        self.assertIn("--qos=regular", run.call_args_list[0].args[0])
+        self.assertIn("--constraint=cpu", run.call_args_list[0].args[0])
+        self.assertEqual(run.call_args_list[-1].args[0], ["scancel", "--", "123"])
+
+    def test_rejected_probe_checks_the_live_queue_only(self):
+        """Report the submission rejection without looking through accounting history."""
+        with patch.object(local_slurm, "_run", side_effect=[RuntimeError("rejected by Slurm"), ""]) as run:
+            with self.assertRaisesRegex(RuntimeError, "rejected by Slurm"):
+                local_slurm.probeQueue("local", "qos", "regular")
+        self.assertEqual([entry.args[0][0] for entry in run.call_args_list], ["sbatch", "squeue"])
 
     def test_delayed_accounting_remains_retryable(self):
         """A job missing from the controller stays unresolved until its accounting record arrives."""
@@ -205,7 +222,7 @@ class LocalSlurmTests(unittest.TestCase):
             self.assertEqual(saved.queue_map, "qos")
             self.assertEqual(saved.queues, ["debug", "regular"])
             self.assertEqual(saved.globus_filesystems, payload.globus_filesystems)
-            self.assertEqual(probe.call_args_list, [call("local", "qos", name, "project")
+            self.assertEqual(probe.call_args_list, [call("local", "qos", name, "project", constraint=None)
                                                    for name in ["debug", "denied", "regular"]])
             self.assertIn("denied: failed probe", messages.getvalue())
 
@@ -216,6 +233,26 @@ class LocalSlurmTests(unittest.TestCase):
                 discover_local_slurm.main([str(config), "local", "qos"])
             self.assertIn("No Slurm qos queues passed", errors.getvalue())
             self.assertEqual(site_path.read_bytes(), previous)
+
+    def test_discovery_probes_discovered_queues_and_explicit_extras(self):
+        """Add a QoS alias absent from associations and probe duplicate names only once."""
+        with TemporaryDirectory() as directory, redirect_stdout(StringIO()), \
+             patch.object(discover_local_slurm, "queryMachineStatus", return_value=True), \
+             patch.object(discover_local_slurm, "discoverQueueNames", return_value=["debug", "regular_0"]) as discover, \
+             patch.object(discover_local_slurm, "probeQueue", return_value="1") as probe:
+            config_path = Path(directory) / "config.json"
+            config_path.write_text(ManagerConfig(site_configuration_directory=directory,
+                                                 sandbox_directories={}).model_dump_json())
+            self.assertEqual(discover_local_slurm.main([
+                str(config_path), "perlmutter", "qos", "--account", "project",
+                "--constraint", "cpu", "--queue", "debug", "--queue", "regular", "--queue", "regular",
+            ]), 0)
+            discover.assert_called_once_with("perlmutter", "qos", "project")
+            self.assertEqual(probe.call_args_list, [call("perlmutter", "qos", name, "project", constraint="cpu")
+                                                   for name in ["debug", "regular_0", "regular"]])
+            saved = SiteConfiguration.fromFile(Path(directory) / "local-slurm.json").configuration
+            self.assertEqual(saved.queues, ["debug", "regular_0", "regular"])
+            self.assertEqual(saved.constraint, "cpu")
 
     def test_discovery_requires_queue_map(self):
         """Reject omission of the mode before reading the manager configuration."""

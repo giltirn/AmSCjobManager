@@ -23,6 +23,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("machine", help="Machine name used in workflows")
     parser.add_argument("queue_map", choices=("qos", "partition"), help="Slurm option used for workflow queues")
     parser.add_argument("--account", default="", help="Account used by probe jobs (default scheduler account)")
+    parser.add_argument("--constraint", help="Slurm node features to use in probe jobs and save for workflow jobs")
+    parser.add_argument("--queue", action="append", default=[],
+                        help="Also probe this queue name; repeat to add more candidates")
     parser.add_argument("--site-name", default="local-slurm", help="Site filename stem (default local-slurm)")
     args = parser.parse_args(argv)
 
@@ -37,7 +40,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("Set site_configuration_directory in the manager configuration")
     try:
         payload = LocalSlurmSiteConfiguration(api_implementation="local_slurm", machine=args.machine,
-                                             queue_map=args.queue_map, queues=[])
+                                             queue_map=args.queue_map, queues=[], constraint=args.constraint)
         definition = SiteConfiguration(schema_version=2, name=args.site_name, configuration=payload)
     except ValueError as exc:
         parser.error(str(exc))
@@ -54,6 +57,8 @@ def main(argv: list[str] | None = None) -> int:
                          "Move it aside or use a different --site-name.")
         if isinstance(existing.configuration, LocalSlurmSiteConfiguration):
             payload.globus_filesystems = existing.configuration.globus_filesystems
+            if args.constraint is None:
+                payload.constraint = existing.configuration.constraint
         try:
             answer = input(f"Replace {output}? [y/N] ").strip().lower()
         except EOFError:
@@ -66,13 +71,14 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if not queryMachineStatus(args.machine):
             parser.error("The local Slurm controller is down")
-        candidates = discoverQueueNames(args.machine, args.queue_map, args.account)
+        discovered = discoverQueueNames(args.machine, args.queue_map, args.account)
+        candidates = list(dict.fromkeys([*discovered, *args.queue]))
     except RuntimeError as exc:
         parser.error(f"Slurm discovery failed: {exc}")
     print(f"Slurm {args.queue_map} candidates: {', '.join(candidates) or 'none'}")
     for queue in candidates:
         try:
-            jobid = probeQueue(args.machine, args.queue_map, queue, args.account)
+            jobid = probeQueue(args.machine, args.queue_map, queue, args.account, constraint=payload.constraint)
         except RuntimeError as exc:
             print(f"{queue}: failed probe ({exc})")
         else:

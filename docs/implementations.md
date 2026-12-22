@@ -174,7 +174,8 @@ Generate an opt-in site definition in the manager's `site_configuration_director
 
 ```bash
 python utilities/discover_local_slurm.py manager-config.json mylaptop partition
-python utilities/discover_local_slurm.py manager-config.json perlmutter qos
+python utilities/discover_local_slurm.py manager-config.json perlmutter qos \
+    --account YOUR_PROJECT --constraint cpu --queue regular
 ```
 
 The required `queue_map` field selects how workflow queue names are sent to
@@ -186,6 +187,15 @@ the site's required `queues` list, which the Python API, MCP, and CLI report.
 Results apply to the account and resource request used for the probe. If no
 queue passes, discovery leaves any existing site file intact. Move an older
 site file aside or add both fields before rediscovering it.
+
+Use repeatable `--queue` options to add submission names to the discovered
+candidates when a site's public QoS names differ from its Slurm associations.
+Each name is probed once.
+Discovery reports the assigned QoS if Slurm rewrites a requested name and
+saves the original submission name. The optional `--constraint` applies to
+both the probe and later workflow jobs on that site. The Perlmutter example
+targets CPU nodes and uses the specified project for the probes. Set the
+account on Perlmutter workflow actions too. [NERSC job submission guide](https://docs.nersc.gov/systems/perlmutter/running-jobs/)
 
 Use `machine="mylaptop", api_impl="slurm"` in existing executable or batch-script
 compute actions, and configure its sandbox directories and resource limits under

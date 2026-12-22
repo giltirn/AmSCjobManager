@@ -40,4 +40,6 @@ class LocalSlurmSiteConfiguration(SiteConfigurationPayload):
     machine: str = Field(pattern=r"^[a-zA-Z][a-zA-Z0-9_-]*$")
     queue_map: SlurmQueueMap
     queues: list[str] = Field(description="Queue names that passed discovery or were supplied by the user.")
+    constraint: str | None = Field(default=None, min_length=1,
+                                   description="Slurm node feature expression passed as --constraint.")
     globus_filesystems: list[SlurmGlobusFilesystem] = Field(default_factory=list)

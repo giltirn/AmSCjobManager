@@ -8,7 +8,7 @@ import time
 from amscjobmanager import api_general
 from amscjobmanager.action_manager import ActionStatus
 from amscjobmanager.compute_actions import ExecuteBatchScriptComputeAction, ExecuteJobComputeAction
-from amscjobmanager.globals import addSandboxDirs
+from amscjobmanager.globals import addSandboxDirs, getSandboxDirs
 from amscjobmanager.manager_config import setupManager
 from amscjobmanager.workflow_data import WorkflowData
 
@@ -39,7 +39,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", type=Path, help="Manager config with a local Slurm site")
     parser.add_argument("machine", help="Configured Slurm machine name")
-    parser.add_argument("--sandbox", type=Path, help="Existing writable sandbox root (default /tmp)")
+    parser.add_argument("--sandbox", type=Path, help="Override the machine's first configured sandbox root")
     parser.add_argument("--queue", default="", help="Slurm partition or QoS (default scheduler queue)")
     parser.add_argument("--account", default="", help="Slurm account (default scheduler account)")
     parser.add_argument("--gpus-per-rank", type=int, default=0, help="GPUs per rank for each test job")
@@ -52,8 +52,14 @@ def main(argv: list[str] | None = None) -> int:
     setupManager(args.config)
     if api_general.resolveMachineImplementation(args.machine, "slurm") != "slurm":
         parser.error("The live test requires the Slurm implementation")
-    sandbox = (args.sandbox or Path("/tmp")).resolve()
-    addSandboxDirs({args.machine: [str(sandbox)]})
+    if args.sandbox is None:
+        configured = getSandboxDirs(args.machine).get(args.machine.lower(), [])
+        if not configured:
+            parser.error(f"Configure a sandbox for {args.machine!r} or supply --sandbox")
+        sandbox = Path(configured[0]).resolve()
+    else:
+        sandbox = args.sandbox.resolve()
+        addSandboxDirs({args.machine: [str(sandbox)]})
 
     with tempfile.TemporaryDirectory(prefix="amsc-slurm-live-", dir=sandbox) as directory:
         root = Path(directory)

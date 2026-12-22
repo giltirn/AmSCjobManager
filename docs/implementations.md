@@ -231,10 +231,11 @@ still requires a sandbox. The personal staging collection retains its staging
 root requirements. Configure the manager's transfer credentials for Globus
 transfers.
 
-Run the live test with a writable sandbox on the manager host.
+The live test creates a temporary directory in the target machine's first
+configured sandbox. Use `--sandbox` to select a different writable root.
 
 ```bash
-python test/live/slurm/test_local_slurm_live.py manager-config.json mylaptop --sandbox /path/to/sandbox
+python test/live/slurm/test_local_slurm_live.py manager-config.json mylaptop
 ```
 
 For a Perlmutter site configured with the `gpu` constraint, use a GPU account
@@ -242,7 +243,7 @@ and request one GPU for each test job.
 
 ```bash
 python test/live/slurm/test_local_slurm_live.py manager-config.json perlmutter \
-    --sandbox /path/to/shared/sandbox --queue shared --account YOUR_GPU_PROJECT \
+    --queue shared --account YOUR_GPU_PROJECT \
     --gpus-per-rank 1 --ranks-per-node 1 --poll-interval 10 --timeout 1800
 ```
 

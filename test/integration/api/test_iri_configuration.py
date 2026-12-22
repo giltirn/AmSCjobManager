@@ -246,7 +246,8 @@ class IRIConfigurationTests(unittest.TestCase):
             fixture = {"schema_version": 2, "name": "fixture",
                        "configuration": {"api_implementation": "fixture", "launcher": "/bin/true"}}
             slurm = {"schema_version": 2, "name": "local-slurm",
-                     "configuration": {"api_implementation": "local_slurm", "machine": "mylaptop"}}
+                     "configuration": {"api_implementation": "local_slurm", "machine": "mylaptop",
+                                       "queue_map": "partition", "queues": ["local"]}}
             (self.directory / "fixture.json").write_text(json.dumps(fixture))
             (self.directory / "local-slurm.json").write_text(json.dumps(slurm))
             loaded = site_configuration.loadSiteConfigurations(self.directory)

@@ -3,7 +3,9 @@
 import os
 from pathlib import Path
 import subprocess
+import time
 from datetime import datetime
+from uuid import uuid4
 
 from ...globals import checkSafePath
 from ...job_state import JobState, TERMINAL_JOB_STATES
@@ -11,6 +13,20 @@ from ...local_api import getAbsoluteLocalPath, localUsername
 from ...logging import wfapiLog
 from ...utils import buildJobScript
 from ..iri.globus import downloadFileGlobus, uploadFileGlobus
+from .configuration import LocalSlurmSiteConfiguration, SlurmQueueMap
+
+
+_sites: dict[str, LocalSlurmSiteConfiguration] = {}
+"""Validated local Slurm site payloads indexed by lowercase workflow machine."""
+
+
+def initializeSlurm(sites: dict[str, LocalSlurmSiteConfiguration]) -> None:
+    """Replace the local Slurm settings with copies of sites indexed by machine.
+
+    Return None without calling the scheduler.
+    """
+    global _sites
+    _sites = {machine.lower(): config.model_copy(deep=True) for machine, config in sites.items()}
 
 
 def _run(command: list[str], *, script: str | None = None) -> str:
@@ -40,7 +56,8 @@ def executeJob(machine: str, executable: str, arguments: list[str], nodes: int,
 
     machine selects the sandbox. nodes, ranks_per_node and gpus_per_rank are
     resource counts. time is walltime in seconds, queue and account select
-    the Slurm partition and association (empty strings use scheduler defaults).
+    the configured Slurm partition or QoS and the account (empty strings use
+    scheduler defaults).
     job_run_dir is the working and log directory. exclusive requests exclusive
     nodes, allow_unsafe bypasses path checks, and name labels the job.
     Optional Bash pre_launch and post_launch hooks run before and after srun.
@@ -63,7 +80,7 @@ def executeBatchJobCompat(machine: str, script_body: str, nodes: int, ranks_per_
     machine selects the sandbox. script_body provides the shell commands.
     nodes, ranks_per_node and gpus_per_rank are resource counts. time is
     positive walltime in seconds, rounded up to minutes. queue and account
-    select a partition and account, or use defaults when empty. job_run_dir
+    select a partition or QoS and an account, or use defaults when empty. job_run_dir
     is the working directory and contains run.log and err.log. exclusive
     requests exclusive nodes, allow_unsafe bypasses the sandbox, and name
     labels the job. Submission arguments supply the scheduler directives.
@@ -93,7 +110,7 @@ def executeBatchJobCompat(machine: str, script_body: str, nodes: int, ranks_per_
                f"--nodes={nodes}", f"--ntasks={nodes * ranks_per_node}", f"--ntasks-per-node={ranks_per_node}",
                f"--time={(seconds + 59) // 60}"]
     if queue:
-        command.append(f"--partition={queue}")
+        command.append(f"--{_sites[machine.lower()].queue_map}={queue}")
     if account:
         command.append(f"--account={account}")
     if name:
@@ -105,7 +122,12 @@ def executeBatchJobCompat(machine: str, script_body: str, nodes: int, ranks_per_
 
     # Slurm stops scanning #SBATCH directives at the first shell command.
     wfapiLog(f"Submitting Slurm job on {machine}:{rundir}")
-    output = _run(command, script=f"#!/bin/bash\n:\n{script_body}\n")
+    return _submit(command, script=f"#!/bin/bash\n:\n{script_body}\n")
+
+
+def _submit(command: list[str], *, script: str | None = None) -> str:
+    """Run an sbatch argument vector with optional Bash stdin and return its job ID."""
+    output = _run(command, script=script)
     jobid = output.strip().split(";", 1)[0]
     if not jobid.isascii() or not jobid.isdecimal():
         raise RuntimeError(f"Unexpected Slurm submission response: {output!r}")
@@ -203,19 +225,101 @@ def queryMachineStatus(machine: str, rtype="compute") -> bool:
 
 
 def getMachineQueues(machine: str) -> list[tuple[str, str]]:
-    """Return partition name and availability pairs for machine's Slurm controller."""
-    output = _run(["sinfo", "--noheader", "--format=%R|%a"])
-    return sorted({(name, availability) for line in output.splitlines() if line
-                   for name, availability in [line.split("|", 1)]})
+    """Return the configured queue names and their Slurm type for machine (str)."""
+    site = _sites[machine.lower()]
+    description = "Slurm QoS" if site.queue_map == "qos" else "Slurm partition"
+    return [(name, description) for name in site.queues]
 
 
-def getUserAccountProjects(machine: str) -> list[str]:
-    """Return the current OS user's distinct Slurm account names on machine's cluster."""
+def discoverQueueNames(machine: str, queue_map: SlurmQueueMap, account: str = "") -> list[str]:
+    """Return distinct candidate queue names for the local Slurm target machine.
+
+    queue_map selects partitions or the current user's QoS associations. An
+    optional account filters the QoS associations. No jobs are submitted.
+    """
+    if queue_map == "partition":
+        output = _run(["sinfo", "--noheader", "--format=%R"])
+        return sorted({line.strip() for line in output.splitlines() if line.strip()})
+
+    output = _queryAssociations(machine, "QOS", account=account)
+    return sorted({name.strip() for line in output.splitlines()
+                   for name in line.split(",") if name.strip()})
+
+
+def probeQueue(machine: str, queue_map: SlurmQueueMap, queue: str, account: str = "") -> str:
+    """Verify submission, lookup, and cancellation of a held job and return its job ID.
+
+    machine is the workflow target. queue_map selects the Slurm option for queue,
+    its name. account selects a Slurm account or leaves the scheduler default.
+    Run as the current user and wait up to 15 seconds for cancellation to
+    appear in accounting between status calls. Try to cancel even if lookup fails.
+    """
+    # Hold the probe at submission so it can be inspected without running on a node.
+    name = f"amscjm_probe_{uuid4().hex}"
+    command = ["sbatch", "--parsable", "--hold", "--nodes=1", "--ntasks=1", "--time=1",
+               "--output=/dev/null", "--error=/dev/null", "--wrap=/bin/true",
+               f"--job-name={name}", f"--{queue_map}={queue}"]
+    if account:
+        command.append(f"--account={account}")
+    try:
+        jobid = _submit(command)
+    except RuntimeError as exc:
+        # A transport failure can occur after Slurm accepts a job. Reconcile
+        # by its unique name before moving on to the next queue.
+        try:
+            jobid = findJobByName(machine, name)
+        except RuntimeError as lookup_error:
+            raise RuntimeError(f"{exc}. Check for a held job named {name}: {lookup_error}") from exc
+        if jobid is None:
+            raise
+
+    wfapiLog(f"Slurm accepted {queue_map} {queue!r} as held job {jobid}")
+    try:
+        queue_format = "%q" if queue_map == "qos" else "%P"
+        output = _run(["squeue", "--noheader", f"--jobs={jobid}", f"--format={queue_format}"])
+        if queue not in {value.strip() for value in output.splitlines()}:
+            raise RuntimeError(f"Slurm job {jobid} did not use {queue_map} {queue!r}: {output.strip()!r}")
+    finally:
+        try:
+            cancelJob(machine, jobid)
+            deadline = time.monotonic() + 15
+            last_status = "job is still visible"
+            while True:
+                try:
+                    state = getJobState(machine, jobid)["state"]
+                    if state == "canceled":
+                        break
+                    last_status = f"last state was {state}"
+                except (RuntimeError, ValueError) as exc:
+                    last_status = str(exc)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError(last_status)
+                time.sleep(min(0.5, remaining))
+        except RuntimeError as exc:
+            raise RuntimeError(f"Could not confirm cancellation of Slurm job {jobid}: {exc}. "
+                               f"Check the job and run scancel {jobid} if it is still live.") from exc
+    return jobid
+
+
+def _queryAssociations(machine: str, column: str, *, account: str = "") -> str:
+    """Return Slurm's parsable association column for the current user on machine.
+
+    column is a sacctmgr format field. account filters to one account if supplied.
+    """
     output = _run(["scontrol", "show", "config"])
     cluster = next((value.strip() for line in output.splitlines()
                     for key, sep, value in [line.partition("=")] if sep and key.strip() == "ClusterName"), None)
     if not cluster:
         raise RuntimeError(f"Could not determine the Slurm cluster name for {machine!r}")
-    output = _run(["sacctmgr", "-nP", "show", "assoc", "where", f"cluster={cluster}",
-                   f"user={localUsername()}", "format=Account"])
+    command = ["sacctmgr", "-nP", "show", "assoc", "where", f"cluster={cluster}",
+               f"user={localUsername()}", f"format={column}"]
+    if account:
+        command.append(f"account={account}")
+    return _run(command)
+
+
+def getUserAccountProjects(machine: str) -> list[str]:
+    """Return distinct accounts for the current OS user on machine's Slurm cluster."""
+    output = _queryAssociations(machine, "Account")
     return sorted({line.strip() for line in output.splitlines() if line.strip()})

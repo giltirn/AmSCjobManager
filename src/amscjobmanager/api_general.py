@@ -83,6 +83,7 @@ def _initializeBackends(config: "ManagerConfig", *, simulate: bool) -> dict:
         iri_state.initializeIRI(iri_settings.providers, iri_settings.transferapi_key_path,
                                 config.globus_personal_endpoint, site_directory)
     initializeLocal(local_settings)
+    local_slurm.initializeSlurm(slurm_sites)
     _machine_backends = {machine: {"slurm": local_slurm} for machine in slurm_sites}
     _slurm_globus_filesystems = {machine: tuple(site.globus_filesystems) for machine, site in slurm_sites.items()}
 

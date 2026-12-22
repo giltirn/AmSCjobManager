@@ -1,9 +1,13 @@
 """Check Slurm routing, submission arguments and delayed accounting without a scheduler."""
 
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
+
+from pydantic import ValidationError
 
 from amscjobmanager import api_general
 from amscjobmanager.api_implementations import local_slurm
@@ -12,6 +16,7 @@ from amscjobmanager.api_implementations.local_slurm.configuration import LocalSl
 from amscjobmanager.globals import addSandboxDirs, checkSafePath
 from amscjobmanager.manager_config import ManagerConfig, setupManager
 from amscjobmanager.site_configuration import SiteConfiguration
+from utilities import discover_local_slurm
 
 
 class LocalSlurmTests(unittest.TestCase):
@@ -19,7 +24,10 @@ class LocalSlurmTests(unittest.TestCase):
 
     def test_submission_keeps_scheduler_options_outside_the_script(self):
         """Submit through sbatch, using literal executable arguments and explicit resource options."""
-        with TemporaryDirectory() as directory, patch.object(local_slurm, "_run", return_value="123;laptop\n") as run:
+        site = LocalSlurmSiteConfiguration(api_implementation="local_slurm", machine="local",
+                                           queue_map="partition", queues=["debug"])
+        with TemporaryDirectory() as directory, patch.object(local_slurm, "_sites", {"local": site}), \
+             patch.object(local_slurm, "_run", return_value="123;laptop\n") as run:
             identifier = local_slurm.executeJob(
                 "local", "program", ["spaces $HOME"], 2, 3, 0, "61", "debug", "",
                 directory, exclusive=False, pre_launch="export STEP=pre", post_launch="date",
@@ -37,6 +45,57 @@ class LocalSlurmTests(unittest.TestCase):
         self.assertIn("srun --ntasks 6 -- program 'spaces $HOME' || exit $?", script)
         self.assertLess(script.index("export STEP=pre"), script.index("srun"))
         self.assertLess(script.index("srun"), script.index("date"))
+
+    def test_qos_submission_and_saved_queue_list(self):
+        """Send QoS rather than partition options, and read queue names without scheduler calls."""
+        site = LocalSlurmSiteConfiguration(api_implementation="local_slurm", machine="local",
+                                           queue_map="qos", queues=["debug"])
+        with TemporaryDirectory() as directory, patch.object(local_slurm, "_sites", {"local": site}), \
+             patch.object(local_slurm, "_run", return_value="123\n") as run:
+            self.assertEqual(local_slurm.getMachineQueues("local"), [("debug", "Slurm QoS")])
+            run.assert_not_called()
+            for queue in ("debug", ""):
+                local_slurm.executeBatchJobCompat("local", "true", 1, 1, 0, "60", queue, "", directory)
+                flags = [arg for arg in run.call_args.args[0] if arg.startswith(("--qos", "--partition"))]
+                self.assertEqual(flags, ["--qos=debug"] if queue else [])
+
+    def test_queue_configuration_requires_a_valid_mapping_and_list(self):
+        """Reject a missing or unsupported queue_map and a missing queues list."""
+        for settings in ({}, {"queue_map": "qos"}, {"queue_map": "account", "queues": []}):
+            with self.subTest(settings=settings), self.assertRaises(ValidationError):
+                LocalSlurmSiteConfiguration(api_implementation="local_slurm", machine="local", **settings)
+
+    def test_discover_queue_names_by_type(self):
+        """Read partitions or the current user's QoS names, with an optional account filter."""
+        with patch.object(local_slurm, "_run", return_value="debug\nshared\ndebug\n") as run:
+            self.assertEqual(local_slurm.discoverQueueNames("local", "partition"), ["debug", "shared"])
+            self.assertEqual(run.call_args.args[0][0], "sinfo")
+        with patch.object(local_slurm, "_run", side_effect=["ClusterName = cluster\n", "debug,regular\ndebug\n"]) as run, \
+             patch.object(local_slurm, "localUsername", return_value="caller"):
+            self.assertEqual(local_slurm.discoverQueueNames("local", "qos", "project"), ["debug", "regular"])
+            self.assertEqual(run.call_args.args[0], ["sacctmgr", "-nP", "show", "assoc", "where",
+                                                    "cluster=cluster", "user=caller", "format=QOS", "account=project"])
+
+    def test_probe_confirms_cancellation_after_delayed_accounting(self):
+        """Hold a QoS job, verify the assignment, cancel it, and wait for accounting."""
+        with patch.object(local_slurm, "_run", side_effect=["123\n", "debug\n", ""]) as run, \
+             patch.object(local_slurm, "getJobState", side_effect=[RuntimeError("not visible"), {"state": "canceled"}]), \
+             patch.object(local_slurm.time, "sleep"):
+            self.assertEqual(local_slurm.probeQueue("local", "qos", "debug", "project"), "123")
+        command = run.call_args_list[0].args[0]
+        self.assertIn("--hold", command)
+        self.assertIn("--qos=debug", command)
+        self.assertIn("--account=project", command)
+        self.assertEqual(run.call_args_list[1].args[0][-1], "--format=%q")
+        self.assertEqual(run.call_args_list[2].args[0], ["scancel", "--", "123"])
+
+    def test_probe_cancels_after_failed_lookup(self):
+        """Cancel the held job even when its assignment query fails."""
+        with patch.object(local_slurm, "_run", side_effect=["123\n", RuntimeError("lookup failed"), ""]) as run, \
+             patch.object(local_slurm, "getJobState", return_value={"state": "canceled"}):
+            with self.assertRaisesRegex(RuntimeError, "lookup failed"):
+                local_slurm.probeQueue("local", "partition", "debug")
+        self.assertEqual(run.call_args_list[-1].args[0], ["scancel", "--", "123"])
 
     def test_delayed_accounting_remains_retryable(self):
         """A job missing from the controller stays unresolved until its accounting record arrives."""
@@ -72,6 +131,7 @@ class LocalSlurmTests(unittest.TestCase):
     def test_site_registers_alias_and_authorizes_only_mapped_sandbox(self):
         """Use one configured alias for local files, compute routing, and both Globus directions."""
         with TemporaryDirectory() as directory, patch.object(api_general, "_machine_backends", {}), \
+             patch.object(local_slurm, "_sites", {}), \
              patch.object(api_general, "_slurm_globus_filesystems", {}), \
              patch.object(api_general.globals, "remote_workdir", None), \
              patch.object(api_general.iri_state, "initializeIRI"), \
@@ -83,12 +143,13 @@ class LocalSlurmTests(unittest.TestCase):
             (safe / "escape").symlink_to(base)
             endpoint = "ffffffff-1234-4000-8000-123456789abc"
             site = SiteConfiguration(schema_version=2, name="slurm-test", configuration=LocalSlurmSiteConfiguration(
-                api_implementation="local_slurm", machine="mylaptop", globus_filesystems=[
+                api_implementation="local_slurm", machine="mylaptop", queue_map="partition", queues=["debug"], globus_filesystems=[
                     {"endpoint": endpoint, "filesystem_roots": [str(base)], "globus_root": "/exports"},
                 ]))
             (base / "slurm-test.json").write_text(site.model_dump_json())
             setupManager(ManagerConfig(site_configuration_directory=directory, sandbox_directories={}))
             self.assertEqual(api_general.getMachineImplementations("MYLAPTOP"), ["slurm"])
+            self.assertEqual(api_general.getMachineQueues("mylaptop"), [("debug", "Slurm partition")])
             self.assertEqual(api_general.pathStat("mylaptop", str(safe))["type"], "dir")
             self.assertFalse(globus.checkSafeGlobusPath(endpoint, "/exports/safe"))
             addSandboxDirs({"mylaptop": str(safe)})
@@ -107,12 +168,13 @@ class LocalSlurmTests(unittest.TestCase):
     def test_slurm_can_share_the_local_machine_name(self):
         """Keep exec selectable alongside Slurm and require explicit selection on ambiguity."""
         with TemporaryDirectory() as directory, patch.object(api_general, "_machine_backends", {}), \
+             patch.object(local_slurm, "_sites", {}), \
              patch.object(api_general, "_slurm_globus_filesystems", {}), \
              patch.object(api_general.globals, "remote_workdir", None), \
              patch.object(api_general.iri_state, "initializeIRI"), \
              patch.object(api_general, "initializeLocal"):
             site = SiteConfiguration(schema_version=2, name="slurm-test", configuration=LocalSlurmSiteConfiguration(
-                api_implementation="local_slurm", machine="local"))
+                api_implementation="local_slurm", machine="local", queue_map="partition", queues=["local"]))
             (Path(directory) / "slurm-test.json").write_text(site.model_dump_json())
             setupManager(ManagerConfig(site_configuration_directory=directory, sandbox_directories={"local": [directory]}))
             self.assertIn("exec", api_general.getMachineImplementations("local"))
@@ -120,3 +182,44 @@ class LocalSlurmTests(unittest.TestCase):
             with self.assertRaisesRegex(api_general.MachineRouteError, "multiple"):
                 api_general.resolveMachineImplementation("local")
             self.assertTrue(checkSafePath("local", Path(directory) / "file", allow_tmp=False))
+
+    def test_discovery_saves_only_passing_queues_and_preserves_globus(self):
+        """Probe every candidate and retain existing mappings when some queues pass."""
+        with TemporaryDirectory() as directory, redirect_stdout(StringIO()) as messages, \
+             patch.object(discover_local_slurm, "queryMachineStatus", return_value=True), \
+             patch.object(discover_local_slurm, "discoverQueueNames", return_value=["debug", "denied", "regular"]), \
+             patch.object(discover_local_slurm, "probeQueue", side_effect=["1", RuntimeError("denied by Slurm"), "2"]) as probe, \
+             patch("builtins.input", return_value="yes"):
+            base = Path(directory)
+            config = base / "config.json"
+            config.write_text(ManagerConfig(site_configuration_directory=directory, sandbox_directories={}).model_dump_json())
+            site_path = base / "local-slurm.json"
+            payload = LocalSlurmSiteConfiguration(api_implementation="local_slurm", machine="local",
+                queue_map="partition", queues=["old"], globus_filesystems=[
+                    {"endpoint": "ffffffff-1234-4000-8000-123456789abc", "filesystem_roots": ["/data"],
+                     "globus_root": "/exports"},
+                ])
+            site_path.write_text(SiteConfiguration(schema_version=2, name="local-slurm", configuration=payload).model_dump_json())
+            self.assertEqual(discover_local_slurm.main([str(config), "local", "qos", "--account", "project"]), 0)
+            saved = SiteConfiguration.fromFile(site_path).configuration
+            self.assertEqual(saved.queue_map, "qos")
+            self.assertEqual(saved.queues, ["debug", "regular"])
+            self.assertEqual(saved.globus_filesystems, payload.globus_filesystems)
+            self.assertEqual(probe.call_args_list, [call("local", "qos", name, "project")
+                                                   for name in ["debug", "denied", "regular"]])
+            self.assertIn("denied: failed probe", messages.getvalue())
+
+            # An all-rejected rerun must leave the previous result intact.
+            previous = site_path.read_bytes()
+            probe.side_effect = RuntimeError("denied by Slurm")
+            with self.assertRaises(SystemExit), redirect_stderr(StringIO()) as errors:
+                discover_local_slurm.main([str(config), "local", "qos"])
+            self.assertIn("No Slurm qos queues passed", errors.getvalue())
+            self.assertEqual(site_path.read_bytes(), previous)
+
+    def test_discovery_requires_queue_map(self):
+        """Reject omission of the mode before reading the manager configuration."""
+        with redirect_stderr(StringIO()) as errors, self.assertRaises(SystemExit) as failure:
+            discover_local_slurm.main(["missing.json", "local"])
+        self.assertEqual(failure.exception.code, 2)
+        self.assertIn("queue_map", errors.getvalue())

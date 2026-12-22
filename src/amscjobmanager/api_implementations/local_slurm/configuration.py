@@ -8,6 +8,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ...site_configuration import SiteConfigurationPayload, registerSiteConfigurationSchema
 
+SlurmQueueMap = Literal["qos", "partition"]
+"""Select which Slurm option receives a workflow's queue name."""
+
 
 class SlurmGlobusFilesystem(BaseModel):
     """Map absolute host filesystem roots to one absolute collection root."""
@@ -35,4 +38,6 @@ class LocalSlurmSiteConfiguration(SiteConfigurationPayload):
     model_config = ConfigDict(extra="forbid")
     api_implementation: Literal["local_slurm"]
     machine: str = Field(pattern=r"^[a-zA-Z][a-zA-Z0-9_-]*$")
+    queue_map: SlurmQueueMap
+    queues: list[str] = Field(description="Queue names that passed discovery or were supplied by the user.")
     globus_filesystems: list[SlurmGlobusFilesystem] = Field(default_factory=list)

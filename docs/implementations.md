@@ -173,8 +173,19 @@ read terminal exit codes and timestamps.
 Generate an opt-in site definition in the manager's `site_configuration_directory`.
 
 ```bash
-python utilities/discover_local_slurm.py manager-config.json mylaptop
+python utilities/discover_local_slurm.py manager-config.json mylaptop partition
+python utilities/discover_local_slurm.py manager-config.json perlmutter qos
 ```
+
+The required `queue_map` field selects how workflow queue names are sent to
+Slurm, either as `--partition` or `--qos`. Discovery tries each candidate in the
+selected category under the current user, using the default Slurm account or
+`--account ACCOUNT`. It submits a held job, checks its assigned queue, and
+confirms cancellation through accounting. It saves only successful names in
+the site's required `queues` list, which the Python API, MCP, and CLI report.
+Results apply to the account and resource request used for the probe. If no
+queue passes, discovery leaves any existing site file intact. Move an older
+site file aside or add both fields before rediscovering it.
 
 Use `machine="mylaptop", api_impl="slurm"` in existing executable or batch-script
 compute actions, and configure its sandbox directories and resource limits under

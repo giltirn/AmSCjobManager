@@ -35,7 +35,8 @@ class WorkerRecoveryTests(unittest.TestCase):
         self.enterContext(patch.object(manager_logging, 'api_log_func', Mock()))
         self.enterContext(patch('amscjobmanager.api_general.queryMachineStatus', return_value=True))
         self.submit = self.enterContext(patch('amscjobmanager.compute_actions.executeJob', side_effect=self.submitJob))
-        self.enterContext(patch('amscjobmanager.compute_action_manager.findJobByName', side_effect=lambda machine, name, *, api_impl=None: self.remote.get(name)))
+        self.enterContext(patch('amscjobmanager.compute_action_manager.findJobByName',
+                                side_effect=lambda machine, name, *, api_impl=None, submitted_at=None: self.remote.get(name)))
         self.enterContext(patch('amscjobmanager.compute_action_manager.getJobState', side_effect=lambda *args, **kwargs: {'state': self.remote_status}))
         self.cancel = self.enterContext(patch('amscjobmanager.compute_action_manager.cancelJob'))
         self.workflows = self.openDatabase()

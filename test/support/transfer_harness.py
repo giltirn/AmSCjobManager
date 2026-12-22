@@ -143,8 +143,11 @@ class HarnessGlobusDataTransfers(DirectAsyncActions, GlobusDataTransfers):
         """Return the observed state dict for transfer api_key (str); machine is unused."""
         return {"state": self.harness.status(api_key)}
 
-    def _findRemoteActionByName(self, machine, name, api_impl=None):
-        """Find name (str) in the harness; return ID (str | None). machine (str) is unused."""
+    def _findRemoteActionByName(self, machine, name, api_impl=None, *, submitted_at=None):
+        """Return the harness ID for name (str), or None.
+
+        machine, api_impl and submitted_at (Unix seconds or None) are unused.
+        """
         return self.harness.find(name)
 
     def _cancelActionInternal(self, machine, api_key, api_impl=None):

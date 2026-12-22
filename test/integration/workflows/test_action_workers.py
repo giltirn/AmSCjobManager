@@ -916,8 +916,10 @@ os._exit(2)
                             self.assertEqual(conn.execute('SELECT next_operation FROM api_actions').fetchone()[0], 1)
                             (root / 'first').write_text('checkpointed-sentinel')
                         else:
-                            row = conn.execute('SELECT api_key, submission_attempts FROM computes').fetchone()
-                            self.assertEqual(tuple(row), ('remote-1', 1) if mode in ('saved-id', 'active') else (None, 1))
+                            api_key, attempts, submitted_at = conn.execute(
+                                'SELECT api_key, submission_attempts, last_submission_attempt FROM computes'
+                            ).fetchone()
+                            self.assertEqual((api_key, attempts), ('remote-1', 1) if mode in ('saved-id', 'active') else (None, 1))
                             remote = json.loads((root / 'remote.json').read_text())
                     finally:
                         conn.close()
@@ -932,7 +934,8 @@ os._exit(2)
                             self.assertEqual((root / 'first').read_text(), 'checkpointed-sentinel')
                             self.assertEqual((root / 'second').read_text(), 'second')
                         elif mode == 'lost-id':
-                            find.assert_called_once_with('local', remote['name'], api_impl='exec')
+                            find.assert_called_once_with('local', remote['name'], api_impl='exec',
+                                                         submitted_at=submitted_at)
                         else:
                             find.assert_not_called()
                     self.assertEqual(len(questions), 1)

@@ -100,8 +100,12 @@ def getJobState(machine: str, jobid: str) -> JobState:
     return local_api.getJobState(jobid)
 
 
-def findJobByName(machine: str, name: str) -> str | None:
-    """Look up name (str) in the local job store and return its ID or None."""
+def findJobByName(machine: str, name: str, *, submitted_at: int | None = None) -> str | None:
+    """Return the local job ID for name on machine, or None.
+
+    The shared submission-time hint submitted_at (Unix seconds or None) is
+    unused by the local job store.
+    """
     return local_api.findJobByName(name)
 
 

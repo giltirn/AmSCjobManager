@@ -40,10 +40,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("config", type=Path, help="Manager config with a local Slurm site")
     parser.add_argument("machine", help="Configured Slurm machine name")
     parser.add_argument("--sandbox", type=Path, help="Existing writable sandbox root (default /tmp)")
-    parser.add_argument("--queue", default="", help="Slurm partition (default scheduler partition)")
+    parser.add_argument("--queue", default="", help="Slurm partition or QoS (default scheduler queue)")
     parser.add_argument("--account", default="", help="Slurm account (default scheduler account)")
+    parser.add_argument("--gpus-per-rank", type=int, default=0, help="GPUs per rank for each test job")
+    parser.add_argument("--ranks-per-node", type=int, default=2, help="Ranks for the structured job")
+    parser.add_argument("--poll-interval", type=float, default=2, help="Seconds between provider status polls")
     parser.add_argument("--timeout", type=float, default=90, help="Timeout per check in seconds")
     args = parser.parse_args(argv)
+    if args.poll_interval <= 0:
+        parser.error("--poll-interval must be positive")
     setupManager(args.config)
     if api_general.resolveMachineImplementation(args.machine, "slurm") != "slurm":
         parser.error("The live test requires the Slurm implementation")
@@ -53,22 +58,24 @@ def main(argv: list[str] | None = None) -> int:
     with tempfile.TemporaryDirectory(prefix="amsc-slurm-live-", dir=sandbox) as directory:
         root = Path(directory)
         database = str(root / "workflows.sqlite")
-        settings = dict(machine=args.machine, api_impl="slurm", nodes=1, gpus_per_rank=0,
+        settings = dict(machine=args.machine, api_impl="slurm", nodes=1, gpus_per_rank=args.gpus_per_rank,
                         time="60", queue=args.queue, account=args.account, exclusive=False)
-        workflows = WorkflowData(database, poll_freq=0.5)
+        workflows = WorkflowData(database, poll_freq=args.poll_interval)
         live_job = None
         submission_name = None
+        submitted_at = None
         try:
-            # Run two ranks with pre/post hooks and verify both the logs and accounting fields.
+            # Run the requested ranks with hooks, then check the logs and terminal accounting fields.
             run = root / "success"
             run.mkdir()
             workflow_id = workflows.enqueueWorkflow(ExecuteJobComputeAction(
-                **settings, rundir=str(run), ranks_per_node=2, executable="/bin/bash",
+                **settings, rundir=str(run), ranks_per_node=args.ranks_per_node, executable="/bin/bash",
                 arguments=["-c", 'echo "rank=$SLURM_PROCID:$PHASE"'],
                 pre_launch="export PHASE=pre", post_launch="echo post"))
             execution = waitFor(workflows, workflow_id, ActionStatus.COMPLETED, args.timeout)
             assert execution.exit_code == 0 and execution.exit_timestamp is not None
-            assert set((run / "run.log").read_text().splitlines()) == {"rank=0:pre", "rank=1:pre", "post"}
+            expected_lines = {f"rank={rank}:pre" for rank in range(args.ranks_per_node)} | {"post"}
+            assert set((run / "run.log").read_text().splitlines()) == expected_lines
             print(f"Structured job passed: {execution.api_key}")
 
             # Verify that a batch-script failure retains the process exit status and timestamp.
@@ -84,7 +91,7 @@ def main(argv: list[str] | None = None) -> int:
             # saves the job ID. Recover the original job by its recorded name.
             workflows.stopWorkers()
             workflows.conn.close()
-            workflows = WorkflowData(database, poll_freq=0.5, _test_crash_at="remote_submission_completed")
+            workflows = WorkflowData(database, poll_freq=args.poll_interval, _test_crash_at="remote_submission_completed")
             run = root / "recover"
             run.mkdir()
             action = ExecuteBatchScriptComputeAction(
@@ -97,19 +104,21 @@ def main(argv: list[str] | None = None) -> int:
                 execution = workflows.getActionDetails(action_id).execution
                 if execution is not None and execution.submission_attempts:
                     submission_name = execution.submission_name
+                    submitted_at = execution.last_submission_attempt
                     break
                 time.sleep(0.25)
-            assert submission_name is not None, "Slurm submission did not start"
+            assert submission_name is not None and submitted_at is not None, "Slurm submission did not start"
             while live_job is None and time.monotonic() < deadline:
-                live_job = api_general.findJobByName(args.machine, submission_name, api_impl="slurm")
+                live_job = api_general.findJobByName(args.machine, submission_name,
+                                                     submitted_at=submitted_at, api_impl="slurm")
                 if live_job is None:
-                    time.sleep(0.25)
+                    time.sleep(min(args.poll_interval, 2))
             assert live_job is not None, "Slurm did not accept the job"
             workflows.stopWorkers()
             execution = workflows.getActionDetails(action_id).execution
             assert execution.api_key is None and execution.submission_attempts == 1
             workflows.conn.close()
-            workflows = WorkflowData(database, poll_freq=0.5)
+            workflows = WorkflowData(database, poll_freq=args.poll_interval)
             recovered = waitFor(workflows, workflow_id, ActionStatus.ACTIVE, args.timeout)
             assert recovered.api_key == live_job and recovered.submission_attempts == 1
             print(f"Reopened workflow and recovered Slurm job {live_job}")
@@ -126,7 +135,7 @@ def main(argv: list[str] | None = None) -> int:
                         break
                 except RuntimeError:
                     pass
-                time.sleep(0.25)
+                time.sleep(args.poll_interval)
             assert live_job is None, "Slurm did not report cancellation"
             print("Recovered job canceled")
         finally:
@@ -135,7 +144,8 @@ def main(argv: list[str] | None = None) -> int:
             if submission_name is not None:
                 try:
                     if live_job is None:
-                        live_job = api_general.findJobByName(args.machine, submission_name, api_impl="slurm")
+                        live_job = api_general.findJobByName(args.machine, submission_name,
+                                                             submitted_at=submitted_at, api_impl="slurm")
                     if live_job is not None:
                         api_general.cancelJob(args.machine, live_job, api_impl="slurm")
                 except RuntimeError as exc:

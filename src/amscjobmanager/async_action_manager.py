@@ -46,8 +46,13 @@ class AsyncActionManager(ActionManager):
         """Return a state observation for api_key (str) on machine through optional api_impl."""
         raise NotImplementedError("Derived class must implement _queryStatusInternal")
 
-    def _findRemoteActionByName(self, machine: str, name: str, api_impl: str | None = None) -> str | None:
-        """Return the provider ID for name on machine through api_impl, or None if absent."""
+    def _findRemoteActionByName(self, machine: str, name: str, api_impl: str | None = None, *,
+                                submitted_at: int | None = None) -> str | None:
+        """Return the provider ID for name on machine through api_impl, or None if absent.
+
+        submitted_at is the recorded submission-attempt timestamp in Unix seconds,
+        or None when unavailable. Providers may use it to bound a history search.
+        """
         return None
 
     def _cancelActionInternal(self, machine: str, api_key: str, api_impl: str | None = None) -> None:
@@ -223,7 +228,8 @@ class AsyncActionManager(ActionManager):
         if api_key is None:
             #If the key was none, it may be just that the task was submitted but the key was not recorded. We can attempt to look it up using our idempotency info
             api_key = self._findRemoteActionByName(
-                action["machine"], action["submission_name"], action["api_impl"]
+                action["machine"], action["submission_name"], action["api_impl"],
+                submitted_at=action["last_submission_attempt"],
             )
             if api_key is None and action["submission_attempts"] > 0:
                 # A missing lookup result does not yet establish non-submission:
@@ -291,6 +297,7 @@ class AsyncActionManager(ActionManager):
             succeeded, api_key = self._callApiOperation(
                 action_id, self._findRemoteActionByName,
                 action["machine"], action["submission_name"], action["api_impl"],
+                submitted_at=action["last_submission_attempt"],
                 failure_message=(
                     f"Remote lookup failed for {self.table_name} action {action_id} "
                     f"(workflow {action['workflow_id']}, machine {action['machine']!r}); deferring reconciliation"

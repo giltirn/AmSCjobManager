@@ -511,9 +511,14 @@ class ComputeActions(AsyncActionManager):
         """Return JobState for job ID api_key (str) on machine (str) through api_impl (str | None)."""
         return getJobState(machine, api_key, api_impl=api_impl)
 
-    def _findRemoteActionByName(self, machine: str, name: str, api_impl: str | None = None) -> str | None:
-        """Find job name (str) on machine (str) through api_impl (str | None); return its ID or None."""
-        return findJobByName(machine, name, api_impl=api_impl)
+    def _findRemoteActionByName(self, machine: str, name: str, api_impl: str | None = None, *,
+                                submitted_at: int | None = None) -> str | None:
+        """Return the ID for job name on machine through api_impl, or None if absent.
+
+        submitted_at is the recorded submission-attempt time in Unix seconds,
+        or None if unavailable.
+        """
+        return findJobByName(machine, name, submitted_at=submitted_at, api_impl=api_impl)
 
     def _cancelActionInternal(self, machine: str, api_key: str, api_impl: str | None = None) -> None:
         """Cancel job ID api_key (str) on machine (str) through api_impl (str | None); return None."""

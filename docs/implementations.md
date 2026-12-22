@@ -237,6 +237,15 @@ Run the live test with a writable sandbox on the manager host.
 python test/live/slurm/test_local_slurm_live.py manager-config.json mylaptop --sandbox /path/to/sandbox
 ```
 
+For a Perlmutter site configured with the `gpu` constraint, use a GPU account
+and request one GPU for each test job.
+
+```bash
+python test/live/slurm/test_local_slurm_live.py manager-config.json perlmutter \
+    --sandbox /path/to/shared/sandbox --queue shared --account YOUR_GPU_PROJECT \
+    --gpus-per-rank 1 --ranks-per-node 1 --poll-interval 10 --timeout 1800
+```
+
 ## SPOOF
 
 SPOOF exercises real workflow orchestration with fake remote services. Compute

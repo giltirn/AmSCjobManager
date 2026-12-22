@@ -106,8 +106,12 @@ class GlobusDataTransfers(AsyncActionManager):
         """Return observed state for transfer api_key (str) through the transfer service."""
         return {'state': globusTransferStatus(api_key)}
 
-    def _findRemoteActionByName(self, machine, name, api_impl=None):
-        """Find a transfer ID by exact label name (str), or return None."""
+    def _findRemoteActionByName(self, machine, name, api_impl=None, *, submitted_at: int | None = None):
+        """Find a transfer ID by exact label name (str), or return None.
+
+        machine, api_impl and submitted_at (Unix seconds or None) are accepted
+        for the shared lookup interface. The Globus lookup uses only the label.
+        """
         return findGlobusTransferByLabel(name)
 
     def _cancelActionInternal(self, machine, api_key, api_impl=None):

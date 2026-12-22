@@ -271,7 +271,7 @@ remains confined to the configured staging root.
 | `api.executeJob(...)` | Direct counterpart of the executable action, with `job_run_dir` instead of `rundir` and an optional `name`. Also accepts `allow_unsafe=False`. Returns a remote job ID. |
 | `api.executeBatchJobCompat(...)` | Direct counterpart of the script action with `job_run_dir`, optional `name`, and `allow_unsafe=False`. Returns a remote job ID. |
 | `api.getJobState(machine, jobid)` | Dictionary with `state` such as `queued`, `active`, or `completed`. Terminal jobs also include `exit_code` (integer) and `exit_timestamp` (Unix seconds) when available. |
-| `api.findJobByName(machine, name)` | Matching remote ID or `None`. |
+| `api.findJobByName(machine, name, submitted_at=None)` | Matching remote ID or `None`. Pass `submitted_at` as a keyword in Unix seconds to anchor Slurm's accounting search. Without it, Slurm checks live jobs and the preceding day of accounting history. |
 | `api.cancelJob(machine, jobid)` | Sends a remote compute cancellation request. Locally, prevents launch or terminates the job's process group and waits before recording `canceled`; repeated cancellation preserves terminal statuses. Returns `None`. |
 
 Direct submissions are not added to WorkflowData. Use actions when the manager

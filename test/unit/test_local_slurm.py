@@ -1,8 +1,10 @@
 """Check Slurm routing, submission arguments and delayed accounting without a scheduler."""
 
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timezone
 from io import StringIO
 from pathlib import Path
+from subprocess import CompletedProcess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import call, patch
@@ -144,6 +146,20 @@ class LocalSlurmTests(unittest.TestCase):
         with patch.object(local_slurm, "_run", side_effect=["23|amscjm_test\n", "17|amscjm_test\n"]):
             with self.assertRaisesRegex(RuntimeError, "Multiple Slurm jobs"):
                 local_slurm.findJobByName("mylaptop", "amscjm_test")
+
+    def test_accounting_search_uses_the_recorded_time_in_utc(self):
+        """Recover an archived job using a UTC search boundary across a DST change."""
+        submitted_at = int(datetime(2026, 11, 1, 6, 3, tzinfo=timezone.utc).timestamp())
+        with patch.dict(local_slurm.os.environ, {"TZ": "America/New_York"}), \
+             patch.object(local_slurm, "localUsername", return_value="caller"), \
+             patch.object(local_slurm.subprocess, "run", side_effect=[
+                 CompletedProcess([], 0, stdout=""),
+                 CompletedProcess([], 0, stdout="17|amscjm_test\n"),
+             ]) as run:
+            self.assertEqual(local_slurm.findJobByName("mylaptop", "amscjm_test", submitted_at=submitted_at), "17")
+            self.assertEqual(local_slurm.os.environ["TZ"], "America/New_York")
+        self.assertIn("--starttime=2026-11-01T05:58:00", run.call_args.args[0])
+        self.assertEqual(run.call_args.kwargs["env"]["TZ"], "UTC")
 
     def test_site_registers_alias_and_authorizes_only_mapped_sandbox(self):
         """Use one configured alias for local files, compute routing, and both Globus directions."""

@@ -41,7 +41,8 @@ class ComputeWalletTests(unittest.TestCase):
         self.enterContext(patch('amscjobmanager.compute_action_manager.time.time', side_effect=lambda: self.now))
         self.enterContext(patch('amscjobmanager.api_general.queryMachineStatus', return_value=True))
         self.submit = self.enterContext(patch('amscjobmanager.compute_actions.executeJob', side_effect=self.submitJob))
-        self.enterContext(patch('amscjobmanager.compute_action_manager.findJobByName', side_effect=lambda machine, name, *, api_impl=None: self.remote.get(name)))
+        self.enterContext(patch('amscjobmanager.compute_action_manager.findJobByName',
+                                side_effect=lambda machine, name, *, api_impl=None, submitted_at=None: self.remote.get(name)))
         self.poll = self.enterContext(patch('amscjobmanager.compute_action_manager.getJobState', side_effect=lambda *args, **kwargs: {'state': self.status}))
         self.cancel = self.enterContext(patch('amscjobmanager.compute_action_manager.cancelJob'))
         self.workflows = self.openDatabase()

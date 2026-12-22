@@ -40,7 +40,7 @@ class ComputeResourceSchedulingTests(unittest.TestCase):
         )
         lookup_patch = patch.object(
             compute_action_manager, "findJobByName",
-            side_effect=lambda machine, name, *, api_impl=None: self.remote_jobs.get(name),
+            side_effect=lambda machine, name, *, api_impl=None, submitted_at=None: self.remote_jobs.get(name),
         )
         status_patch = patch.object(
             compute_action_manager, "getJobState", return_value={'state': "active"}

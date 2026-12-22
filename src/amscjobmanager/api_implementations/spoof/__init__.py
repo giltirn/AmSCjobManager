@@ -359,7 +359,12 @@ def cancelJob(machine: str, jobid: str) -> None:
         compute_job_details[jobid],
     )
 
-def findJobByName(machine: str, name: str) -> str | None:
+def findJobByName(machine: str, name: str, *, submitted_at: int | None = None) -> str | None:
+    """Return the simulated ID for exact job name, or None.
+
+    machine and the shared submission-time hint submitted_at (Unix seconds or
+    None) are unused by the in-memory job store.
+    """
     for job_id, job_name in compute_job_names.items():
         if job_name == name:
             return job_id

@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 from ...globals import checkSafePath
@@ -29,12 +29,15 @@ def initializeSlurm(sites: dict[str, LocalSlurmSiteConfiguration]) -> None:
     _sites = {machine.lower(): config.model_copy(deep=True) for machine, config in sites.items()}
 
 
-def _run(command: list[str], *, script: str | None = None) -> str:
+def _run(command: list[str], *, script: str | None = None, utc: bool = False) -> str:
     """Run a Slurm argument vector, optionally with Bash script stdin, and return stdout.
 
-    Report command failures with their stderr. Each call has a finite timeout in seconds.
+    utc uses UTC for the subprocess's input and output timestamps. Report command
+    failures with their stderr. Each call has a finite timeout in seconds.
     """
     env = {**os.environ, "LC_ALL": "C", "SLURM_TIME_FORMAT": "standard"}
+    if utc:
+        env["TZ"] = "UTC"
     if command[0] == "sbatch":
         # Keep the scheduler options supplied by the API authoritative.
         env = {key: value for key, value in env.items() if not key.startswith("SBATCH_")}
@@ -203,16 +206,21 @@ def _findQueuedJobs(name: str, user: str) -> set[str]:
             for identifier, job_name in [line.split("|", 1)] if job_name.strip() == name}
 
 
-def findJobByName(machine: str, name: str) -> str | None:
+def findJobByName(machine: str, name: str, *, submitted_at: int | None = None) -> str | None:
     """Return the unique ID for an exact submission name, or None after both queries succeed.
 
     machine identifies the configured target. Check jobs belonging to this OS user
     in the controller and in accounting, including jobs already purged from the queue.
+    submitted_at is the recorded submission-attempt time in Unix seconds. Allow
+    five minutes for clock differences. None limits accounting to the past day.
     """
     user = localUsername()
     identifiers = _findQueuedJobs(name, user)
-    history = _run(["sacct", "-nPX", "--starttime=1970-01-02", f"--user={user}",
-                    f"--name={name}", "--format=JobIDRaw,JobName%128"])
+    # Slurm parses this date in the client's timezone. Format and interpret it in UTC.
+    start = (datetime.fromtimestamp(submitted_at, timezone.utc) - timedelta(minutes=5)
+             if submitted_at is not None else datetime.now(timezone.utc) - timedelta(days=1))
+    history = _run(["sacct", "-nPX", f"--starttime={start:%Y-%m-%dT%H:%M:%S}",
+                    f"--user={user}", f"--name={name}", "--format=JobIDRaw,JobName%128"], utc=True)
     identifiers.update(identifier for line in history.splitlines() if line
                        for identifier, job_name in [line.split("|", 1)] if job_name.strip() == name)
     if len(identifiers) > 1:

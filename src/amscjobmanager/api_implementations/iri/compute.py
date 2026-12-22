@@ -376,8 +376,12 @@ def getJobState(machine: str, jobid: str) -> JobState:
     return result
 
 
-def findJobByName(machine: str, name: str) -> str | None:
-    """Return the remote job ID with an exact JobSpec name, if present."""
+def findJobByName(machine: str, name: str, *, submitted_at: int | None = None) -> str | None:
+    """Return the job ID with exact JobSpec name on machine, or None.
+
+    The shared submission-time hint submitted_at (Unix seconds or None) is
+    unused because the IRI job-list query does not filter by submission time.
+    """
     machine = machine.lower()
 
     rid = getResourceID(machine, rtype="compute")

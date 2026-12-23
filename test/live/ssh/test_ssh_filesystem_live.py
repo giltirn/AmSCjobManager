@@ -20,6 +20,8 @@ def main() -> None:
                         help="SSH filesystem route to exercise")
     parser.add_argument("--with-compute", action="store_true",
                         help="Run the ssh_exec job tests on the same connection after the filesystem test")
+    parser.add_argument("--with-mpi", action="store_true",
+                        help="Run the ssh_mpi job tests on the same connection after the filesystem test")
     args = parser.parse_args()
     setupManager(args.config)
 
@@ -49,6 +51,10 @@ def main() -> None:
         from test_ssh_exec_live import runComputeTest
 
         runComputeTest(args.machine, reconnect=False)
+    if args.with_mpi:
+        from test_ssh_mpi_live import runMPITest
+
+        runMPITest(args.machine)
 
 
 if __name__ == "__main__":

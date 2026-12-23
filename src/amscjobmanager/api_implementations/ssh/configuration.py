@@ -5,6 +5,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from ...mpi import MPILauncher
 from ...site_configuration import SiteConfigurationPayload, registerSiteConfigurationSchema
 
 SSHRoute = Literal["ssh_exec", "ssh_mpi", "ssh_slurm"]
@@ -18,6 +19,8 @@ class SSHMachineConfiguration(BaseModel):
     port: int = Field(default=22, gt=0, le=65535)
     routes: set[SSHRoute] = Field(default_factory=lambda: {"ssh_exec"}, min_length=1)
     job_state_directory: str | None = None
+    mpi_launcher: MPILauncher | None = None
+    mpi_preamble: str | None = None
 
     @field_validator("job_state_directory")
     @classmethod

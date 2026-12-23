@@ -47,10 +47,15 @@ def getMachineBackends(machine: str) -> dict[str, ModuleType]:
     if target is None:
         return {}
     routes = {route: sys.modules[__name__] for route in sorted(target.routes)}
-    if "ssh_exec" in routes and target.job_state_directory is not None:
-        from . import ssh_exec
+    if target.job_state_directory is not None:
+        if "ssh_exec" in routes:
+            from . import ssh_exec
 
-        routes["ssh_exec"] = ssh_exec
+            routes["ssh_exec"] = ssh_exec
+        if "ssh_mpi" in routes and target.mpi_launcher is not None:
+            from . import ssh_mpi
+
+            routes["ssh_mpi"] = ssh_mpi
     return routes
 
 

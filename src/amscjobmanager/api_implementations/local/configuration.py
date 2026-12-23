@@ -1,11 +1,11 @@
 """Site settings for manager-host execution and MPI."""
 
-from pathlib import Path
-from typing import Annotated, Literal
+from typing import Literal
 
-from pydantic import ConfigDict, StringConstraints, field_validator
+from pydantic import ConfigDict
 
 from ...local_api import configureMPILauncher
+from ...mpi import MPILauncher
 from ...site_configuration import SiteConfigurationPayload, registerSiteConfigurationSchema
 
 
@@ -15,19 +15,10 @@ class LocalSiteConfiguration(SiteConfigurationPayload):
 
     model_config = ConfigDict(extra="forbid")
     api_implementation: Literal["local"]
-    mpi_launcher: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, pattern=r"^[^~]*$")] | None = None
-
-    @field_validator("mpi_launcher")
-    @classmethod
-    def validateLauncher(cls, launcher: str | None) -> str | None:
-        """Return launcher if it is None, an executable name, or an absolute path."""
-        if launcher is not None:
-            path = Path(launcher)
-            if not path.is_absolute() and ("/" in launcher or any(char.isspace() for char in launcher)):
-                raise ValueError("MPI launcher must be an executable name or absolute path")
-        return launcher
+    mpi_launcher: MPILauncher | None = None
+    mpi_preamble: str | None = None
 
 
 def initializeLocal(configuration: LocalSiteConfiguration) -> None:
-    """Apply the validated local payload's MPI launcher setting and return None."""
-    configureMPILauncher(configuration.mpi_launcher)
+    """Apply the validated local payload's MPI launcher and preamble settings and return None."""
+    configureMPILauncher(configuration.mpi_launcher, preamble=configuration.mpi_preamble)

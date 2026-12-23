@@ -3,13 +3,14 @@
 import argparse
 import os
 from pathlib import Path
-import shutil
+import shlex
 import subprocess
 import sys
 import tempfile
 
 from amscjobmanager.api_implementations.local.configuration import LocalSiteConfiguration
 from amscjobmanager.manager_config import readManagerConfigFile
+from amscjobmanager.mpi import prependBashPreamble
 from amscjobmanager.site_configuration import SiteConfiguration
 
 
@@ -18,6 +19,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", type=Path, help="Version-2 manager configuration file")
     parser.add_argument("--launcher", help="Executable name or absolute path")
+    preamble_options = parser.add_mutually_exclusive_group()
+    preamble_options.add_argument("--mpi-preamble", help="Bash setup snippet for local MPI jobs")
+    preamble_options.add_argument("--mpi-preamble-file", type=Path, help="File containing Bash setup for local MPI jobs")
     parser.add_argument("--smoke-test", action="store_true", help="Verify that two local ranks launch before saving")
     args = parser.parse_args(argv)
     config = readManagerConfigFile(args.config)
@@ -25,10 +29,24 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("Set site_configuration_directory in the manager configuration")
     output = Path(config.site_configuration_directory) / "local.json"
 
-    # Check the available executables and ask for a choice when both are present.
-    candidates = [path for name in ("mpiexec", "mpirun") if (path := shutil.which(name))]
+    # Identify launcher names in the job's Bash environment, including site setup.
+    try:
+        preamble = args.mpi_preamble
+        if args.mpi_preamble_file is not None:
+            preamble = args.mpi_preamble_file.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        parser.error(str(exc))
     launcher = args.launcher
     if launcher is None:
+        probe = prependBashPreamble(
+            'for name in mpiexec mpirun; do command -v "$name" >/dev/null && printf "MPI candidate: %s\\n" "$name"; done\n:',
+            preamble,
+        )
+        try:
+            result = subprocess.run(["/bin/bash", "-c", probe], capture_output=True, text=True, timeout=30, check=True)
+        except (OSError, subprocess.SubprocessError) as exc:
+            parser.error(f"MPI launcher discovery failed: {getattr(exc, 'stderr', None) or exc}")
+        candidates = [name for name in ("mpiexec", "mpirun") if f"MPI candidate: {name}" in result.stdout.splitlines()]
         if not candidates:
             parser.error("No mpiexec or mpirun was found on PATH")
         if len(candidates) == 1:
@@ -44,12 +62,9 @@ def main(argv: list[str] | None = None) -> int:
             except (ValueError, EOFError):
                 parser.error("Select a listed launcher or supply --launcher")
     try:
-        payload = LocalSiteConfiguration(api_implementation="local", mpi_launcher=launcher)
+        payload = LocalSiteConfiguration(api_implementation="local", mpi_launcher=launcher, mpi_preamble=preamble)
     except ValueError as exc:
         parser.error(str(exc))
-    if shutil.which(payload.mpi_launcher) is None:
-        parser.error(f"Launcher is not executable: {payload.mpi_launcher}")
-
     if output.exists():
         try:
             answer = input(f"Replace {output}? [y/N] ").strip().lower()
@@ -58,16 +73,19 @@ def main(argv: list[str] | None = None) -> int:
         if answer not in {"y", "yes"}:
             return 1
 
-    # Run an optional local two-process probe before creating or replacing a file.
+    # Check resolution and run the optional two-rank probe in the initialized shell.
+    quoted_launcher = shlex.quote(payload.mpi_launcher)
+    probe = f"command -v -- {quoted_launcher} >/dev/null || exit 127"
+    marker = "amscjobmanager-mpi-rank"
     if args.smoke_test:
-        marker = "amscjobmanager-mpi-rank"
-        try:
-            result = subprocess.run([payload.mpi_launcher, "-n", "2", sys.executable, "-c", f"print({marker!r})"],
-                                    capture_output=True, text=True, timeout=30, check=True)
-        except (OSError, subprocess.SubprocessError) as exc:
-            parser.error(f"Two-rank MPI smoke test failed: {getattr(exc, 'stderr', None) or exc}")
-        if result.stdout.splitlines().count(marker) != 2:
-            parser.error("MPI smoke test did not report two processes")
+        probe += "\n" + shlex.join([payload.mpi_launcher, "-n", "2", sys.executable, "-c", f"print({marker!r})"])
+    try:
+        result = subprocess.run(["/bin/bash", "-c", prependBashPreamble(probe, preamble)],
+                                capture_output=True, text=True, timeout=30, check=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        parser.error(f"MPI launcher check for {payload.mpi_launcher!r} failed: {getattr(exc, 'stderr', None) or exc}")
+    if args.smoke_test and result.stdout.splitlines().count(marker) != 2:
+        parser.error("MPI smoke test did not report two processes")
 
     definition = SiteConfiguration(schema_version=2, name="local", configuration=payload)
     output.parent.mkdir(parents=True, exist_ok=True)

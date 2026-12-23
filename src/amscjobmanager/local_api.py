@@ -2,6 +2,7 @@
 from .globals import checkSafePath
 from .job_state import JobState, TERMINAL_JOB_STATES
 from .utils import buildJobScript
+from .mpi import prependBashPreamble
 import subprocess
 import os
 import shlex
@@ -14,12 +15,14 @@ import signal
 import time
 
 _mpi_launcher: str | None = None
+_mpi_preamble: str | None = None
 
 
-def configureMPILauncher(launcher: str | None) -> None:
+def configureMPILauncher(launcher: str | None, *, preamble: str | None = None) -> None:
     """Set the local MPI launcher executable, or disable MPI with None.
 
     launcher is a command name or path, without embedded command-line options.
+    preamble is optional Bash source run before the job hooks.
     Reject blank names and '~'. Availability is checked by the execution shell
     after pre-launch, allowing hooks to configure PATH. Return None; configuring
     another agent replaces the setting for subsequent submissions.
@@ -30,13 +33,19 @@ def configureMPILauncher(launcher: str | None) -> None:
         if "~" in launcher:
             raise ValueError("Paths containing '~' are not supported; use an explicit path")
         launcher = launcher.strip()
-    global _mpi_launcher
+    global _mpi_launcher, _mpi_preamble
     _mpi_launcher = launcher
+    _mpi_preamble = preamble
 
 
 def getMPILauncher() -> str | None:
     """Return the configured local launcher command or None when MPI is unavailable."""
     return _mpi_launcher
+
+
+def getMPIPreamble() -> str | None:
+    """Return optional Bash source for setting up the local MPI job environment."""
+    return _mpi_preamble
 
 
 def localUsername() -> str:
@@ -414,6 +423,7 @@ def executeJob(
     launcher = getMPILauncher()
     if launcher is not None:
         command = [launcher, "-n", str(ranks), *command]
+        pre_launch = prependBashPreamble(pre_launch or "", getMPIPreamble()) or None
     elif ranks != 1:
         raise ValueError("Direct local execution requires exactly one rank")
     return executeCommand(command, job_run_dir, allow_unsafe=allow_unsafe, name=name,

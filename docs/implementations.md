@@ -109,13 +109,22 @@ does not preserve manually supplied filesystem routes.
 Configure a `local` sandbox and select `api_impl="exec"` for direct execution
 or `api_impl="mpi"` for the configured MPI launcher. Both use a background
 runner that starts a Bash process and manages status, logs, and cancellation.
-These two backends run without a scheduler. Local executable jobs use
-`ranks_per_node` as their total rank count and require `nodes=1`. With `mpi_launcher` in `local.json`
-configured, execution uses `launcher -n RANKS executable arguments...`;
-otherwise only one rank is accepted and execution is direct. All processes
+These two backends run without a scheduler. Local executable jobs require
+`nodes=1` and use `ranks_per_node` as their total rank count. The `exec` route
+requires one rank. The `mpi` route uses
+`launcher -n RANKS executable arguments...`, including for one rank. All processes
 run locally; node placement, GPU allocation, account, queue, and time are not
 enforced as scheduler resource limits. Arbitrary batch scripts control their
 own launcher commands.
+
+In `local.json`, `mpi_launcher` accepts an executable name such as `mpiexec`
+or an absolute path. Set `mpi_preamble` to Bash source that prepares the MPI
+environment. It runs before the job's pre-launch hook, in the same shell as
+the launcher, so it can modify `PATH` or load modules. A nonzero preamble
+exit status stops the job before launch. For batch scripts, the preamble runs
+before the script body, and `<MPIEXEC>` expands to the configured launcher.
+`discover_local_mpi.py` accepts a Bash snippet via `--mpi-preamble` or a file
+via `--mpi-preamble-file`, and checks launcher availability in that environment.
 
 Before starting the worker, the runner checks the run directory and resolved
 wrapper/log destinations against local sandboxes and `/tmp`, unless explicitly
@@ -378,8 +387,9 @@ directory and its `run.<jobid>.log` file follow the usual sandbox rules.
 
 The manager starts a detached Bash supervisor using Linux `setsid` and
 `flock`. The SSH host needs Bash and standard Linux tools, and must allow
-user processes to survive SSH disconnects. Cancellation stops the job's
-process group. Use `ssh_exec` for short jobs suitable for direct execution
+user processes to survive SSH disconnects. Cancellation sends a termination
+signal to give the launcher time to clean up, then stops remaining process
+groups in the job's session. Use `ssh_exec` for short jobs suitable for direct execution
 on the SSH host.
 
 Run the standalone compute test to verify recovery across a deliberate
@@ -387,6 +397,34 @@ disconnect. It can prompt for another password when reconnecting:
 
 ```bash
 python test/live/ssh/test_ssh_exec_live.py manager-config.json ssh-test
+```
+
+### MPI over SSH
+
+Add `ssh_mpi` to the machine's `routes` in the SSH site JSON and set
+`mpi_launcher` and `job_state_directory`. The optional `mpi_preamble` runs
+on the SSH host before the workflow's pre-launch hook or batch script. If
+your site uses environment modules, the preamble can also source the shell
+initialization needed to make `module` available. A launcher name such as
+`mpirun` is resolved on the SSH host using the resulting `PATH`.
+
+```bash
+python utilities/discover_ssh.py manager-config.json ssh-host.example.org \
+  --machine ssh-test --job-state-directory /home/alice/.amsc-ssh-jobs \
+  --mpi-launcher mpirun --mpi-preamble 'source /path/on/ssh-host/setup.sh'
+```
+
+The snippet is stored as Bash source in the site JSON. For longer preambles,
+use `--mpi-preamble-file` with a local file containing the snippet. Select
+`api_impl="ssh_mpi"` for compute actions on this route.
+Structured jobs require `nodes=1` and pass `ranks_per_node` to the launcher,
+including for one rank. Batch scripts choose their own rank count and can
+use `<MPIEXEC>` for the launcher. When you supply `--mpi-launcher` and a job
+state directory is configured, accepting the discovery test prompt also
+verifies MPI execution and cancellation. You can also run the MPI test directly:
+
+```bash
+python test/live/ssh/test_ssh_mpi_live.py manager-config.json ssh-test
 ```
 
 ## SPOOF

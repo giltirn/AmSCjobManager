@@ -1,6 +1,6 @@
 # Manage a job from a short SSH command. The detached supervisor inherits the
 # submission lock and publishes acceptance before executing the user's script.
-set -eu
+set -euo pipefail
 umask 077
 export LC_ALL=C
 
@@ -25,7 +25,10 @@ recordState() {
 supervise() {
     set -eu
     local job=$1 rundir=$2 logfile=$3 boot=$4 started code
+    # Stay available to verify the job session while the launcher handles TERM.
+    trap ':' TERM
     started=$(sessionStart "$$")
+    : > "$job/term-aware"
     recordState active "$boot" "$$" "$started"
     exec 9>&-
 
@@ -39,6 +42,12 @@ supervise() {
 
     exec 9>> "$job/lock"
     flock -x 9
+    if [[ -f $job/cancel ]]; then
+        # If a cancellation channel disconnects partway through, keep the
+        # verified session leader alive for the next cancellation attempt.
+        exec 9>&-
+        while :; do sleep 1; done
+    fi
     if [[ $code == 0 ]]; then
         recordState completed "$code" "$(date +%s)"
     else
@@ -46,15 +55,10 @@ supervise() {
     fi
 }
 
-# A supervisor which disappeared unexpectedly can leave children in its
-# process group. Refuse to signal an unverified group or declare it finished.
-hasLiveGroup() {
-    local listing
-    listing=$(ps -eo pgid=,sid=,stat=) || exit 1
-    awk -v pid="$1" '
-        $1 == pid && $2 == pid && $3 !~ /^Z/ {live=1}
-        END {exit !live}
-    ' <<< "$listing"
+# MPI launchers can place ranks in separate process groups in the job session.
+# List all groups with live members, excluding empty and zombie-only groups.
+liveSessionGroups() {
+    ps -eo pgid=,sid=,stat= | awk -v sid="$1" '$2 == sid && $3 !~ /^Z/ && !seen[$1]++ {print $1}'
 }
 
 operation=$1
@@ -135,23 +139,41 @@ case $operation in
                     # Record intent first. If this channel drops after the signal,
                     # the next observation can finish recording the cancellation.
                     : > "$job/cancel"
-                    kill -KILL -- "-$pid"
+                    if [[ -f $job/term-aware ]]; then
+                        kill -TERM -- "-$pid" || :
+                        sleep 1
+                    fi
+                    groups=$(liveSessionGroups "$pid")
+                    if [[ -n $groups && $(sessionStart "$pid" 2>/dev/null || :) != "$start" ]]; then
+                        printf '%s\n' 'SSH supervisor disappeared while its job session was active' >&2
+                        exit 1
+                    fi
+                    while read -r group; do
+                        if [[ -n $group && $group != "$pid" ]]; then
+                            kill -KILL -- "-$group" || :
+                        fi
+                    done <<< "$groups"
+                    kill -KILL -- "-$pid" || :
                     for ((attempt=0; attempt<50; attempt++)); do
-                        if ! hasLiveGroup "$pid"; then
+                        groups=$(liveSessionGroups "$pid")
+                        if [[ -z $groups ]]; then
                             break
                         fi
                         sleep .1
                     done
-                    if hasLiveGroup "$pid"; then
-                        printf '%s\n' 'SSH process group is still running after cancellation' >&2
+                    if [[ -n $groups ]]; then
+                        printf '%s\n' 'SSH job session is still running after cancellation' >&2
                         exit 1
                     fi
                     recordState canceled - "$(date +%s)"
                 fi
             else
-                if [[ $state_boot == "$boot" ]] && hasLiveGroup "$pid"; then
-                    printf '%s\n' 'SSH supervisor disappeared while its process group was active' >&2
-                    exit 1
+                if [[ $state_boot == "$boot" ]]; then
+                    groups=$(liveSessionGroups "$pid")
+                    if [[ -n $groups ]]; then
+                        printf '%s\n' 'SSH supervisor disappeared while its job session was active' >&2
+                        exit 1
+                    fi
                 fi
                 if [[ -f $job/cancel ]]; then
                     recordState canceled - "$(date +%s)"

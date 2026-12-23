@@ -27,6 +27,7 @@ class LocalComputeTests(unittest.TestCase):
         for active_patch in (
             patch.object(local_api, "status_man", self.status),
             patch.object(local_api, "_mpi_launcher", None),
+            patch.object(local_api, "_mpi_preamble", None),
             patch.object(local_api, "_local_jobs", {}),
             patch.object(local_api, "_LOCAL_CANCEL_GRACE_SECONDS", 0.1),
             patch.object(manager_globals, "remote_workdir", {
@@ -214,6 +215,27 @@ raise SystemExit(0 if all(status == 0 for status in statuses) else 1)
         self.assertEqual(status, "completed", log)
         self.assertIn("one MPI rank", log)
         self.assertEqual(json.loads((directory / "launcher-arguments.json").read_text())[:2], ["-n", "1"])
+
+    def test_mpi_site_preamble_precedes_job_hooks(self):
+        """Resolve the launcher through the preamble and stop if setup fails."""
+        local_api.configureMPILauncher(
+            self.launcher.name,
+            preamble=f'export PATH={local_api.shlex.quote(str(self.directory))}:"$PATH"\nexport SITE_MPI=ready',
+        )
+        jobid, directory = self._submit(
+            "/bin/bash", ["-c", 'test "$SITE_MPI" = ready'], ranks=2,
+            pre_launch='test "$SITE_MPI" = ready', post_launch="touch post-ran",
+        )
+        status, log = self._finish(jobid, directory)
+        self.assertEqual(status, "completed", log)
+        self.assertTrue((directory / "post-ran").exists())
+
+        local_api.configureMPILauncher(str(self.launcher), preamble="(exit 19)")
+        jobid, directory = self._submit("touch", ["launched"], ranks=1, pre_launch="touch pre-ran")
+        status, log = self._finish(jobid, directory)
+        self.assertEqual(status, "failed", log)
+        self.assertFalse((directory / "pre-ran").exists())
+        self.assertFalse((directory / "launched").exists())
 
     def test_mpi_launcher_and_rank_failures_skip_post_launch(self):
         """Missing launchers, launcher failure, and failing ranks mark the job failed."""

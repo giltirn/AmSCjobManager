@@ -95,6 +95,17 @@ def executeBatchJobCompat(machine: str, script_body: str, nodes: int, ranks_per_
     if type(ranks_per_node) is not int or ranks_per_node != 1:
         raise ValueError("Direct SSH execution requires exactly one rank")
 
+    return _submitJobScript(machine, script_body, job_run_dir, allow_unsafe=allow_unsafe, name=name)
+
+
+def _submitJobScript(machine: str, script_body: str, job_run_dir: str, *, allow_unsafe: bool,
+                     name: str | None) -> str:
+    """Start a Bash job on machine (str) and return its durable SSH job ID.
+
+    script_body is the complete Bash source. job_run_dir receives the job log
+    and must be sandboxed unless allow_unsafe is True. name is the stable
+    submission key, or None to allocate a new job.
+    """
     jobid = sha256((uuid4().hex if name is None else name).encode()).hexdigest()
     rundir = _checkResolveRemoteWritePath(machine, job_run_dir, allow_unsafe)
     logfile = _checkResolveRemoteWritePath(machine, f"{rundir}/run.{jobid}.log", allow_unsafe)
@@ -147,8 +158,8 @@ def getJobState(machine: str, jobid: str) -> JobState:
 def cancelJob(machine: str, jobid: str) -> None:
     """Stop the recorded jobid (str) on machine (str) and return None.
 
-    Wait until its process group has stopped. Terminal records are unchanged.
-    Unknown jobs or an unverified running process group produce an error.
+    Wait for processes in the job session to stop. Terminal records are
+    unchanged. Unknown jobs and unverified running sessions produce an error.
     """
     wfapiLog(f"Canceling SSH job {machine}:{jobid}")
     if _jobControl(machine, "cancel", jobid) is None:

@@ -105,8 +105,12 @@ class SSHExecTests(unittest.TestCase):
             restored.conn.close()
 
     def test_cancel_job_after_removing_its_sandbox(self):
-        """Cancel a script and its child using only the durable SSH state path."""
-        jobid = api.executeBatchJobCompat(self.machine, "sleep 60 &\nprintf '%s\\n' \"$!\" > child\nwait\n",
+        """Cancel a script and a child with its own process group after sandbox removal."""
+        script = """set -m
+/bin/bash -c 'trap "" TERM; printf "%s\\n" "$$" > child; exec /bin/sleep 60' &
+wait
+"""
+        jobid = api.executeBatchJobCompat(self.machine, script,
                                           1, 1, 0, "60", "", "", str(self.rundir),
                                           name="cancel test", api_impl="ssh_exec")
         self.addCleanup(api.cancelJob, self.machine, jobid, api_impl="ssh_exec")
@@ -151,3 +155,36 @@ class SSHExecTests(unittest.TestCase):
             self.fail(f"SSH job did not fail: {state}")
         self.assertEqual(state["exit_code"], 7)
         self.assertGreater(state["exit_timestamp"], 0)
+
+    def test_mpi_jobs_share_ssh_state_and_run_site_preamble(self):
+        """Use a launcher found through the preamble and exercise both remote submission forms."""
+        from shlex import quote
+
+        launcher = self.directory / "test-mpiexec"
+        launcher.write_text('#!/bin/bash\ntest "$MPI_SITE" = ready || exit 17\n'
+                            'printf "%s\\n" "$2" >> ranks\nshift 2\nexec "$@"\n')
+        launcher.chmod(0o700)
+        preamble = f'export PATH={quote(str(launcher.parent))}:"$PATH"\nexport MPI_SITE=ready'
+        target = SSHMachineConfiguration(host="fixture", routes={"ssh_exec", "ssh_mpi"},
+                                         job_state_directory=str(self.state),
+                                         mpi_launcher=launcher.name, mpi_preamble=preamble)
+        transport.initializeSSH({self.machine: target}, {})
+        self.assertTrue(api.supportsOperation(self.machine, "ssh_mpi", "executeJob"))
+
+        for batch in (False, True):
+            name = f"mpi-{batch}"
+            if batch:
+                jobid = api.executeBatchJobCompat(self.machine, '<MPIEXEC> -n 3 /bin/true', 1, 1, 0, "60",
+                                                  "", "", str(self.rundir), name=name, api_impl="ssh_mpi")
+            else:
+                jobid = api.executeJob(self.machine, "/bin/true", [], 1, 1, 0, "60", "", "", str(self.rundir),
+                                       pre_launch='test "$MPI_SITE" = ready', name=name, api_impl="ssh_mpi")
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                state = api.getJobState(self.machine, jobid, api_impl="ssh_mpi")
+                if state["state"] != "active":
+                    break
+                time.sleep(.03)
+            self.assertEqual(state.get("exit_code"), 0, state)
+            self.assertEqual(api.findJobByName(self.machine, name, api_impl="ssh_mpi"), jobid)
+        self.assertEqual((self.rundir / "ranks").read_text(), "1\n3\n")

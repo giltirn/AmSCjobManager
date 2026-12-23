@@ -28,6 +28,7 @@ from amscjobmanager import globals as sandbox
 from amscjobmanager import logging as manager_logging
 from amscjobmanager.actions_base import ActionClass
 from amscjobmanager.server.admin import AdminCallRequest, AdminDiscoveryRequest, AdminResponse, AdminServer, execute_admin_request
+from amscjobmanager.server.cli import parse_function_arguments
 from amscjobmanager.server.runtime import ServerRuntime
 from amscjobmanager.manager import WorkflowManager
 
@@ -73,6 +74,52 @@ class AdminSocketTests(unittest.IsolatedAsyncioTestCase):
         finally:
             writer.close()
             await writer.wait_closed()
+
+    async def test_ssh_password_requires_authenticated_admin_response(self):
+        """Expose only prompt metadata over MCP and deliver a secret once via the socket."""
+        queue = self.runtime.queries
+        waiting = asyncio.create_task(asyncio.to_thread(queue.ask, "SSH password", "Log in to test-host.", secret=True))
+        async def finish_prompt():
+            """Release the fixture's waiting prompt if an assertion fails."""
+            queue.close()
+            await asyncio.gather(waiting, return_exceptions=True)
+
+        self.addAsyncCleanup(finish_prompt)
+        for _ in range(100):
+            listing, _ = self.runtime.invokeFunction('mcp', 'list_user_queries', {})
+            if listing['result']:
+                break
+            await asyncio.sleep(.01)
+        prompt, = listing['result']
+        secret = 'fixture ssh password'
+        public_arguments = dict(session_id=prompt['session_id'], query_id=prompt['query_id'], response='public answer')
+        with self.assertRaisesRegex(ValueError, "matching response command"):
+            self.runtime.invokeFunction('mcp', 'respond_to_user_query', public_arguments)
+
+        discovery = await asyncio.to_thread(execute_admin_request, self.address, AdminDiscoveryRequest())
+        command, = (item for item in discovery.functions if item.name == 'respond_to_ssh_password')
+        password_prompt = Mock(return_value=secret)
+        with self.assertRaisesRegex(ValueError, 'private prompt'):
+            parse_function_arguments(command, [prompt['request_id'], '--ssh-password', 'extra'],
+                                     required_positionals=True, secret_prompt=password_prompt)
+        password_prompt.assert_not_called()
+        arguments = parse_function_arguments(command, [prompt['request_id']], required_positionals=True,
+                                             secret_prompt=password_prompt)
+        password_prompt.assert_called_once()
+        with self.assertRaisesRegex(ValueError, "Unknown function"):
+            self.runtime.invokeFunction('mcp', 'respond_to_ssh_password', arguments)
+        denied = await asyncio.to_thread(execute_admin_request, self.address, AdminCallRequest(
+            command='respond_to_ssh_password', arguments=arguments, password='wrong'))
+        self.assertEqual(denied.code, 'authentication_failed')
+        self.assertFalse(waiting.done())
+
+        request = AdminCallRequest(command='respond_to_ssh_password', arguments=arguments, password=self.password)
+        accepted = await asyncio.to_thread(execute_admin_request, self.address, request)
+        self.assertTrue(accepted.success)
+        self.assertEqual(await asyncio.wait_for(waiting, 3), secret)
+        duplicate = await asyncio.to_thread(execute_admin_request, self.address, request)
+        self.assertEqual(duplicate.code, 'query_not_pending', duplicate.message)
+        self.assertNotIn(secret, str(accepted) + str(denied) + str(duplicate) + str(self.logs.mock_calls))
 
     async def test_wallet_commands_require_password_and_persist(self):
         """Use the Unix protocol to budget compute, reject unauthorized grants, and reopen.

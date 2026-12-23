@@ -75,12 +75,22 @@ class GlobusSettings(BaseModel):
     client_id: str | None = None
 
 
+class SSHUserSettings(BaseModel):
+    """Client-side SSH identity and host-key settings for a target machine."""
+
+    model_config = ConfigDict(extra="forbid")
+    username: ResourceName | None = None
+    identity_file: ExplicitPath | None = None
+    known_hosts: ExplicitPath | None = None
+
+
 class ImplementationSettings(BaseModel):
     """User settings grouped by general API implementation."""
 
     model_config = ConfigDict(extra="forbid")
     iri: IRISettings = Field(default_factory=IRISettings)
     globus: GlobusSettings = Field(default_factory=GlobusSettings)
+    ssh: dict[ResourceName, SSHUserSettings] = Field(default_factory=dict)
 
 
 class ManagerConfig(BaseModel):

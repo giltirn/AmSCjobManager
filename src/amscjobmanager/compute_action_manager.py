@@ -10,7 +10,8 @@ from pydantic import BaseModel, Field, StrictStr
 
 from .action_manager import ActionStatus, _unser
 from .async_action_manager import AsyncActionManager
-from .api_general import cancelJob, getJobState, findJobByName, resolveMachineImplementation
+from .api_general import cancelJob, getJobState, findJobByName, resolveMachineImplementation, supportsOperation
+from .compute_actions import ExecuteBatchScriptComputeAction, ExecuteJobComputeAction
 from .actions_base import ActionDefinition, ComputeActionBase
 from .logging import wfmanLog
 from .job_state import JobState, TERMINAL_JOB_STATES
@@ -504,7 +505,12 @@ class ComputeActions(AsyncActionManager):
         """Validate action and return a compute definition with a pinned implementation."""
         action = super().validateAction(action)
         if isinstance(action, ComputeActionBase):
-            return replace(action, api_impl=resolveMachineImplementation(action.machine, action.api_impl))
+            route = resolveMachineImplementation(action.machine, action.api_impl)
+            operation = {ExecuteJobComputeAction: 'executeJob',
+                         ExecuteBatchScriptComputeAction: 'executeBatchJobCompat'}.get(type(action))
+            if operation is not None and not supportsOperation(action.machine, route, operation):
+                raise ValueError(f'{operation} is unavailable for implementation {route!r}')
+            return replace(action, api_impl=route)
         return action
 
     def _queryStatusInternal(self, machine: str, api_key: str, api_impl: str | None = None) -> JobState:

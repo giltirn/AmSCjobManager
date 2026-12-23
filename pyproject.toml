@@ -14,6 +14,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+ssh = ["paramiko>=5"]
 server = [
   "httpx2",
   "jsonschema",

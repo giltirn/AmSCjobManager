@@ -1,6 +1,5 @@
 """Adapt the manager-host filesystem and process helpers to the general API."""
 
-import base64
 import io
 from pathlib import Path
 from types import ModuleType
@@ -9,12 +8,39 @@ from ... import local_api
 from ...globals import checkSafePath
 from ...job_state import JobState
 from ...logging import wfapiLog
-from ...utils import parseStatOutput
+from ...utils import encodeFileContents, parseStatOutput
+from ...site_configuration import SiteConfiguration
+from ..registry import BackendSetup
 from . import local_exec, local_mpi
+from .configuration import initializeLocal
 
 
-def getMachineBackends() -> dict[str, ModuleType]:
-    """Return the manager host's backend modules indexed by available implementation name."""
+def initializeBackend(sites: dict[str, SiteConfiguration], setup: BackendSetup) -> list[str]:
+    """Install the launcher from the named local site in sites.
+
+    setup contains shared initialization settings. The launcher is configured
+    the same way in both modes. Return the local machine name for inventory.
+    """
+    if "local" not in sites:
+        raise ValueError("local.json must use api_implementation='local'")
+    if len(sites) != 1:
+        raise ValueError("The local implementation must be defined in local.json")
+    initializeLocal(sites["local"].configuration)
+    return getKnownMachines()
+
+
+def getKnownMachines() -> list[str]:
+    """Return the one machine name owned by the manager-host backend."""
+    return ["local"]
+
+
+def getMachineBackends(machine: str) -> dict[str, ModuleType]:
+    """Return modules by enabled route for the lowercase local machine name.
+
+    Other machine names return an empty mapping.
+    """
+    if machine != "local":
+        return {}
     backends = {"exec": local_exec}
     if local_api.getMPILauncher() is not None:
         backends["mpi"] = local_mpi
@@ -65,13 +91,7 @@ def downloadFileContents(machine: str, remote_path: str) -> str:
     """Return UTF-8 text or ASCII Base64 for remote_path (str) on the manager host."""
     local_path = local_api.getAbsoluteLocalPath(remote_path)
     contents = local_api.readFileBinary(local_path)
-    description = local_api.localPathType(local_path).lower()
-    if 'text' in description or 'empty' in description:
-        try:
-            return contents.decode('utf-8')
-        except UnicodeDecodeError:
-            pass
-    return base64.b64encode(contents).decode('ascii')
+    return encodeFileContents(contents, local_api.localPathType(local_path))
 
 
 def downloadFile(machine: str, local_path_out: str, remote_path_in: str, *, allow_unsafe=False) -> str:

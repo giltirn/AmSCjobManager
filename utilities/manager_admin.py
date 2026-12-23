@@ -31,6 +31,13 @@ def build_parser(*, command_selection=False) -> argparse.ArgumentParser:
     return parser
 
 
+def promptSecret(prompt: str) -> str:
+    """Read an exact password using prompt without allowing an echoed fallback."""
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', getpass.GetPassWarning)
+        return getpass.getpass(prompt)
+
+
 def main(argv: list[str] | None = None) -> int:
     """Discover schemas, display help or parse inputs, then privately authorize one execution.
 
@@ -69,16 +76,13 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError('Unknown command; use SOCKET -h to discover available commands.')
         arguments = parse_function_arguments(
             function, args.arguments + (['--help'] if args.help else []),
-            required_positionals=True, program='manager_admin.py', connection_arguments='SOCKET',
+            required_positionals=True, program='manager_admin.py', connection_arguments='SOCKET', secret_prompt=promptSecret,
         )
         if isinstance(arguments, str):
             print(arguments, end='')
             return 0
 
-        # The frontend owns password input; it never enters the server query queue.
-        with warnings.catch_warnings():
-            warnings.simplefilter('error', getpass.GetPassWarning)
-            password = getpass.getpass('Admin password: ')
+        password = promptSecret('Admin password: ')
         request = AdminCallRequest(command=function.name, arguments=arguments, password=password)
         password = None
         response = execute_admin_request(args.socket, request, timeout=args.timeout)

@@ -81,7 +81,7 @@ def main(argv=None) -> int:
     # stdout remains available for administrator lifecycle notices.
     with log_path.open('a', buffering=1) as log:
         previous_hooks = (manager_logging.wfman_log_func, manager_logging.api_log_func,
-                          manager_logging.api_query_user_func)
+                          manager_logging.api_query_user_func, manager_logging.api_secret_query_func)
         manager_logging.wfman_log_func = partial(print, file=log, flush=True)
         manager_logging.api_log_func = partial(print, file=log, flush=True)
         try:
@@ -104,6 +104,9 @@ def main(argv=None) -> int:
                                        admin_socket=args.admin_socket, admin_password=password)
             password = None
             manager_logging.api_query_user_func = server.runtime.queries.ask
+            manager_logging.api_secret_query_func = (
+                partial(server.runtime.queries.ask, secret=True) if args.admin_socket is not None else None
+            )
             try:
                 server.run()
             except KeyboardInterrupt:
@@ -115,7 +118,7 @@ def main(argv=None) -> int:
                 manager_logging.wfmanLog('Stopped AmSC Job Manager MCP server')
         finally:
             (manager_logging.wfman_log_func, manager_logging.api_log_func,
-             manager_logging.api_query_user_func) = previous_hooks
+             manager_logging.api_query_user_func, manager_logging.api_secret_query_func) = previous_hooks
     return 0
 
 

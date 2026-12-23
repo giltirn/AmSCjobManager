@@ -8,9 +8,11 @@ import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
+from types import SimpleNamespace
 
 from amscjobmanager import api_general as api, globals as manager_globals, local_api
 from amscjobmanager.api_implementations.local import local_exec
+from amscjobmanager.api_implementations.registry import machine_backends
 from amscjobmanager.api_implementations.iri import filesystem
 
 
@@ -48,7 +50,12 @@ class LocalFilesystemTests(unittest.TestCase):
         permissions = {
             "fixture": [manager_globals.SandboxDirectory(str(sandbox), validated=True)],
         }
-        with patch.dict(api._machine_backends, {"fixture": {"exec": local_exec}}), \
+        def getMachineBackends(machine):
+            """Return the local execution module for the lowercase fixture name."""
+            return {"exec": local_exec} if machine == "fixture" else {}
+
+        backend = SimpleNamespace(getMachineBackends=getMachineBackends)
+        with patch.dict(machine_backends, {"fixture": backend}), \
              patch.object(manager_globals, "remote_workdir", permissions), \
              patch.object(api._default_backend, "getMachineQueues", return_value=[("remote", "IRI queue")]) as queues:
             api.uploadBytes("FIXTURE", str(target), io.BytesIO(b"payload"))

@@ -84,7 +84,7 @@ def _format_schema(schema: dict, *, root: dict | None = None, label='', indent=0
 
 def parse_function_arguments(function: FunctionDescription, arguments: list[str], *,
                              required_positionals=False, program='manager_client.py',
-                             connection_arguments='') -> dict | str:
+                             connection_arguments='', secret_prompt=None) -> dict | str:
     """Parse CLI tokens using the server's schema, or return tool help text.
 
     Args:
@@ -93,8 +93,10 @@ def parse_function_arguments(function: FunctionDescription, arguments: list[str]
         arguments (list[str]): Tokens after the tool name, excluding global
             connection options. required_positionals (bool, default False)
             makes required fields positional; program (str) and
-            connection_arguments (str) customize usage/help. Integers/numbers/strings take one value; bools
-            use --flag/--no-flag; arrays take one or more values. Objects and
+            connection_arguments (str) customize usage/help. secret_prompt is an
+            optional callback taking a hidden input prompt and returning its text.
+            Integers/numbers/strings take one value; bools use --flag/--no-flag;
+            arrays take one or more values. Objects and
             other complex schemas take JSON values. Omitted fields are not
             sent, leaving server defaults intact. -h/--help requests help.
 
@@ -120,8 +122,12 @@ def parse_function_arguments(function: FunctionDescription, arguments: list[str]
     try:
         properties = schema.get('properties', {})
         order = getattr(function, 'parameter_order', None) or list(properties)
+        prompts = {}
         for name in order:
             field = properties[name]
+            if field.get('format') == 'password' and field.get('writeOnly'):
+                prompts[name] = name.replace('_', ' ').capitalize() + ': '
+                continue
             # A nullable scalar/array uses its non-null option type. Omission
             # leaves its default on the server; JSON mode supports explicit null.
             branches = field.get('anyOf', [])
@@ -168,13 +174,22 @@ def parse_function_arguments(function: FunctionDescription, arguments: list[str]
                     + '\n\nOutputs (server schema):\n' + outputs + '\n')
         parsed, unknown = parser.parse_known_args(arguments)
         if unknown:
+            if prompts:
+                raise ValueError('Unrecognized tool arguments. Secrets are entered at a private prompt.')
             raise ValueError('Unrecognized tool arguments: ' + ' '.join(unknown))
         values = vars(parsed)
+        if prompts:
+            if secret_prompt is None:
+                raise ValueError('This command requires private input.')
+            for name, prompt in prompts.items():
+                values[name] = secret_prompt(prompt)
         # Validate bounds, required fields and complex JSON after conversion.
         # Explicit False and zero are retained; omitted defaults remain omitted.
         json.dumps(values, allow_nan=False)
         jsonschema.validate(values, schema)
     except (argparse.ArgumentError, jsonschema.ValidationError, jsonschema.SchemaError) as exc:
+        if prompts:
+            raise ValueError('Invalid private command arguments.') from None
         raise ValueError(getattr(exc, 'message', str(exc))) from exc
     return values
 

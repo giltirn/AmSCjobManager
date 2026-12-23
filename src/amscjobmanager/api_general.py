@@ -7,15 +7,13 @@ from types import ModuleType
 from typing import Callable, TYPE_CHECKING
 
 from . import globals, globus, local_api
-from .api_implementations import iri, local, spoof
-from .api_implementations import local_slurm
-from .api_implementations.iri import config as iri_config, state as iri_state
+from .api_implementations import backends as _builtin_backends
+from .api_implementations import iri, local, local_slurm, spoof
 from .api_implementations.local import local_exec, local_mpi
-from .api_implementations.local.configuration import LocalSiteConfiguration, initializeLocal
-from .api_implementations.local_slurm.configuration import LocalSlurmSiteConfiguration
+from .api_implementations.registry import BackendSetup, machine_backends
 from .logging import wfapiLog
 from .job_state import TERMINAL_JOB_STATES
-from .site_configuration import getPackagedSiteConfigurations, loadSiteConfigurations
+from .site_configuration import SiteConfiguration, getPackagedSiteConfigurations, loadSiteConfigurations
 
 if TYPE_CHECKING:
     from .manager_config_models import ManagerConfig
@@ -26,52 +24,40 @@ _default_backend = spoof if globals.spoof_enabled else iri
 Supplies the public signatures for machine-scoped operations.
 """
 
-_machine_backends: dict[str, dict[str, ModuleType]] = {}
-"""Additional routes indexed by lowercase machine and general API implementation."""
-
 class MachineRouteError(ValueError):
     """A machine and implementation selector could not resolve to a backend."""
 
-def _initializeBackends(config: "ManagerConfig", *, simulate: bool) -> dict:
-    """Initialize backend owners from config and return the lowercase-machine sandbox mapping.
+def _initializeBackends(config: "ManagerConfig", *, simulate: bool) -> dict[str, list[str]]:
+    """Configure the machine backends, Globus, and sandboxes.
 
-    config supplies user settings and an optional directory of site definitions.
-    simulate selects SPOOF without configuring live IRI clients.
+    config (ManagerConfig) supplies user settings and an optional site definition
+    directory. simulate (bool) prepares the SPOOF inventory without configuring
+    live IRI clients. Return the requested sandbox roots as lists of path
+    strings keyed by lowercase machine name.
     """
-    global _machine_backends
-
-    # Parse the user directory once and validate site definitions
-    # before enabling launchers, configuring credentials, or updating sandboxes.
+    # Resolve overrides once, then pass each backend its own site definitions.
     site_directory = config.site_configuration_directory
     user_sites = {} if site_directory is None else loadSiteConfigurations(pathlib.Path(site_directory))
     sites = getPackagedSiteConfigurations() | user_sites
-    local_settings = sites["local"].configuration
-    if not isinstance(local_settings, LocalSiteConfiguration):
-        raise ValueError("local.json must use api_implementation='local'")
-    if any(name != "local" and isinstance(site.configuration, LocalSiteConfiguration)
-           for name, site in sites.items()):
-        raise ValueError("The local implementation must be defined in local.json")
-    slurm_sites = {}
-    for site in sites.values():
-        if isinstance(payload := site.configuration, LocalSlurmSiteConfiguration):
-            machine = payload.machine.lower()
-            if machine in slurm_sites:
-                raise ValueError(f"Multiple local Slurm site definitions for machine {machine!r}")
-            slurm_sites[machine] = payload
-    iri_config.registerSiteDefinitions(sites)
+    backend_sites: dict[str, dict[str, SiteConfiguration]] = {tag: {} for tag in machine_backends}
+    for name, site in sites.items():
+        tag = site.configuration.api_implementation
+        if tag not in backend_sites:
+            raise ValueError(f"Site {name!r} uses {tag!r}, which has no registered machine backend")
+        backend_sites[tag][name] = site
 
-    globus.initializeGlobus(sites, config)
-    iri_settings = config.implementations.iri
+    setup = BackendSetup(config, frozenset(user_sites), simulate)
+    configured_machines = []
+    for tag, backend in machine_backends.items():
+        configured_machines.extend(backend.initializeBackend(backend_sites[tag], setup))
     if simulate:
-        providers = {name.lower() for name in iri_settings.providers} | user_sites.keys()
-        machines = tuple(machine for machine, provider in iri.MACHINE_IMPLEMENTATIONS.items() if provider in providers)
-        spoof.initializeSpoof((*machines, *slurm_sites))
-    else:
-        iri_state.initializeIRI(iri_settings.providers, iri_settings.transferapi_key_path,
-                                site_directory)
-    initializeLocal(local_settings)
-    local_slurm.initializeSlurm(slurm_sites)
-    _machine_backends = {machine: {"slurm": local_slurm} for machine in slurm_sites}
+        spoof.initializeSpoof(tuple(configured_machines))
+
+    # Globus uses the complete site inventory, independent of machine routes.
+    globus.initializeGlobus(sites, config)
+    # Detect ambiguous registrations before using the inventory for sandbox setup.
+    for machine in dict.fromkeys([*configured_machines, *getKnownMachines()]):
+        _getMachineBackends(machine)
 
     # Sandbox registration uses the newly initialized machine inventory.
     sandboxes = {machine.lower(): roots for machine, roots in config.sandbox_directories.items()}
@@ -81,14 +67,14 @@ def _initializeBackends(config: "ManagerConfig", *, simulate: bool) -> dict:
 
 def _getMachineBackends(machine: str) -> dict[str, ModuleType]:
     """Return backend modules indexed by implementation for a lowercase machine name."""
-    backends = local.getMachineBackends() if machine == "local" else {}
-    if machine in iri.MACHINE_IMPLEMENTATIONS:
-        backends["iri"] = iri
-    additions = _machine_backends.get(machine, {})
-    duplicate = backends.keys() & additions.keys()
-    if duplicate:
-        raise MachineRouteError(f'Duplicate general API implementations for {machine!r}: {", ".join(sorted(duplicate))}')
-    return backends | additions
+    backends = {}
+    for backend in machine_backends.values():
+        additions = backend.getMachineBackends(machine)
+        duplicate = backends.keys() & additions.keys()
+        if duplicate:
+            raise MachineRouteError(f'Duplicate general API implementations for {machine!r}: {", ".join(sorted(duplicate))}')
+        backends.update(additions)
+    return backends
 
 
 def getMachineImplementations(machine: str) -> list[str]:
@@ -133,6 +119,25 @@ def resolveMachineImplementation(machine: str, api_impl: str | None = None) -> s
     raise MachineRouteError(f'Unknown machine {machine!r}. For simulation, specify api_impl="spoof"')
 
 
+def supportsOperation(machine: str, route: str, operation: str) -> bool:
+    """Report whether a specific machine route provides a callable operation.
+
+    machine and route are case-insensitive strings. operation is the exact
+    backend method name, such as "executeJob". Return False for an unavailable
+    route or operation. The check includes shared local operations and inspects
+    the requested route directly, without applying the SPOOF override or
+    contacting the backend.
+    """
+    route = route.lower()
+    backend = spoof if route == 'spoof' else _getMachineBackends(machine.lower()).get(route)
+    if backend is None:
+        return False
+    method = getattr(backend, operation, None)
+    if method is None and backend in (local_exec, local_mpi, local_slurm):
+        method = getattr(local, operation, None)
+    return callable(method)
+
+
 def _routeMachine(operation: Callable) -> Callable:
     """Return a machine dispatch wrapper with a keyword-only implementation selector.
 
@@ -156,11 +161,12 @@ def _routeMachine(operation: Callable) -> Callable:
         selected = resolveMachineImplementation(machine, api_impl)
         key = machine.lower()
         backend = spoof if selected == 'spoof' else _getMachineBackends(key)[selected]
-        method = getattr(backend, operation.__name__, None)
+        name = operation.__name__
+        method = getattr(backend, name, None)
         if method is None and backend in (local_exec, local_mpi, local_slurm):
-            method = getattr(local, operation.__name__, None)
-        if method is None:
-            raise NotImplementedError(f'{operation.__name__} is unavailable for implementation {selected!r}')
+            method = getattr(local, name, None)
+        if not callable(method):
+            raise NotImplementedError(f'{name} is unavailable for implementation {selected!r}')
         return method(key, *args, **kwargs)
 
     invoke.__signature__ = operation_signature.replace(
@@ -192,8 +198,10 @@ remoteRun = _routeMachine(spoof.remoteRun)
 
 def getKnownMachines() -> list[str]:
     """Return configured machine names, including registered and default backend targets."""
-    machines = spoof.getKnownMachines() if globals.spoof_enabled else iri.getKnownMachines()
-    return list(dict.fromkeys([*machines, "local", *_machine_backends]))
+    if globals.spoof_enabled:
+        return spoof.getKnownMachines()
+    return list(dict.fromkeys(machine for backend in machine_backends.values()
+                              for machine in backend.getKnownMachines()))
 
 
 def testExecutablePrivileges(machine: str, *, api_impl: str | None = None) -> bool:

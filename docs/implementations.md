@@ -275,6 +275,85 @@ python test/live/slurm/test_local_slurm_live.py man_config.json ic2 \
     --gpus-per-rank 1 --ranks-per-node 1 --poll-interval 10 --timeout 1800
 ```
 
+## SSH filesystem access
+
+Install the optional SSH dependency with `pip install '.[ssh]'` from a checkout.
+The SSH backend supports remote files, sandbox validation, and explicit command
+execution. SSH compute submission and job control are planned separately.
+
+Generate a site file from an SSH address:
+
+```bash
+python utilities/discover_ssh.py manager-config.json 127.0.0.1 --machine ssh-test --port 2222
+```
+
+The utility writes `ssh-ssh-test.json` in the manager config's
+`site_configuration_directory`. The machine name defaults to the lowercase
+address and the port defaults to 22. Use `--site-name loopback-ssh` to choose
+the filename stem. The utility validates the definition locally. Use the
+live filesystem test below to verify connectivity and authentication.
+
+The generated site file has this format:
+
+```json
+{
+  "schema_version": 2,
+  "name": "loopback-ssh",
+  "configuration": {
+    "api_implementation": "ssh",
+    "machines": {
+      "ssh-test": {
+        "host": "127.0.0.1",
+        "port": 2222,
+        "routes": ["ssh_exec"]
+      }
+    }
+  }
+}
+```
+
+Under `implementations.ssh` in the manager config, configure the username and
+optional identity file by machine name. The default username is the manager's
+OS username. With an explicitly configured identity file, the SSH client tries that key.
+Otherwise it tries an available SSH agent and keys in the user's SSH directory. Verify the host key and
+add it to `known_hosts` before connecting. The optional `known_hosts` setting adds
+entries from a separate file.
+
+```json
+{
+  "implementations": {
+    "ssh": {
+      "ssh-test": {
+        "username": "alice",
+        "identity_file": "/home/alice/.ssh/id_ed25519_amsc_test"
+      }
+    }
+  },
+  "sandbox_directories": {
+    "ssh-test": ["/home/alice/ssh-sandbox"]
+  }
+}
+```
+
+Sandbox paths are resolved on the remote host. Remote file operations use
+SFTP and Linux commands including `realpath`, `file` and GNU `stat`. Local
+download destinations use the manager host's sandbox rules.
+
+Interactive passwords and key passphrases use a hidden prompt in direct Python
+use. When running an MCP server with an admin socket, `list_user_queries` reports
+a pending secret request and its `request_id`. Reply from the server host using
+`python utilities/manager_admin.py SOCKET respond_to_ssh_password REQUEST_ID`.
+The CLI prompts for the SSH secret and the admin password separately. The
+ordinary MCP response tool cannot answer this request. Password-authenticated
+connections use SSH keepalives. If the server drops a connection, the next
+operation can prompt again.
+
+Run the live filesystem test with an SSH target and an existing sandbox:
+
+```bash
+python test/live/ssh/test_ssh_filesystem_live.py manager-config.json ssh-test
+```
+
 ## SPOOF
 
 SPOOF exercises real workflow orchestration with fake remote services. Compute

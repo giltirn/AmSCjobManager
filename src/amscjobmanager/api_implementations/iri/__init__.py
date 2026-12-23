@@ -5,9 +5,15 @@ than being re-exported here. Setup supplies configuration; subsequent
 operations retrieve the state they need internally.
 """
 
+import sys
+from types import ModuleType
+
+from ..registry import BackendSetup
+from ...site_configuration import SiteConfiguration
+from . import state
 from .config import (
     IRI_IMPLEMENTATIONS, MACHINE_IMPLEMENTATIONS,
-    getImplementationAPIVersion, registerImplementation,
+    getImplementationAPIVersion, registerImplementation, registerSiteDefinitions,
 )
 from .state import (
     getConfiguredImplementations, getImplementationClient,
@@ -41,6 +47,31 @@ from ...globus import (
 from .compute import (
     cancelJob, executeBatchJobCompat, executeJob, findJobByName, getJobState,
 )
+
+
+def initializeBackend(sites: dict[str, SiteConfiguration], setup: BackendSetup) -> list[str]:
+    """Register named IRI sites and apply credentials from setup in real mode.
+
+    In simulation, skip credential initialization and return machine names from
+    configured providers and user-defined IRI sites. In real mode, return an
+    empty list because getKnownMachines reads the live provider inventory.
+    """
+    registerSiteDefinitions(sites)
+    config = setup.config
+    settings = config.implementations.iri
+    if setup.simulate:
+        providers = {name.lower() for name in settings.providers} | (setup.user_site_names & sites.keys())
+        return [machine for machine, provider in MACHINE_IMPLEMENTATIONS.items() if provider in providers]
+    state.initializeIRI(settings.providers, settings.transferapi_key_path, config.site_configuration_directory)
+    return []
+
+
+def getMachineBackends(machine: str) -> dict[str, ModuleType]:
+    """Return the IRI operation module for a registered lowercase machine, if any.
+
+    Read the current index so site discovery after setup can add new routes.
+    """
+    return {"iri": sys.modules[__name__]} if machine in MACHINE_IMPLEMENTATIONS else {}
 
 
 def getRemoteGlobusLocation(machine: str, remote_filesystem_path: str) -> tuple[str, str]:

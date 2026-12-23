@@ -157,6 +157,7 @@ class ServerRuntime:
         manager. The caller restores its query hook after this method returns.
         """
         from ..auth_workers import stopAuthenticationWorkers
+        from ..api_implementations.ssh.transport import closeConnections
 
         with self._lock:
             if self._state == 'stopped':
@@ -177,3 +178,4 @@ class ServerRuntime:
         finally:
             if stop_authentication:
                 stopAuthenticationWorkers()
+                closeConnections()

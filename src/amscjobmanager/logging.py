@@ -1,4 +1,6 @@
 ##Default IO functions for cmdline tool
+import getpass
+import warnings
 from .utils import cmdlinePrint
 from .workers import checkForThreadCurrentWorkerInterruption
 
@@ -47,5 +49,29 @@ def wfapiUserQuery(title: str, query: str) -> str:
     """
     checkForThreadCurrentWorkerInterruption()
     response = api_query_user_func(title, query)
+    checkForThreadCurrentWorkerInterruption()
+    return response
+
+
+def defaultAPISecretQueryFunc(title: str, query: str) -> str:
+    """Prompt locally for a secret without echoing it and return its exact text."""
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', getpass.GetPassWarning)
+        return getpass.getpass(f'{title}: {query} ')
+
+
+api_secret_query_func = defaultAPISecretQueryFunc
+
+
+def wfapiSecretQuery(title: str, query: str) -> str:
+    """Ask for secret text through the configured private hook.
+
+    title and query are public prompt strings. Return the exact answer. A None
+    hook indicates a server without a private response channel.
+    """
+    checkForThreadCurrentWorkerInterruption()
+    if api_secret_query_func is None:
+        raise RuntimeError('SSH password entry requires the server admin socket')
+    response = api_secret_query_func(title, query)
     checkForThreadCurrentWorkerInterruption()
     return response

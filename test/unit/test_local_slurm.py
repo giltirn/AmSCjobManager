@@ -12,7 +12,8 @@ from unittest.mock import call, patch
 from pydantic import ValidationError
 
 from amscjobmanager import api_general
-from amscjobmanager.api_implementations import local_slurm
+from amscjobmanager.api_implementations import local, local_slurm
+from amscjobmanager.api_implementations.iri import state
 from amscjobmanager import globus
 from amscjobmanager.globus_api_implementations import iri as iri_transfer
 from amscjobmanager.api_implementations.local_slurm.configuration import LocalSlurmSiteConfiguration
@@ -164,13 +165,13 @@ class LocalSlurmTests(unittest.TestCase):
 
     def test_site_registers_alias_and_authorizes_only_mapped_sandbox(self):
         """Use one configured alias for local files, compute routing, and both Globus directions."""
-        with TemporaryDirectory() as directory, patch.object(api_general, "_machine_backends", {}), \
+        with TemporaryDirectory() as directory, \
              patch.object(local_slurm, "_sites", {}), \
              patch.object(globus, "_machine_routes", None), \
              patch.dict(globus.special_globus_endpoints), \
              patch.object(api_general.globals, "remote_workdir", None), \
-             patch.object(api_general.iri_state, "initializeIRI"), \
-             patch.object(api_general, "initializeLocal"), \
+             patch.object(state, "initializeIRI"), \
+             patch.object(local, "initializeLocal"), \
              patch.object(globus, "resolveTransferImplementation", return_value="iri"), \
              patch.object(iri_transfer, "submitTransfer", return_value="transfer-id") as transfer:
             base = Path(directory)
@@ -185,6 +186,7 @@ class LocalSlurmTests(unittest.TestCase):
             (base / "slurm-test.json").write_text(site.model_dump_json())
             setupManager(ManagerConfig(site_configuration_directory=directory, sandbox_directories={}))
             self.assertEqual(api_general.getMachineImplementations("MYLAPTOP"), ["slurm"])
+            self.assertTrue(api_general.supportsOperation("mylaptop", "slurm", "pathStat"))
             self.assertEqual(api_general.getMachineQueues("mylaptop"), [("debug", "Slurm partition")])
             self.assertEqual(api_general.pathStat("mylaptop", str(safe))["type"], "dir")
             self.assertFalse(globus.checkSafeGlobusPath(endpoint, "/exports/safe"))
@@ -203,13 +205,13 @@ class LocalSlurmTests(unittest.TestCase):
 
     def test_slurm_can_share_the_local_machine_name(self):
         """Require a compute route but share one filesystem resolver for exec and Slurm."""
-        with TemporaryDirectory() as directory, patch.object(api_general, "_machine_backends", {}), \
+        with TemporaryDirectory() as directory, \
              patch.object(local_slurm, "_sites", {}), \
              patch.object(globus, "_machine_routes", None), \
              patch.dict(globus.special_globus_endpoints), \
              patch.object(api_general.globals, "remote_workdir", None), \
-             patch.object(api_general.iri_state, "initializeIRI"), \
-             patch.object(api_general, "initializeLocal"):
+             patch.object(state, "initializeIRI"), \
+             patch.object(local, "initializeLocal"):
             root = Path(directory)
             safe = root / "safe"
             safe.mkdir()

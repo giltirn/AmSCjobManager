@@ -3,8 +3,10 @@
 import os
 from pathlib import Path
 import subprocess
+import sys
 import time
 from datetime import datetime, timedelta, timezone
+from types import ModuleType
 from uuid import uuid4
 
 from ...globals import checkSafePath
@@ -12,6 +14,8 @@ from ...job_state import JobState, TERMINAL_JOB_STATES
 from ...local_api import getAbsoluteLocalPath, localUsername, resolveFilesystemPath
 from ...logging import wfapiLog
 from ...utils import buildJobScript
+from ...site_configuration import SiteConfiguration
+from ..registry import BackendSetup
 from .configuration import LocalSlurmSiteConfiguration, SlurmQueueMap
 
 
@@ -26,6 +30,33 @@ def initializeSlurm(sites: dict[str, LocalSlurmSiteConfiguration]) -> None:
     """
     global _sites
     _sites = {machine.lower(): config.model_copy(deep=True) for machine, config in sites.items()}
+
+
+def initializeBackend(sites: dict[str, SiteConfiguration], setup: BackendSetup) -> list[str]:
+    """Replace Slurm settings using sites keyed by site name and return machine names.
+
+    setup supplies shared initialization options. Both modes validate and index
+    the same Slurm targets without contacting the scheduler.
+    """
+    machines = {}
+    for site in sites.values():
+        payload = site.configuration
+        machine = payload.machine.lower()
+        if machine in machines:
+            raise ValueError(f"Multiple local Slurm site definitions for machine {machine!r}")
+        machines[machine] = payload
+    initializeSlurm(machines)
+    return getKnownMachines()
+
+
+def getKnownMachines() -> list[str]:
+    """Return lowercase machine names with a configured local Slurm route."""
+    return list(_sites)
+
+
+def getMachineBackends(machine: str) -> dict[str, ModuleType]:
+    """Return the Slurm operation module for a configured lowercase machine, if any."""
+    return {"slurm": sys.modules[__name__]} if machine in _sites else {}
 
 
 def _run(command: list[str], *, script: str | None = None, utc: bool = False) -> str:

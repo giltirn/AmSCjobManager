@@ -53,6 +53,21 @@ def queryYesNo(query: str, body="")->bool:
     return True if result == "y" else False
 
 
+def encodeFileContents(contents: bytes, description: str) -> str:
+    """Return UTF-8 text for a text or empty file, otherwise encode bytes as ASCII Base64.
+
+    description is the output of the file-type probe for these contents.
+    """
+    from base64 import b64encode
+
+    if 'text' in description.lower() or 'empty' in description.lower():
+        try:
+            return contents.decode('utf-8')
+        except UnicodeDecodeError:
+            pass
+    return b64encode(contents).decode('ascii')
+
+
 def parseStatOutput(output: str) -> dict:
     """Normalize a GNU stat report into the shared filesystem metadata dictionary.
 

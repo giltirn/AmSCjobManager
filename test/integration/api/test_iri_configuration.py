@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from importlib.resources import files
 from pathlib import Path
+from types import ModuleType
 from typing import Literal
 from unittest.mock import patch
 
@@ -12,6 +13,7 @@ from pydantic import ValidationError
 
 from amscjobmanager import api_general, globals as manager_globals, globus, local_api, site_configuration
 from amscjobmanager.api_implementations import spoof
+from amscjobmanager.api_implementations.registry import BackendSetup, machine_backends, registerMachineBackend
 from amscjobmanager.api_implementations.iri import config, discovery, state
 from amscjobmanager.api_implementations.iri.configuration_models import DiscoveredImplementation
 from amscjobmanager.api_implementations.local_slurm.configuration import LocalSlurmSiteConfiguration
@@ -208,6 +210,12 @@ class IRIConfigurationTests(unittest.TestCase):
                 self.assertIn("replacement", api_general.getKnownMachines())
                 self.assertEqual(state.getConfiguredImplementations(), () if simulate else ("nersc",))
 
+        # IRI publishes later discoveries directly to the live route lookup.
+        definition = config.IRI_IMPLEMENTATIONS["nersc"]
+        config.registerImplementation("nersc", {**definition, "machines": {"after-setup": {}}})
+        self.assertEqual(api_general.getMachineImplementations("after-setup"), ["iri"])
+        self.assertEqual(api_general.getMachineImplementations("replacement"), [])
+
     def test_common_setup_rejects_invalid_sites_before_changing_routes(self):
         """An invalid file or conflicting provider route preserves the current setup."""
         current_routes = config.MACHINE_IMPLEMENTATIONS.copy()
@@ -268,10 +276,60 @@ class IRIConfigurationTests(unittest.TestCase):
             self.assertEqual(loaded["fixture"].model_dump(exclude_defaults=True), fixture)
             self.assertEqual(loaded["local-slurm"].model_dump(exclude_defaults=True), slurm)
             schema = SiteConfiguration.model_json_schema()["properties"]["configuration"]
-            self.assertEqual(set(schema["discriminator"]["mapping"]), {"iri", "local", "local_slurm", "fixture"})
+            self.assertEqual(set(schema["discriminator"]["mapping"]), {"iri", "local", "local_slurm", "ssh", "fixture"})
             discovery.loadCachedImplementations(self.directory)
             self.assertNotIn("fixture", config.IRI_IMPLEMENTATIONS)
             self.assertNotIn("local-slurm", config.IRI_IMPLEMENTATIONS)
+
+    def test_registered_backend_initializes_and_supplies_routes(self):
+        """Add a schema and backend, exercise its site setup, and reject a route collision."""
+        registry = site_configuration._site_configuration_schema
+        module = ModuleType("fixture_backend")
+        module.getMachineQueues = lambda machine: [("fixture", machine)]
+
+        class FixtureBackend:
+            """Stand-in machine backend that advertises a configurable route on local."""
+
+            route = "fixture"
+            received = None
+
+            def initializeBackend(self, sites: dict[str, SiteConfiguration], setup: BackendSetup) -> list[str]:
+                """Capture named site inputs and the setup context. Advertise local."""
+                self.received = (sites, setup)
+                return ["local"]
+
+            def getKnownMachines(self) -> list[str]:
+                """Return the fixture's configured machine name."""
+                return ["local"]
+
+            def getMachineBackends(self, machine: str) -> dict[str, ModuleType]:
+                """Return the configured fixture operation module for lowercase local."""
+                return {self.route: module} if machine == "local" else {}
+
+        with patch.dict(registry.schemas), patch.object(registry, "adapter", registry.adapter), \
+             patch.dict(machine_backends), patch.object(manager_globals, "remote_workdir", None), \
+             patch.object(globus, "initializeGlobus"), patch.object(state, "initializeIRI"):
+            @registerSiteConfigurationSchema
+            class FixtureConfiguration(SiteConfigurationPayload):
+                api_implementation: Literal["fixture"]
+
+            fixture = FixtureBackend()
+            registerMachineBackend("fixture", fixture)
+            (self.directory / "fixture.json").write_text(json.dumps({
+                "schema_version": 2, "name": "fixture", "configuration": {"api_implementation": "fixture"},
+            }))
+            manager_config = ManagerConfig(site_configuration_directory=str(self.directory), sandbox_directories={})
+            setupManager(manager_config)
+            sites, setup = fixture.received
+            self.assertEqual(list(sites), ["fixture"])
+            self.assertIsInstance(sites["fixture"].configuration, FixtureConfiguration)
+            self.assertIs(setup.config, manager_config)
+            self.assertEqual(api_general.getMachineQueues("LOCAL", api_impl="fixture"), [("fixture", "local")])
+            self.assertIn("exec", api_general.getMachineImplementations("local"))
+
+            fixture.route = "exec"
+            with self.assertRaisesRegex(api_general.MachineRouteError, "Duplicate.*local.*exec"):
+                setupManager(manager_config)
 
     def test_bulk_overrides_validate_the_final_machine_index(self):
         """Move a machine between two overrides regardless of filename order."""

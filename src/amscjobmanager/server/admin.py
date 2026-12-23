@@ -67,7 +67,8 @@ class AdminResponse(BaseModel):
     model_config = ConfigDict(extra='forbid')
     success: bool
     code: Literal['ok', 'authentication_failed', 'invalid_request', 'manager_unavailable',
-                  'server_initializing', 'operation_failed', 'busy', 'server_stopping']
+                  'server_initializing', 'operation_failed', 'busy', 'server_stopping',
+                  'query_not_pending', 'stale_session', 'query_queue_closed', 'wrong_response_channel']
     message: str
     functions: list[FunctionDescription] | None = None
     result: JsonValue = None
@@ -230,7 +231,8 @@ class AdminServer:
                         """
                         checkForThreadCurrentWorkerInterruption()
                         if command is None:
-                            functions = self.runtime.describeFunctions('admin')
+                            pending_secret = any(query.get('request_id') for query in self.runtime.queries.listPending())
+                            functions = self.runtime.describeFunctions('admin', include_unready=pending_secret)
                             return AdminResponse(success=True, code='ok', message='Available admin commands.', functions=functions)
                         result, message = self.runtime.invokeFunction('admin', command, arguments)
                         wfmanLog(f'Admin {command} completed')

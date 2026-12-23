@@ -156,7 +156,7 @@ class ServerRuntime:
         replies cannot prompt after shutdown. Startup cannot publish a late
         manager. The caller restores its query hook after this method returns.
         """
-        from ..api_implementations.iri.auth import stopAuthenticationWorkers
+        from ..auth_workers import stopAuthenticationWorkers
 
         with self._lock:
             if self._state == 'stopped':

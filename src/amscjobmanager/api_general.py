@@ -6,13 +6,13 @@ from inspect import Parameter, signature
 from types import ModuleType
 from typing import Callable, TYPE_CHECKING
 
-from . import globals, local_api
+from . import globals, globus, local_api
 from .api_implementations import iri, local, spoof
 from .api_implementations import local_slurm
 from .api_implementations.iri import config as iri_config, state as iri_state
 from .api_implementations.local import local_exec, local_mpi
 from .api_implementations.local.configuration import LocalSiteConfiguration, initializeLocal
-from .api_implementations.local_slurm.configuration import LocalSlurmSiteConfiguration, SlurmGlobusFilesystem
+from .api_implementations.local_slurm.configuration import LocalSlurmSiteConfiguration
 from .logging import wfapiLog
 from .job_state import TERMINAL_JOB_STATES
 from .site_configuration import getPackagedSiteConfigurations, loadSiteConfigurations
@@ -23,28 +23,14 @@ if TYPE_CHECKING:
 _default_backend = spoof if globals.spoof_enabled else iri
 """Backend module selected at import from `AMSC_JOB_MANAGER_API_IMPL`.
 
-Provides service-level operations such as Globus transfers, and
-supplies the public signatures for machine-scoped operations.
+Supplies the public signatures for machine-scoped operations.
 """
 
 _machine_backends: dict[str, dict[str, ModuleType]] = {}
 """Additional routes indexed by lowercase machine and general API implementation."""
 
-_slurm_globus_filesystems: dict[str, tuple[SlurmGlobusFilesystem, ...]] = {}
-"""Configured Slurm collection mappings indexed by lowercase machine."""
-
-
 class MachineRouteError(ValueError):
     """A machine and implementation selector could not resolve to a backend."""
-
-# Transfers between collections use the selected service backend.
-globusCopy = _default_backend.globusCopy
-globusTransferStatus = _default_backend.globusTransferStatus
-cancelGlobusTransfer = _default_backend.cancelGlobusTransfer
-findGlobusTransferByLabel = _default_backend.findGlobusTransferByLabel
-findGlobusTransfersByLabel = _default_backend.findGlobusTransfersByLabel
-listSpecialGlobusEndpoints = _default_backend.listSpecialGlobusEndpoints
-
 
 def _initializeBackends(config: "ManagerConfig", *, simulate: bool) -> dict:
     """Initialize backend owners from config and return the lowercase-machine sandbox mapping.
@@ -52,7 +38,7 @@ def _initializeBackends(config: "ManagerConfig", *, simulate: bool) -> dict:
     config supplies user settings and an optional directory of site definitions.
     simulate selects SPOOF without configuring live IRI clients.
     """
-    global _machine_backends, _slurm_globus_filesystems
+    global _machine_backends
 
     # Parse the user directory once and validate site definitions
     # before enabling launchers, configuring credentials, or updating sandboxes.
@@ -74,29 +60,23 @@ def _initializeBackends(config: "ManagerConfig", *, simulate: bool) -> dict:
             slurm_sites[machine] = payload
     iri_config.registerSiteDefinitions(sites)
 
+    globus.initializeGlobus(sites, config)
     iri_settings = config.implementations.iri
     if simulate:
         providers = {name.lower() for name in iri_settings.providers} | user_sites.keys()
         machines = tuple(machine for machine, provider in iri.MACHINE_IMPLEMENTATIONS.items() if provider in providers)
-        spoof.initializeSpoof(config.globus_personal_endpoint, (*machines, *slurm_sites))
+        spoof.initializeSpoof((*machines, *slurm_sites))
     else:
         iri_state.initializeIRI(iri_settings.providers, iri_settings.transferapi_key_path,
-                                config.globus_personal_endpoint, site_directory)
+                                site_directory)
     initializeLocal(local_settings)
     local_slurm.initializeSlurm(slurm_sites)
     _machine_backends = {machine: {"slurm": local_slurm} for machine in slurm_sites}
-    _slurm_globus_filesystems = {machine: tuple(site.globus_filesystems) for machine, site in slurm_sites.items()}
 
     # Sandbox registration uses the newly initialized machine inventory.
     sandboxes = {machine.lower(): roots for machine, roots in config.sandbox_directories.items()}
     globals.addSandboxDirs(sandboxes, warn_unavailable=simulate, replace=True)
     return sandboxes
-
-
-def getSlurmGlobusFilesystems() -> dict[str, tuple[SlurmGlobusFilesystem, ...]]:
-    """Return the configured Slurm Globus mappings indexed by target machine."""
-    return {machine: tuple(route.model_copy(deep=True) for route in routes)
-            for machine, routes in _slurm_globus_filesystems.items()}
 
 
 def _getMachineBackends(machine: str) -> dict[str, ModuleType]:
@@ -195,8 +175,6 @@ remoteMkdir = _routeMachine(_default_backend.remoteMkdir)
 pathStat = _routeMachine(_default_backend.pathStat)
 pathType = _routeMachine(_default_backend.pathType)
 uploadBytes = _routeMachine(_default_backend.uploadBytes)
-uploadFileGlobus = _routeMachine(_default_backend.uploadFileGlobus)
-downloadFileGlobus = _routeMachine(_default_backend.downloadFileGlobus)
 downloadFileContents = _routeMachine(_default_backend.downloadFileContents)
 downloadFile = _routeMachine(_default_backend.downloadFile)
 executeJob = _routeMachine(_default_backend.executeJob)
@@ -255,6 +233,41 @@ def isDirectory(machine: str, remote_path: str, *, check_exists: bool = False, a
 
     pt = pathType(machine, remote_path, api_impl=selected)
     return "directory" in pt and "cannot open" not in pt
+
+
+def checkSafeDestinationPaths(machine: str, paths: list[str], *, matching_sandbox_roots: list[str]) -> bool:
+    """Check alternate filesystem names for one destination against registered sandboxes.
+
+    machine names the target and paths lists the absolute filesystem aliases
+    for the destination. matching_sandbox_roots lists registered roots that
+    contain the destination in the caller's namespace. When a backend provides
+    path resolution, require every alias to resolve inside a validated root.
+    Otherwise use the caller's matched roots. Return True if authorized.
+    Authorization may probe or create registered roots through normal sandbox validation.
+    """
+    if not paths:
+        return False
+    machine = machine.lower()
+    resolvers = {route: backend.resolveFilesystemPath
+                 for route, backend in _getMachineBackends(machine).items()
+                 if hasattr(backend, 'resolveFilesystemPath')}
+    if not resolvers:
+        if not matching_sandbox_roots:
+            return False
+        globals.validateSandboxDirs(machine)
+        return not set(matching_sandbox_roots).isdisjoint(
+            globals.getSandboxDirs(machine, validated_only=True).get(machine, ()))
+
+    # Compute backends sharing one filesystem can use the same resolver.
+    if len(set(resolvers.values())) > 1:
+        raise MachineRouteError(f'Multiple filesystem path resolvers for {machine!r}')
+    route, resolve = next(iter(resolvers.items()))
+    globals.validateSandboxDirs(machine, api_impl=route)
+    roots = [pathlib.PurePosixPath(resolve(machine, root))
+             for root in globals.getSandboxDirs(machine, validated_only=True).get(machine, ())]
+    destinations = [pathlib.PurePosixPath(resolve(machine, path)) for path in paths]
+    return all(any(path.is_relative_to(root) for root in roots) for path in destinations)
+
 
 def pathExists(machine: str, remote_path: str, *, api_impl: str | None = None) -> bool:
     """Return whether remote_path (str) exists on machine (str) through api_impl or its sole route."""

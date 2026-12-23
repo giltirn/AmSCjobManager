@@ -247,9 +247,9 @@ class IRILazySetupTests(unittest.TestCase):
             state.tokens.update(iriapi_transfer_base="iri-transfer-token", globus_transfer="globus-token")
 
         self.transfer_login.side_effect = authenticate
-        with patch.object(state.iri_transfer_client, "get", return_value=httpx.Response(200, json={"status": "SUCCEEDED"})):
-            self.assertEqual(globus.globusTransferStatus("test-task"), "SUCCEEDED")
-            self.assertEqual(globus.globusTransferStatus("test-task"), "SUCCEEDED")
+        with patch.object(state.iri_transfer_client, "get", return_value=httpx.Response(200, json={"status": "SUCCEEDED"}, request=httpx.Request("GET", "https://iri.example/task"))):
+            self.assertEqual(globus.globusTransferStatus("test-task", api_impl="iri"), "SUCCEEDED")
+            self.assertEqual(globus.globusTransferStatus("test-task", api_impl="iri"), "SUCCEEDED")
         self.assertEqual(state.getTransferToken("globus_transfer"), "globus-token")
         self.transfer_login.assert_called_once_with("transfer.json")
         self.login.assert_not_called()

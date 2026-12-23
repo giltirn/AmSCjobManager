@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from amscjobmanager import api_general, spoof_api
 from amscjobmanager.api_implementations import iri as iri_api
+from amscjobmanager import globus
 from amscjobmanager.api_implementations.iri import state
 from amscjobmanager.manager_config_models import ManagerConfig
 
@@ -45,7 +46,7 @@ class IRIPublicAPITests(unittest.TestCase):
         self.assertIs(iri_api.executeJob, iri_api.compute.executeJob)
 
     def test_staging_directory_uses_configured_local_and_globus_paths(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(state, "globus_personal_endpoint", {
+        with tempfile.TemporaryDirectory() as directory, patch.object(globus, "globus_personal_endpoint", {
             "endpoint_uuid": "fixture-endpoint",
             "staging_directory_local": directory,
             "staging_directory_globus": "/windows/staging",
@@ -59,7 +60,7 @@ class IRIPublicAPITests(unittest.TestCase):
                 local_path.rmdir()
 
     def test_staging_directory_reports_missing_personal_endpoint(self):
-        with patch.object(state, "globus_personal_endpoint", None):
+        with patch.object(globus, "globus_personal_endpoint", None):
             with self.assertRaisesRegex(RuntimeError, "globus_personal_endpoint"):
                 iri_api.createGlobusStagingDirectory()
 

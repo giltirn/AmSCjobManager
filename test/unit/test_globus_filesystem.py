@@ -8,6 +8,7 @@ import requests
 
 from amscjobmanager import api_general, globals as manager_globals
 from amscjobmanager.api_implementations.iri import filesystem, globus, state
+from amscjobmanager.globus_api_implementations import direct as transfer, iri as iri_transfer
 
 
 class GlobusFilesystemTests(unittest.TestCase):
@@ -16,20 +17,36 @@ class GlobusFilesystemTests(unittest.TestCase):
         for status in ("FAILED", "INACTIVE"):
             with self.subTest(status=status):
                 response = {"status": status, "details": "Endpoint credentials expired"}
-                with patch.object(globus, "_transfer_get", return_value=response), \
-                     patch.object(globus, "wfapiLog") as log:
+                with patch.object(transfer, "operation", return_value=response), \
+                     patch.object(transfer, "wfapiLog") as log:
                     self.assertEqual(globus.globusTransferStatus("transfer-1"), status)
                 message = log.call_args.args[0]
                 self.assertIn("transfer-1", message)
                 self.assertIn(status, message)
                 self.assertIn("Endpoint credentials expired", message)
 
+    def test_iri_collection_operations_use_direct_globus_credentials(self):
+        """Fall back through the dispatcher without acquiring an IRI OAuth token."""
+        self.client.operation_ls.return_value = {"DATA": [{"name": "input"}]}
+        with patch.object(iri_transfer, "_token_path", "iri.json"), \
+             patch.object(iri_transfer, "getTransferToken") as iri_token, \
+             patch.object(transfer, "checkSafePath", return_value=True):
+            self.assertEqual(globus.pathStatGlobus("frontier", "/safe")["type"], "file")
+            self.assertEqual(globus.pathStatGlobus("frontier", "/safe", api_impl="iri")["size"], 7)
+            self.assertEqual(globus.pathTypeGlobus("frontier", "/safe", api_impl="iri"), "regular file")
+            self.assertEqual(globus.remoteLsGlobus("frontier", "/safe", api_impl="iri"), ["input"])
+            globus.remoteMkdirGlobus("frontier", "/safe/new", create_parents=False, api_impl="iri")
+        iri_token.assert_not_called()
+        self.client.operation_mkdir.assert_called_once_with(
+            "36d521b3-c182-4071-b7d5-91db5d380d42", path="/safe/new",
+        )
+
     def setUp(self):
         self.client = Mock()
-        client = patch.object(globus.globus_sdk, "TransferClient", return_value=self.client)
+        client = patch.object(transfer.globus_sdk, "TransferClient", return_value=self.client)
         client.start()
         self.addCleanup(client.stop)
-        token = patch.object(globus, "getTransferToken", return_value="test-token")
+        token = patch.object(transfer, "getToken", return_value="test-token")
         self.token = token.start()
         self.addCleanup(token.stop)
         self.metadata = {"type": "file", "size": 7, "permissions": "0640",
@@ -52,7 +69,7 @@ class GlobusFilesystemTests(unittest.TestCase):
         self.assertEqual(globus.remoteLsGlobus("polaris", "/home/alice"), [".hidden", "file"])
         self.client.operation_ls.assert_called_once_with(
             "9032dd3a-e841-4687-a163-2720da731b5b", path="/alice", show_hidden=True)
-        self.token.assert_called_once_with("globus_transfer")
+        self.token.assert_called_once_with()
 
     def test_stat_shared_fields_and_link_semantics(self):
         """Stat returns only shared fields and rejects metadata for a link itself."""
@@ -86,7 +103,7 @@ class GlobusFilesystemTests(unittest.TestCase):
             self.client.operation_stat.assert_not_called()
             self.assertTrue(manager_globals.checkSafePath("frontier", "/safe/output"))
             self.assertTrue(manager_globals.remote_workdir["frontier"][0].validated)
-        self.token.assert_called_once_with("globus_transfer")
+        self.token.assert_called_once_with()
 
     def test_invalid_paths_are_rejected_before_globus_authentication(self):
         """Direct Globus filesystem functions retain explicit-path validation."""
@@ -128,7 +145,7 @@ class GlobusFilesystemTests(unittest.TestCase):
                 self.client.operation_mkdir.reset_mock()
                 self.client.operation_stat.side_effect = [self.errors[code], self.errors[code],
                                                          {**self.metadata, "type": "dir"}]
-                with patch.object(globus, "checkSafePath", side_effect=lambda machine, path: path.startswith("/safe")):
+                with patch.object(transfer, "checkSafePath", side_effect=lambda machine, path: path.startswith("/safe")):
                     globus.remoteMkdirGlobus("frontier", "/safe/parent/child")
                 endpoint = "36d521b3-c182-4071-b7d5-91db5d380d42"
                 self.assertEqual(self.client.operation_mkdir.call_args_list,
@@ -137,21 +154,21 @@ class GlobusFilesystemTests(unittest.TestCase):
     def test_mkdir_rejects_missing_ancestor_outside_sandbox_before_writing(self):
         """An allowed child cannot authorize creation of its unapproved parent."""
         self.client.operation_stat.side_effect = self.errors["ClientError.NotFound"]
-        with patch.object(globus, "checkSafePath", side_effect=lambda machine, path: path.startswith("/safe/child")):
+        with patch.object(transfer, "checkSafePath", side_effect=lambda machine, path: path.startswith("/safe/child")):
             with self.assertRaisesRegex(ValueError, "Parent"):
                 globus.remoteMkdirGlobus("frontier", "/safe/child")
         self.client.operation_mkdir.assert_not_called()
 
     def test_mkdir_rejects_disallowed_destination_before_authentication(self):
         """Sandbox denial occurs before network I/O or credential acquisition."""
-        with patch.object(globus, "checkSafePath", return_value=False):
+        with patch.object(transfer, "checkSafePath", return_value=False):
             with self.assertRaises(ValueError):
                 globus.remoteMkdirGlobus("frontier", "/outside")
         self.token.assert_not_called()
 
     def test_mkdir_without_parents_and_explicit_unsafe_override(self):
         """The nonrecursive variant submits only the requested mkdir operation."""
-        with patch.object(globus, "checkSafePath", return_value=False):
+        with patch.object(transfer, "checkSafePath", return_value=False):
             globus.remoteMkdirGlobus("frontier", "/outside/new", create_parents=False, allow_unsafe=True)
         self.client.operation_stat.assert_not_called()
         self.client.operation_mkdir.assert_called_once_with(
@@ -159,7 +176,7 @@ class GlobusFilesystemTests(unittest.TestCase):
 
     def test_mkdir_existing_file_is_not_success(self):
         """An existing file cannot satisfy a request to create a directory."""
-        with patch.object(globus, "checkSafePath", return_value=True):
+        with patch.object(transfer, "checkSafePath", return_value=True):
             with self.assertRaises(NotADirectoryError):
                 globus.remoteMkdirGlobus("frontier", "/safe/file")
         self.client.operation_mkdir.assert_not_called()
@@ -169,7 +186,7 @@ class GlobusFilesystemTests(unittest.TestCase):
         self.client.operation_stat.side_effect = [self.errors["ClientError.NotFound"],
                                                  {**self.metadata, "type": "dir"}, {**self.metadata, "type": "dir"}]
         self.client.operation_mkdir.side_effect = self.errors["ExternalError.MkdirFailed.Exists"]
-        with patch.object(globus, "checkSafePath", return_value=True):
+        with patch.object(transfer, "checkSafePath", return_value=True):
             globus.remoteMkdirGlobus("frontier", "/safe/new")
 
     def test_fallbacks_dispatch_before_native_storage_lookup(self):
@@ -179,7 +196,7 @@ class GlobusFilesystemTests(unittest.TestCase):
             self.assertEqual(filesystem.remoteLs("frontier", "/safe"), ["file"])
             self.assertEqual(filesystem.pathType("frontier", "/safe/file"), "regular file")
             self.assertEqual(filesystem.pathStat("polaris", "/home/alice/file")["size"], 7)
-            with patch.object(globus, "checkSafePath", return_value=True):
+            with patch.object(transfer, "checkSafePath", return_value=True):
                 filesystem.remoteMkdir("frontier", "/safe/new", create_parents=False)
             with self.assertRaises(NotImplementedError):
                 filesystem.pathStat("frontier", "/safe/file", raw=True)

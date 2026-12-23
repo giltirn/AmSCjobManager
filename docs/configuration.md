@@ -36,7 +36,6 @@ These are illustrative paths. Choose directories and endpoint IDs you control:
   "site_configuration_directory": "/home/example/.config/amscjobmanager/sites",
   "implementations": {
     "iri": {
-      "transferapi_key_path": "/home/example/.config/amscjobmanager/transfer-token.json",
       "providers": {
         "nersc": {
           "token_type": "globus",
@@ -63,9 +62,11 @@ These are illustrative paths. Choose directories and endpoint IDs you control:
 | `schema_version` | `2` | Manager configuration format. |
 | `implementations.iri.providers` | Optional mapping | IRI providers and user credentials. Provider tags are normalized to lowercase. |
 | `sandbox_directories` | Required mapping | Machine names to lists of permitted filesystem roots. Include `local` for local writes and Globus downloads outside staging. |
-| `implementations.iri.transferapi_key_path` | Optional, `null` | Token file for IRI movement and Globus Transfer authentication. `null` disables transfer authentication; the first transfer request then fails with a configuration error. |
+| `implementations.iri.transferapi_key_path` | Optional, `null` | Globus OAuth token cache that enables the IRI movement gateway. |
+| `implementations.globus.token_path` | Optional | Direct Globus OAuth token cache. Defaults to `~/.globus/amsc-globus-transfer.json`. |
+| `implementations.globus.client_id` | Optional | Globus OAuth application client ID. Defaults to the library's registered client. |
 | `globus_personal_endpoint` | Optional, `null` | Personal collection and its two staging paths; needed by the blocking local file transfer helpers and certain provider fallbacks. |
-| `site_configuration_directory` | Optional, `null` | User site definitions and discovery results. Required for discovery and for a user `local.json` override. |
+| `site_configuration_directory` | Optional, `null` | User site definitions, discovery results, and optional standalone Globus aliases. Required for discovery and for a user `local.json` override. |
 | `resource_limits` | Optional | Default slot counts and per-resource overrides. See below. |
 
 For example, this section limits local compute and API actions to two shared
@@ -91,6 +92,22 @@ most recent successful `setupManager(config)` call in the process. Pass an
 explicit `resource_limits` object to replace that policy for one instance.
 Before setup, or when the config omits `resource_limits`, the built-in defaults
 are 10 compute slots per machine and five transfer slots per collection.
+
+### Standalone Globus aliases
+
+Put aliases that do not belong to a site in `globus_aliases.json` in the
+manager's `site_configuration_directory`. The bundled file uses the same
+format, a JSON object mapping alias names directly to collection UUIDs.
+
+```json
+{
+  "my-data": "12782fb1-a599-4f18-b0fb-2e849681e214"
+}
+```
+
+Aliases are case-insensitive. A name can appear in multiple files if its UUID
+agrees in every loaded definition. The name `personal` is reserved for the manager's
+staging endpoint.
 
 ### Upgrade an existing manager configuration
 

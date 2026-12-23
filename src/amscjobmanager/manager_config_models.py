@@ -67,11 +67,20 @@ class IRISettings(BaseModel):
     transferapi_key_path: ExplicitPath | None = None
 
 
+class GlobusSettings(BaseModel):
+    """Settings for the first-party Globus Transfer login and token cache."""
+
+    model_config = ConfigDict(extra="forbid")
+    token_path: ExplicitPath | None = None
+    client_id: str | None = None
+
+
 class ImplementationSettings(BaseModel):
     """User settings grouped by general API implementation."""
 
     model_config = ConfigDict(extra="forbid")
     iri: IRISettings = Field(default_factory=IRISettings)
+    globus: GlobusSettings = Field(default_factory=GlobusSettings)
 
 
 class ManagerConfig(BaseModel):
@@ -111,7 +120,6 @@ class ManagerConfig(BaseModel):
                 providers={"nersc": IRIImplementationConfig(
                     token_type="globus", token_path="/path/to/nersc-iri-token.json",
                 )},
-                transferapi_key_path="/path/to/iri-transfer-token.json",
             )),
             sandbox_directories={
                 "perlmutter": ["/path/to/perlmutter-sandbox"],

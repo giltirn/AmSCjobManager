@@ -7,7 +7,10 @@ import unittest
 from unittest.mock import patch
 
 from amscjobmanager import globals as manager_globals
-from amscjobmanager.api_implementations.iri import globus, state
+from amscjobmanager import globus
+from amscjobmanager.api_implementations.iri import state
+from amscjobmanager.globus_api_implementations import direct as direct_transfer, iri as iri_transfer
+from amscjobmanager.site_configuration import GlobusFilesystem
 
 
 HOME_ENDPOINT = "9032dd3a-e841-4687-a163-2720da731b5b"
@@ -17,15 +20,16 @@ FLARE_ENDPOINT = "f39a7a0f-5bfc-46ce-9615-ba9f8592814f"
 
 class GlobusPathNamespaceTests(unittest.TestCase):
     def setUp(self):
+        globus._collectionRoutes()
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
         self.directory = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
         self.staging = self.directory / "local-staging"
-        self.stack.enter_context(patch.object(state, "globus_personal_endpoint", {
+        self.stack.enter_context(patch.object(globus, "globus_personal_endpoint", {
             "endpoint_uuid": "personal-uuid", "staging_directory_local": str(self.staging),
             "staging_directory_globus": "/windows/staging",
         }))
-        self.stack.enter_context(patch.dict(state.special_globus_endpoints, {"personal": "personal-uuid"}))
+        self.stack.enter_context(patch.dict(globus.special_globus_endpoints, {"personal": "personal-uuid"}))
         self.stack.enter_context(patch.object(manager_globals, "remote_workdir", {
             "local": [manager_globals.SandboxDirectory(str(self.directory), validated=True)],
             "polaris": [manager_globals.SandboxDirectory("/home/alice/safe", validated=True), manager_globals.SandboxDirectory("/eagle/project/safe", validated=True)],
@@ -33,14 +37,16 @@ class GlobusPathNamespaceTests(unittest.TestCase):
             "perlmutter": [manager_globals.SandboxDirectory("/global/safe", validated=True)], "perlmutter_login": [manager_globals.SandboxDirectory("/global/login-safe", validated=True)],
         }))
         self.stack.enter_context(patch.object(state, "setupIRIapiCompute", side_effect=AssertionError("Must not authenticate with IRI")))
-        self.submit = self.stack.enter_context(patch.object(globus, "_transfer_post", return_value=({"transfer_uuid": "transfer-id"}, 200)))
+        self.stack.enter_context(patch.object(iri_transfer, "_token_path", "legacy.json"))
+        self.stack.enter_context(patch.object(globus, "resolveTransferImplementation", return_value="iri"))
+        self.submit = self.stack.enter_context(patch.object(iri_transfer, "submitTransfer", return_value="transfer-id"))
 
     def test_copy_checks_translated_sandbox_and_preserves_globus_namespace(self):
         self.assertEqual(globus.globusCopy(
             dest_endpoint=HOME_ENDPOINT, dest_path="/alice/safe/nested",
             source_endpoint="external-uuid", source_path="/input.txt",
         ), "transfer-id")
-        request = self.submit.call_args.kwargs["data"]
+        request = self.submit.call_args.kwargs
         self.assertEqual(request["destination_uuid"], HOME_ENDPOINT)
         self.assertEqual(request["destination_path"], "/alice/safe/nested/")
         self.assertEqual(request["source_path"], "/input.txt")
@@ -53,7 +59,7 @@ class GlobusPathNamespaceTests(unittest.TestCase):
 
     def test_machine_tags_resolve_collection_without_aliasing_sandboxes(self):
         globus.globusCopy("perlmutter", "/global/safe/", "dtn", "/global/source.txt")
-        request = self.submit.call_args.kwargs["data"]
+        request = self.submit.call_args.kwargs
         self.assertEqual(request["destination_uuid"], state.replaceSpecialGlobusEndpoint("dtn"))
         self.assertEqual(request["source_uuid"], state.replaceSpecialGlobusEndpoint("dtn"))
         with self.assertRaisesRegex(Exception, "disallowed Globus"):
@@ -123,7 +129,7 @@ class GlobusPathNamespaceTests(unittest.TestCase):
             "/lus/flare/projects/project/input.bin",
             dest_path_type="filesystem", source_path_type="filesystem",
         ), "transfer-id")
-        request = self.submit.call_args.kwargs["data"]
+        request = self.submit.call_args.kwargs
         self.assertEqual(request["destination_uuid"], HOME_ENDPOINT)
         self.assertEqual(request["destination_path"], "/alice/safe/output/")
         self.assertEqual(request["source_uuid"], FLARE_ENDPOINT)
@@ -133,7 +139,7 @@ class GlobusPathNamespaceTests(unittest.TestCase):
             HOME_ENDPOINT, "/home/alice/safe/", "dtn", "/global/source.bin",
             dest_path_type="filesystem", source_path_type="filesystem",
         )
-        request = self.submit.call_args.kwargs["data"]
+        request = self.submit.call_args.kwargs
         self.assertEqual(request["destination_path"], "/alice/safe/")
         self.assertEqual(request["source_uuid"], state.replaceSpecialGlobusEndpoint("dtn"))
 
@@ -155,11 +161,9 @@ class GlobusPathNamespaceTests(unittest.TestCase):
             )
         self.submit.assert_not_called()
 
-        ambiguous_routes = {"one": {"globus_filesystems": [
-            {"endpoint": HOME_ENDPOINT, "filesystem_roots": ["/home"], "globus_root": "/first"},
-            {"endpoint": HOME_ENDPOINT, "filesystem_roots": ["/home"], "globus_root": "/second"},
-        ]}}
-        with patch.object(globus, "getMountedFilesystems", return_value=ambiguous_routes):
+        ambiguous_routes = {"one": tuple(GlobusFilesystem(endpoint=HOME_ENDPOINT, filesystem_roots=["/home"], globus_root=root)
+                                         for root in ("/first", "/second"))}
+        with patch.object(globus, "_collectionRoutes", return_value=ambiguous_routes):
             with self.assertRaisesRegex(ValueError, "Ambiguous filesystem-to-Globus routes"):
                 globus.globusCopy(
                     HOME_ENDPOINT, "/alice/safe/", HOME_ENDPOINT, "/home/alice/input.bin",
@@ -175,19 +179,19 @@ class GlobusPathNamespaceTests(unittest.TestCase):
 
     def test_personal_paths_use_only_the_configured_staging_roots(self):
         with patch.object(globus, "createGlobusStagingDirectory", side_effect=AssertionError("No staging creation expected")), \
-             patch.object(globus, "globusTransferStatus", side_effect=AssertionError("Nonblocking transfer must not poll")):
+             patch.object(iri_transfer, "globusTransferStatus", side_effect=AssertionError("Nonblocking transfer must not poll")):
             globus.globusCopy("personal", "/windows/staging/results/", "external-uuid", "/input.txt")
-            self.assertEqual(self.submit.call_args.kwargs["data"]["destination_uuid"], "personal-uuid")
+            self.assertEqual(self.submit.call_args.kwargs["destination_uuid"], "personal-uuid")
             globus.globusCopy(
                 "personal-uuid", str(self.staging / "results"), "external-uuid", "/input.txt",
                 dest_path_type="filesystem",
             )
-            self.assertEqual(self.submit.call_args.kwargs["data"]["destination_path"], "/windows/staging/results/")
+            self.assertEqual(self.submit.call_args.kwargs["destination_path"], "/windows/staging/results/")
             globus.globusCopy(
                 "external-uuid", "/output/", "personal", str(self.staging / "input.txt"),
                 source_path_type="filesystem",
             )
-            self.assertEqual(self.submit.call_args.kwargs["data"]["source_path"], "/windows/staging/input.txt")
+            self.assertEqual(self.submit.call_args.kwargs["source_path"], "/windows/staging/input.txt")
         self.assertFalse(self.staging.exists())
 
     def test_personal_paths_outside_staging_are_rejected_on_both_sides(self):
@@ -218,13 +222,13 @@ class GlobusPathNamespaceTests(unittest.TestCase):
 
     def test_arbitrary_external_collections_transfer_without_permission_prompt(self):
         globus.globusCopy("unknown-destination", "/external/output/", "unknown-source", "/external/input.txt")
-        self.assertEqual(self.submit.call_args.kwargs["data"]["destination_path"], "/external/output/")
+        self.assertEqual(self.submit.call_args.kwargs["destination_path"], "/external/output/")
 
     def test_upload_supports_both_namespaces_and_renames_staged_source(self):
         local_source = self.directory / "input.bin"
         local_source.write_bytes(b"payload")
 
-        def transfer(dest_endpoint, dest_globus_path, source_endpoint, source_globus_path, **kwargs):
+        def transfer(backend, dest_endpoint, dest_globus_path, source_endpoint, source_globus_path, **kwargs):
             self.assertEqual(state.replaceSpecialGlobusEndpoint(dest_endpoint), HOME_ENDPOINT)
             self.assertEqual(dest_globus_path, "/alice/safe/")
             relative = PurePosixPath(source_globus_path).relative_to("/windows/staging")
@@ -233,7 +237,7 @@ class GlobusPathNamespaceTests(unittest.TestCase):
             self.assertEqual(staged_file.read_bytes(), b"payload")
             return "transfer-id"
 
-        with patch.object(globus, "globusCopy", side_effect=transfer):
+        with patch.object(globus, "_copyGlobus", side_effect=transfer):
             self.assertEqual(globus.uploadFileGlobus("polaris", "/home/alice/safe/result.bin", str(local_source)), "transfer-id")
             self.assertEqual(globus.uploadFileGlobus(
                 "polaris", "/alice/safe/result.bin", str(local_source),
@@ -245,17 +249,38 @@ class GlobusPathNamespaceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "remote_endpoint"):
             globus.uploadFileGlobus("polaris", "/alice/safe/result.bin", str(local_source), remote_path_type="globus")
 
+    def test_direct_upload_submits_known_file_without_stating_personal_collection(self):
+        """Submit the staged file and poll its task without a synchronous source stat."""
+        source = self.directory / "input.bin"
+        source.write_bytes(b"payload")
+        personal_uuid = "3c99c2ce-fbea-47ac-a94e-c2aa57949f66"
+        personal = {**globus.globus_personal_endpoint, "endpoint_uuid": personal_uuid}
+        with patch.object(globus, "resolveTransferImplementation", return_value="globus"), \
+             patch.object(globus, "globus_personal_endpoint", personal), \
+             patch.dict(globus.special_globus_endpoints, {"personal": personal_uuid}), \
+             patch.object(direct_transfer, "operation", side_effect=[
+                 {"value": "submission-id"}, {"task_id": "task-id"}, {"status": "SUCCEEDED"},
+             ]) as operation:
+            self.assertEqual(globus.uploadFileGlobus("polaris", "/home/alice/safe/result.bin",
+                                                     str(source), api_impl="globus"), "task-id")
+        self.assertEqual([call.args[0] for call in operation.call_args_list],
+                         ["get_submission_id", "submit_transfer", "get_task"])
+        item = operation.call_args_list[1].args[1]["DATA"][0]
+        self.assertEqual(PurePosixPath(item["source_path"]).name, "result.bin")
+        self.assertEqual(item["destination_path"], "/alice/safe/result.bin")
+        self.assertFalse(item["recursive"])
+
     def test_download_supports_both_namespaces_and_local_destination_rename(self):
         output = self.directory / "renamed.bin"
 
-        def transfer(dest_endpoint, dest_globus_path, source_endpoint, source_globus_path, **kwargs):
+        def transfer(backend, dest_endpoint, dest_globus_path, source_endpoint, source_globus_path, **kwargs):
             self.assertEqual(source_endpoint, FLARE_ENDPOINT)
             self.assertEqual(source_globus_path, "/project/safe/result.bin")
             relative = PurePosixPath(dest_globus_path).relative_to("/windows/staging")
             (self.staging / str(relative) / "result.bin").write_bytes(b"downloaded")
             return "transfer-id"
 
-        with patch.object(globus, "globusCopy", side_effect=transfer):
+        with patch.object(globus, "_copyGlobus", side_effect=transfer):
             for remote_path, mode in (("/lus/flare/projects/project/safe/result.bin", "filesystem"), ("/project/safe/result.bin", "globus")):
                 with self.subTest(mode=mode):
                     self.assertEqual(globus.downloadFileGlobus("aurora", str(output), remote_path, remote_path_type=mode), str(output))
@@ -285,12 +310,12 @@ class GlobusPathNamespaceTests(unittest.TestCase):
     def test_download_accepts_tmp_without_a_configured_local_sandbox(self):
         output = self.directory / "output.bin"
 
-        def transfer(dest_endpoint, dest_path, source_endpoint, source_path, **kwargs):
+        def transfer(backend, dest_endpoint, dest_path, source_endpoint, source_path, **kwargs):
             relative = PurePosixPath(dest_path).relative_to("/windows/staging")
             (self.staging / str(relative) / "result.bin").write_bytes(b"downloaded")
 
         with patch.object(manager_globals, "remote_workdir", {}), \
-             patch.object(globus, "globusCopy", side_effect=transfer):
+             patch.object(globus, "_copyGlobus", side_effect=transfer):
             self.assertEqual(globus.downloadFileGlobus(
                 "aurora", str(output), "/project/safe/result.bin", remote_path_type="globus",
             ), str(output))
@@ -299,13 +324,13 @@ class GlobusPathNamespaceTests(unittest.TestCase):
     def test_download_unsafe_override_authorizes_only_final_local_output(self):
         output = Path("/unconfigured-local-downloads/output.bin")
 
-        def transfer(dest_endpoint, dest_path, source_endpoint, source_path, **kwargs):
+        def transfer(backend, dest_endpoint, dest_path, source_endpoint, source_path, **kwargs):
             # The transfer itself must still land in the configured staging area.
             self.assertEqual(dest_endpoint, "personal")
             relative = PurePosixPath(dest_path).relative_to("/windows/staging")
             (self.staging / str(relative) / "result.bin").write_bytes(b"downloaded")
 
-        with patch.object(globus, "globusCopy", side_effect=transfer), \
+        with patch.object(globus, "_copyGlobus", side_effect=transfer), \
              patch.object(Path, "mkdir"), \
              patch.object(globus, "createGlobusStagingDirectory") as staging, \
              patch.object(globus.shutil, "copy2") as copy:
@@ -332,11 +357,11 @@ class GlobusPathNamespaceTests(unittest.TestCase):
         output_directory = self.directory / "downloads"
         output_directory.mkdir()
 
-        def transfer(dest_endpoint, dest_path, source_endpoint, source_path, **kwargs):
+        def transfer(backend, dest_endpoint, dest_path, source_endpoint, source_path, **kwargs):
             relative = PurePosixPath(dest_path).relative_to("/windows/staging")
             (self.staging / str(relative) / "result.bin").write_bytes(b"downloaded")
 
-        with patch.object(globus, "globusCopy", side_effect=transfer):
+        with patch.object(globus, "_copyGlobus", side_effect=transfer):
             result = globus.downloadFileGlobus(
                 "aurora", str(output_directory), "/project/safe/result.bin",
                 remote_path_type="globus",
@@ -346,16 +371,16 @@ class GlobusPathNamespaceTests(unittest.TestCase):
 
     def test_download_allows_configured_staging_outside_local_sandbox(self):
         outside = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
-        with patch.object(state, "globus_personal_endpoint", {
+        with patch.object(globus, "globus_personal_endpoint", {
             "endpoint_uuid": "personal-uuid",
             "staging_directory_local": str(outside / "staging"),
             "staging_directory_globus": "/windows/staging",
         }):
-            def transfer(dest_endpoint, dest_path, source_endpoint, source_path, **kwargs):
+            def transfer(backend, dest_endpoint, dest_path, source_endpoint, source_path, **kwargs):
                 relative = PurePosixPath(dest_path).relative_to("/windows/staging")
                 (outside / "staging" / str(relative) / "result.bin").write_bytes(b"downloaded")
 
-            with patch.object(globus, "globusCopy", side_effect=transfer):
+            with patch.object(globus, "_copyGlobus", side_effect=transfer):
                 result = globus.downloadFileGlobus(
                     "aurora", str(self.directory / "output.bin"), "/project/safe/result.bin",
                     remote_path_type="globus",

@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from pydantic import ValidationError
 
+from amscjobmanager import globus
 from amscjobmanager import globals as manager_globals
 from amscjobmanager.api_implementations.iri import resources, state
 from amscjobmanager.manager_config import readManagerConfigFile
@@ -22,9 +23,9 @@ class IRIAccountTests(unittest.TestCase):
         self.addCleanup(self.stack.close)
         for registry in (state._implementation_accounts, state._implementation_credentials,
                          state.iri_compute_clients,
-                         state.special_globus_endpoints):
+                         globus.special_globus_endpoints):
             self.stack.enter_context(patch.dict(registry, {}, clear=True))
-        for name in ("_configuration_cache_directory", "_transfer_token_path", "globus_personal_endpoint"):
+        for name in ("_configuration_cache_directory", "_transfer_token_path"):
             self.stack.enter_context(patch.object(state, name, None))
         self.stack.enter_context(patch.dict(state.tokens))
         self.stack.enter_context(patch.object(manager_globals, "remote_workdir", {}))

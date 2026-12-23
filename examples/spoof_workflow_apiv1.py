@@ -40,6 +40,7 @@ import tempfile
 import time
 import uuid
 
+from amscjobmanager import globus
 from amscjobmanager import ActionStatus, WorkflowManager, api_general as api
 from amscjobmanager import globals as manager_globals
 from amscjobmanager import spoof_api
@@ -107,7 +108,7 @@ def main() -> None:
         # 1. Initial metadata and filesystem setup, before managed execution.
         print("\nSPOOF example: all remote filesystem and execution activity is simulated.")
         print("Configured machines:", sorted(set(api.getKnownMachines())))
-        print("Endpoint tags advertised by SPOOF:", api.listSpecialGlobusEndpoints())
+        print("Endpoint tags advertised by SPOOF:", globus.listSpecialGlobusEndpoints())
         for resource_type in ("compute", "storage"):
             if not api.queryMachineStatus("perlmutter", rtype=resource_type):
                 raise RuntimeError(f"Perlmutter {resource_type} is unavailable")

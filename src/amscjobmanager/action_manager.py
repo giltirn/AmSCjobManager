@@ -148,8 +148,8 @@ class ActionManager(ABC):
             # version 0 may still need them inferred. Commit the column, saved
             # definitions and format version together.
             version = conn.execute('PRAGMA user_version').fetchone()[0]
-            if version > 2:
-                raise ValueError(f'Workflow database format {version} is newer than supported format 2')
+            if version > 3:
+                raise ValueError(f'Workflow database format {version} is newer than supported format 3')
             if version < 2:
                 from .api_actions import APIAction, MachineAPIOperation
                 from .local_api import getMPILauncher
@@ -199,6 +199,21 @@ class ActionManager(ABC):
                             conn.execute('UPDATE actions SET details = ? WHERE action_id = ?',
                                          (_ser(replace(action, operations=operations)), action_id))
                 conn.execute('PRAGMA user_version = 2')
+            if version < 3:
+                from .globus_transfer_action import GlobusTransfer
+                from .globals import spoof_enabled
+
+                # Existing Globus actions submitted through legacy IRI, or
+                # through SPOOF when the database is opened in simulation.
+                route = 'spoof' if spoof_enabled else 'iri'
+                rows = conn.execute('SELECT action_id, details FROM actions WHERE action_class = ? '
+                                    'AND action_type = ? AND api_impl IS NULL',
+                                    (ActionClass.TRANSFER.name, GlobusTransfer.__name__)).fetchall()
+                for action_id, details in rows:
+                    action = _unser(details)
+                    conn.execute('UPDATE actions SET api_impl = ?, details = ? WHERE action_id = ?',
+                                 (route, _ser(replace(action, api_impl=route)), action_id))
+                conn.execute('PRAGMA user_version = 3')
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS action_resources (
                     action_id INTEGER NOT NULL REFERENCES actions(action_id),

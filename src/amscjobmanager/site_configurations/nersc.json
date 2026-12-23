@@ -19,15 +19,6 @@
             ],
             "resource_name": "login"
           }
-        ],
-        "globus_filesystems": [
-          {
-            "filesystem_roots": [
-              "/"
-            ],
-            "endpoint": "dtn",
-            "globus_root": "/"
-          }
         ]
       }
     },
@@ -66,5 +57,30 @@
   },
   "metadata": {
     "source": "packaged"
+  },
+  "globus": {
+    "aliases": {
+      "dtn": "9d6d994a-6d04-11e5-ba46-22000b92c6ec"
+    },
+    "machines": {
+      "perlmutter": [
+        {
+          "filesystem_roots": [
+            "/"
+          ],
+          "endpoint": "dtn",
+          "globus_root": "/"
+        }
+      ],
+      "perlmutter_login": [
+        {
+          "filesystem_roots": [
+            "/"
+          ],
+          "endpoint": "dtn",
+          "globus_root": "/"
+        }
+      ]
+    }
   }
 }

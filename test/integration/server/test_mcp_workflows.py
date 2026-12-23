@@ -368,8 +368,9 @@ class MCPWorkflowTests(unittest.IsolatedAsyncioTestCase):
             shutil.copyfile(source_path, Path(dest_path) / Path(source_path).name)
             return 'fake-transfer-id'
 
-        with patch('amscjobmanager.api_implementations.iri.globus._resolve_transfer_path',
+        with patch('amscjobmanager.globus._resolve_transfer_path',
                    side_effect=lambda endpoint, path, path_type: (endpoint, path)), \
+             patch('amscjobmanager.globus.getTransferSubmissionId', return_value='test-submission'), \
              patch('amscjobmanager.globus_transfer_action.globusCopy', side_effect=transfer) as submitted, \
              patch('amscjobmanager.globus_transfer_action.globusTransferStatus', return_value='SUCCEEDED'), \
              patch('amscjobmanager.globus_transfer_action.findGlobusTransferByLabel', return_value=None):
@@ -399,14 +400,15 @@ class MCPWorkflowTests(unittest.IsolatedAsyncioTestCase):
             submitted.set()
             return 'cancel-transfer-id'
 
-        def status(task_id):
+        def status(task_id, *, api_impl=None):
             """Return the fake provider state for task_id (str)."""
             return 'FAILED' if canceled.is_set() else 'INACTIVE'
 
-        with patch('amscjobmanager.globus_transfer_action.globusCopy', side_effect=transfer), \
+        with patch('amscjobmanager.globus.getTransferSubmissionId', return_value='test-submission'), \
+             patch('amscjobmanager.globus_transfer_action.globusCopy', side_effect=transfer), \
              patch('amscjobmanager.globus_transfer_action.globusTransferStatus', side_effect=status), \
              patch('amscjobmanager.globus_transfer_action.findGlobusTransferByLabel', return_value=None), \
-             patch('amscjobmanager.globus_transfer_action.cancelGlobusTransfer', side_effect=lambda task_id: canceled.set()) as cancel:
+             patch('amscjobmanager.globus_transfer_action.cancelGlobusTransfer', side_effect=lambda task_id, **kwargs: canceled.set()) as cancel:
             async with Client(server.mcp_server, cache=None) as client:
                 response = await client.call_tool('submit_workflow', {'stages': [{
                     'type': 'globus_transfer', 'source_endpoint': 'source', 'source_path': '/in',
@@ -428,7 +430,7 @@ class MCPWorkflowTests(unittest.IsolatedAsyncioTestCase):
                 receipt = await client.call_tool('cancel_workflow', {'workflow_id': workflow_id})
                 self.assertFalse(receipt.is_error)
                 await self._waitWorkflow(client, workflow_id, 'CANCELED')
-                cancel.assert_called_once_with('cancel-transfer-id')
+                cancel.assert_called_once_with('cancel-transfer-id', api_impl='globus')
 
     async def test_cancel_queried_api_action_releases_its_worker(self):
         """Cancel a tool-submitted API action awaiting a response and reject stale replies."""

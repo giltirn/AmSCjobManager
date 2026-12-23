@@ -133,7 +133,7 @@ def remoteLs(machine: str, path: str)-> List[str]:
     wfapiLog(f"Listing contents of directory {machine}:{path}")
     _require_filesystem_operation(machine, "remoteLs")
     if getFilesystemOperationHandling(machine, "remoteLs") == "globus":
-        return remoteLsGlobus(machine, path)
+        return remoteLsGlobus(machine, path, api_impl="globus")
     
     rid = getResourceID(machine, rtype="storage", path=path)
     version = getImplementationAPIVersion(getMachineImplementation(machine))
@@ -197,7 +197,7 @@ def remoteMkdir(machine: str, path: str, create_parents = True, allow_unsafe = F
     machine = machine.lower()
     _require_filesystem_operation(machine, "remoteMkdir")
     if getFilesystemOperationHandling(machine, "remoteMkdir") == "globus":
-        return remoteMkdirGlobus(machine, path, create_parents, allow_unsafe)
+        return remoteMkdirGlobus(machine, path, create_parents, allow_unsafe, api_impl="globus")
 
 
     wfapiLog(f"Creating directory {machine}:{path}")
@@ -245,7 +245,7 @@ def pathStat(machine: str, remote_path: str, dereference=True, *, raw=False) -> 
     if getFilesystemOperationHandling(machine, "pathStat") == "globus":
         if raw:
             raise NotImplementedError("Raw stat output is unavailable through Globus")
-        return pathStatGlobus(machine, remote_path, dereference=dereference)
+        return pathStatGlobus(machine, remote_path, dereference=dereference, api_impl="globus")
     if not pathlib.Path(remote_path).is_absolute():
         raise ValueError("Path must be absolute")
     rid = getResourceID(machine, rtype="storage", path=remote_path)
@@ -278,7 +278,7 @@ def pathType(machine: str, remote_path: str)->str:
 
     _require_filesystem_operation(machine, "pathType")
     if getFilesystemOperationHandling(machine, "pathType") == "globus":
-        return pathTypeGlobus(machine, remote_path)
+        return pathTypeGlobus(machine, remote_path, api_impl="globus")
 
     if not pathlib.Path(remote_path).is_absolute():
         raise Exception("Path must be absolute")
@@ -327,7 +327,7 @@ def uploadBytes(machine: str, remote_path: str, content: io.BytesIO, allow_unsaf
         try:
             with staging_file.open("wb") as file_handle:
                 file_handle.write(content.getbuffer())
-            return uploadFileGlobus(machine, remote_path, str(staging_file))
+            return uploadFileGlobus(machine, remote_path, str(staging_file), api_impl="globus")
         finally:
             shutil.rmtree(temporary_directory, ignore_errors=True)
    
@@ -373,7 +373,7 @@ def downloadFileContents(machine: str, remote_path: str)->str:
         temporary_directory, _ = createGlobusStagingDirectory()
         staging_file = temporary_directory / remote_filename
         try:
-            downloadFileGlobus(machine, str(staging_file), remote_path)
+            downloadFileGlobus(machine, str(staging_file), remote_path, api_impl="globus")
             return local.downloadFileContents("local", str(staging_file))
         finally:
             shutil.rmtree(temporary_directory, ignore_errors=True)
@@ -411,7 +411,7 @@ def downloadFile(machine: str, local_path_out: str, remote_path_in: str, *,
     if getFilesystemOperationHandling(machine, "downloadFile") == "globus":
         requireGlobusFallback(machine, "downloadFile")
         return downloadFileGlobus(
-            machine, local_path_out, remote_path_in, allow_unsafe=allow_unsafe
+            machine, local_path_out, remote_path_in, allow_unsafe=allow_unsafe, api_impl="globus"
         )
 
     if "~" in remote_path_in:
@@ -438,7 +438,7 @@ def downloadFile(machine: str, local_path_out: str, remote_path_in: str, *,
 
 # Resolve cross-module operations after the routing helpers above exist.
 from .resources import getResourceID
-from .globus import (
+from ...globus import (
     createGlobusStagingDirectory,
     downloadFileGlobus,
     uploadFileGlobus,

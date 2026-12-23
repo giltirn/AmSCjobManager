@@ -1,6 +1,7 @@
 """Run local jobs directly on the manager host."""
 
 from ... import local_api
+from ...local_api import resolveFilesystemPath
 
 
 def executeJob(machine: str, executable: str, arguments: list[str], nodes: int,

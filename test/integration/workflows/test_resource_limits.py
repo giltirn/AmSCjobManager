@@ -13,7 +13,7 @@ from amscjobmanager.api_actions import APIAction
 from amscjobmanager.compute_action_manager import ComputeActionFilter
 from amscjobmanager.compute_actions import ExecuteJobComputeAction
 from amscjobmanager.globus_transfer_action import GlobusTransfer
-from amscjobmanager.api_implementations.iri.globus import special_globus_endpoints
+from amscjobmanager import globus
 from amscjobmanager.manager_config_models import ManagerConfig, ResourceLimits
 from amscjobmanager.workflow_data import WorkflowData
 from support.action_manager_helpers import DirectComputeActions, DirectGlobusActions
@@ -130,7 +130,8 @@ class ResourceLimitsTests(unittest.TestCase):
         workflows = WorkflowData(resource_limits=ResourceLimits(default_transfers=1))
         self.addCleanup(workflows.conn.close)
         collection = '12345678-1234-1234-1234-123456789abc'
-        with patch.dict(special_globus_endpoints, {'fixture-endpoint': collection}):
+        globus._collectionRoutes()
+        with patch.dict(globus.special_globus_endpoints, {'fixture-endpoint': collection}):
             first = workflows.enqueueWorkflow(GlobusTransfer(collection.upper(), '/out', 'fixture-endpoint', '/in'))
             source_blocked = workflows.enqueueWorkflow(GlobusTransfer('other', '/out', collection, '/in'))
             dest_blocked = workflows.enqueueWorkflow(GlobusTransfer('fixture-endpoint', '/out', 'another', '/in'))

@@ -107,8 +107,8 @@ class ExplicitPathTests(unittest.TestCase):
             "endpoint_uuid": "personal-uuid", "staging_directory_local": str(self.directory / "staging"),
             "staging_directory_globus": "/staging",
         }
-        with patch.object(state, "globus_personal_endpoint", staging), \
-             patch.object(globus, "_transfer_post") as submit:
+        with patch.object(globus, "globus_personal_endpoint", staging), \
+             patch("amscjobmanager.globus_api_implementations.direct.operation") as submit:
             for bad in ("~/file", "/data/~user/file", "/data/file~"):
                 with self.subTest(path=bad):
                     with self.assertRaisesRegex(ValueError, "~"):
@@ -168,8 +168,8 @@ class ExplicitPathTests(unittest.TestCase):
             lambda: local_api.LocalJobStatus(str(bad)),
             lambda: ManagerConfig.write_template_json(bad),
             lambda: readManagerConfigFile(str(bad)),
-            lambda: auth.load_globus_tokens(bad),
-            lambda: auth.save_globus_tokens(bad, {}),
+            lambda: auth.loadGlobusTokens(bad),
+            lambda: auth.saveGlobusTokens(bad, {}),
             lambda: auth._load_amsc_pat(str(bad)),
             lambda: discovery.loadCachedImplementation("nersc", cache_directory=bad),
             lambda: discovery.loadCachedImplementations(bad),

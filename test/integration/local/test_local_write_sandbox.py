@@ -120,7 +120,7 @@ class LocalWriteSandboxTests(unittest.TestCase):
                 self.assertEqual(filesystem.downloadFile(
                     "aurora", "/output", "/source", allow_unsafe=allow_unsafe,
                 ), "/output")
-                download.assert_called_with("aurora", "/output", "/source", allow_unsafe=allow_unsafe)
+                download.assert_called_with("aurora", "/output", "/source", allow_unsafe=allow_unsafe, api_impl="globus")
 
     def test_local_job_rejects_unsafe_directory_and_wrapper_before_start(self):
         (self.directory / "exec_wrap.sh").symlink_to("/unconfigured-local-output/wrapper")

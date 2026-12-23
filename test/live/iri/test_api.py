@@ -2,7 +2,8 @@ import sys
 from amscjobmanager.manager_config import readManagerConfigFile, setupManager
 from amscjobmanager.manager_config_models import ManagerConfig
 from amscjobmanager.api_implementations.iri import pathType
-from amscjobmanager.api_general import downloadFile, uploadBytes, globusCopy, remoteMkdir, executeJob, getUserAccountProjects, getProjectAllocation, getUsername,remoteLs
+from amscjobmanager.globus import globusCopy
+from amscjobmanager.api_general import downloadFile, uploadBytes, remoteMkdir, executeJob, getUserAccountProjects, getProjectAllocation, getUsername,remoteLs
 import amscjobmanager.api_implementations.iri.filesystem as filesystem
 from io import BytesIO
 import base64

@@ -1,4 +1,4 @@
-"""Check that an IRI transfer ID matches its Globus label lookup ID.
+"""Check that the IRI transfer route can recover a submitted task ID by label.
 
 Run with an IRI manager configuration containing a Perlmutter sandbox:
 
@@ -47,7 +47,7 @@ iri_api.uploadBytes(
     allow_unsafe=False,
 )
 
-# Submit through IRI's movement API; discovery below uses Globus Transfer.
+# Submit through IRI's movement API; recover through the same transfer identity.
 transfer_id = iri_api.globusCopy(
     "dtn",
     f"{destination_dir}/",
@@ -56,6 +56,7 @@ transfer_id = iri_api.globusCopy(
     allow_unsafe=False,
     block_until_complete=False,
     label=label,
+    api_impl="iri",
 )
 if not transfer_id:
     raise AssertionError("IRI did not return a transfer ID")
@@ -65,7 +66,7 @@ if not transfer_id:
 deadline = time.monotonic() + 60
 found_transfer_id = None
 while time.monotonic() < deadline:
-    found_transfer_id = iri_api.findGlobusTransferByLabel(label)
+    found_transfer_id = iri_api.findGlobusTransferByLabel(label, api_impl="iri")
     if found_transfer_id is not None:
         break
     time.sleep(2)

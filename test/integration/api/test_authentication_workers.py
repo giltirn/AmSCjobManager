@@ -173,7 +173,7 @@ class AuthenticationWorkerTests(unittest.TestCase):
     def test_compute_refresh_completes_without_prompting(self):
         """Successful refresh takes the same persistence/client path without input."""
         with patch.object(auth.globus_sdk, 'NativeAppAuthClient'), \
-             patch.object(auth, 'load_globus_tokens', return_value={'refresh_token': 'old'}), \
+             patch.object(auth, 'loadGlobusTokens', return_value={'refresh_token': 'old'}), \
              patch.object(auth, 'refresh_globus_tokens', return_value=self.granted), \
              patch.object(auth, 'IRIComputeClient', return_value='client') as build, \
              patch('builtins.input', side_effect=AssertionError('Unexpected prompt')):
@@ -194,7 +194,7 @@ class AuthenticationWorkerTests(unittest.TestCase):
         client.oauth2_exchange_code_for_tokens.return_value = SimpleNamespace(
             by_resource_server={self.server: self.granted})
         with patch.object(auth.globus_sdk, 'NativeAppAuthClient', return_value=client), \
-             patch.object(auth, 'load_globus_tokens', return_value={'refresh_token': 'old'}), \
+             patch.object(auth, 'loadGlobusTokens', return_value={'refresh_token': 'old'}), \
              patch.object(auth, 'IRIComputeClient', return_value='client'), \
              patch('builtins.input', return_value='code') as prompt:
             self.assertEqual(auth.setupIRIapiCompute('test', str(self.token_path)), 'client')
@@ -208,7 +208,7 @@ class AuthenticationWorkerTests(unittest.TestCase):
         client.oauth2_exchange_code_for_tokens.return_value = SimpleNamespace(
             by_resource_server={self.server: {**self.granted, 'scope': ''}})
         with patch.object(auth.globus_sdk, 'NativeAppAuthClient', return_value=client), \
-             patch.object(auth, 'save_globus_tokens') as save, \
+             patch.object(auth, 'saveGlobusTokens') as save, \
              patch('builtins.input', return_value='code') as prompt:
             with self.assertRaisesRegex(RuntimeError, 'Missing required scopes'):
                 auth.setupIRIapiCompute('test', str(self.token_path))
@@ -239,7 +239,7 @@ class AuthenticationWorkerTests(unittest.TestCase):
         granted = ({'access_token': 'iri-new'}, {'access_token': 'globus-new'})
         with patch.dict(state.tokens, {'iriapi_transfer_base': 'old', 'globus_transfer': 'old'}), \
              patch.object(auth.globus_sdk, 'NativeAppAuthClient'), \
-             patch.object(auth, 'load_globus_tokens', return_value={'refresh_token': 'old'}), \
+             patch.object(auth, 'loadGlobusTokens', return_value={'refresh_token': 'old'}), \
              patch.object(auth, 'refresh_globus_transfer_tokens', return_value=granted), \
              patch('builtins.input', side_effect=AssertionError('Unexpected prompt')):
             auth.setupIRIapiGlobusTransfer(str(self.token_path))
@@ -257,7 +257,7 @@ class AuthenticationWorkerTests(unittest.TestCase):
         with patch.dict(state.tokens, old), \
              patch.object(auth.globus_sdk, 'NativeAppAuthClient', return_value=client), \
              patch.object(auth, '_globus_data_access_collections', return_value=set()), \
-             patch.object(auth, 'save_globus_tokens', side_effect=OSError('disk error')), \
+             patch.object(auth, 'saveGlobusTokens', side_effect=OSError('disk error')), \
              patch('builtins.input', return_value='valid-code') as prompt:
             with self.assertRaisesRegex(OSError, 'disk error'):
                 auth.setupIRIapiGlobusTransfer(str(self.token_path))

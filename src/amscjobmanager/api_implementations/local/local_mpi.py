@@ -3,6 +3,7 @@
 import shlex
 
 from ... import local_api
+from ...local_api import resolveFilesystemPath
 
 
 def executeJob(machine: str, executable: str, arguments: list[str], nodes: int,

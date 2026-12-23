@@ -25,16 +25,6 @@
             ],
             "resource_name": "Home"
           }
-        ],
-        "globus_filesystems": [
-          {
-            "filesystem_roots": [
-              "/home"
-            ],
-            "endpoint": "9032dd3a-e841-4687-a163-2720da731b5b",
-            "globus_root": "/",
-            "requires_data_access": true
-          }
         ]
       },
       "alcf_flare": {
@@ -47,17 +37,6 @@
             ],
             "resource_name": "Flare"
           }
-        ],
-        "globus_filesystems": [
-          {
-            "filesystem_roots": [
-              "/lus/flare/projects",
-              "/flare"
-            ],
-            "endpoint": "f39a7a0f-5bfc-46ce-9615-ba9f8592814f",
-            "globus_root": "/",
-            "requires_data_access": true
-          }
         ]
       },
       "alcf_eagle": {
@@ -69,17 +48,6 @@
               "/lus/eagle"
             ],
             "resource_name": "Eagle"
-          }
-        ],
-        "globus_filesystems": [
-          {
-            "filesystem_roots": [
-              "/lus/eagle/projects",
-              "/eagle"
-            ],
-            "endpoint": "05d2c76a-e867-4f67-aa57-76edeb0beda0",
-            "globus_root": "/",
-            "requires_data_access": true
           }
         ]
       }
@@ -158,5 +126,39 @@
   },
   "metadata": {
     "source": "packaged"
+  },
+  "globus": {
+    "machines": {
+      "polaris": [
+        {
+          "filesystem_roots": [
+            "/home"
+          ],
+          "endpoint": "9032dd3a-e841-4687-a163-2720da731b5b",
+          "globus_root": "/",
+          "requires_data_access": true
+        },
+        {
+          "filesystem_roots": [
+            "/lus/eagle/projects",
+            "/eagle"
+          ],
+          "endpoint": "05d2c76a-e867-4f67-aa57-76edeb0beda0",
+          "globus_root": "/",
+          "requires_data_access": true
+        }
+      ],
+      "aurora": [
+        {
+          "filesystem_roots": [
+            "/lus/flare/projects",
+            "/flare"
+          ],
+          "endpoint": "f39a7a0f-5bfc-46ce-9615-ba9f8592814f",
+          "globus_root": "/",
+          "requires_data_access": true
+        }
+      ]
+    }
   }
 }

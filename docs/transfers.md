@@ -13,7 +13,7 @@ Use `source_path_type` and `dest_path_type` independently on `globusCopy()` and
 `GlobusTransfer`. Both default to `"globus"`.
 
 ```python
-from amscjobmanager import api_general as api
+from amscjobmanager import globus as api
 
 transfer_id = api.globusCopy(
     dest_endpoint="perlmutter",
@@ -23,12 +23,13 @@ transfer_id = api.globusCopy(
     dest_path_type="filesystem",
     source_path_type="filesystem",
     label="example-input-copy",
+    api_impl="globus",
 )
 ```
 
 This illustrative call requires corresponding configured filesystem/Globus
 routes, sandbox destinations, credentials, and collection permissions. Use names
-returned by `api.getKnownMachines()` for your setup.
+returned by `api_general.getKnownMachines()` for your setup.
 
 For filesystem paths, the library selects the configured route with the longest
 matching filesystem root and converts the path. A UUID can be used in this mode
@@ -60,7 +61,8 @@ The `GlobusTransfer` action adds a trailing slash to its destination and replace
 `<WORKFLOWID>` in its source/destination path strings with the workflow's integer ID.
 The compute actions do not substitute that placeholder in their run directories.
 
-The built-in `dtn` tag selects the NERSC DTN collection. `personal` is registered
+Bundled site configurations define aliases such as `dtn` for the NERSC DTN
+collection. Custom sites can add aliases in their `globus.aliases` mapping. `personal` is registered
 only when a personal endpoint is configured. `listSpecialGlobusEndpoints()` lists
 the available tags. A machine name and a special tag are different routing
 mechanisms; do not assume they are interchangeable.
@@ -68,24 +70,40 @@ mechanisms; do not assume they are interchangeable.
 ## Asynchronous actions and direct calls
 
 Managed `GlobusTransfer` actions submit without waiting for completion. The
-manager persists the returned task ID and polls it. A later workflow action
+manager persists the selected transfer route and task ID and uses that route
+for polling, recovery, and cancellation. A later workflow action
 starts only after `SUCCEEDED` is mapped to `ActionStatus.COMPLETED`.
 
 Direct `api.globusCopy()` is also nonblocking by default and returns a transfer
 ID. With `block_until_complete=True`, it polls at 20-second intervals until the
-task stops reporting `ACTIVE`; a result other than `SUCCEEDED` raises an error.
+task stops reporting `ACTIVE`. A result other than `SUCCEEDED`, including
+`INACTIVE`, raises an error and leaves the task available for inspection.
 Direct calls are not added to a workflow database.
 
 ```python
-status = api.globusTransferStatus(transfer_id)
-api.cancelGlobusTransfer(transfer_id)
+status = api.globusTransferStatus(transfer_id, api_impl="globus")
+api.cancelGlobusTransfer(transfer_id, api_impl="globus")
 ```
 
-Submission/status requests use the IRI movement API. Label lookup and
-cancellation use the Globus Transfer API directly. They require the separately
-configured transfer credentials. Do not reuse labels for unrelated transfers:
-`findGlobusTransferByLabel(label)` expects a unique exact match and raises if
-multiple tasks match.
+## Transfer routes and credentials
+
+- `api_impl="globus"` calls the Globus Transfer REST API directly. It uses a
+  separate Globus OAuth login and token cache and works without IRI credentials.
+- `api_impl="iri"` uses the IRI movement gateway when
+  `implementations.iri.transferapi_key_path` is set. Cancellation and label
+  lookup use the linked Globus OAuth grant.
+
+If both routes are configured, specify `api_impl` on transfer calls and
+`GlobusTransfer` actions. If only the direct route is configured, the library
+selects it automatically. Use the same route for later status, label lookup,
+and cancellation. `findGlobusTransferByLabel()` requires a unique exact match.
+Existing workflows retain their original IRI route on database upgrade. Keep
+the original task identity available while they finish.
+
+See [manager configuration](configuration.md) for the credential fields and
+[site configurations](implementations.md) for filesystem mappings. Collection
+listing, stat, and directory creation default to direct Globus. The IRI
+transfer backend delegates these operations to direct Globus as well.
 
 ## Blocking file helpers
 
@@ -96,12 +114,14 @@ api.uploadFileGlobus(
     "perlmutter",
     "/global/cfs/cdirs/MY_PROJECT/example/workflows/input/settings.json",
     "/home/example/settings.json",
+    api_impl="globus",
 )
 
 local_path = api.downloadFileGlobus(
     "perlmutter",
     "/home/example/workflows/result.json",
     "/global/cfs/cdirs/MY_PROJECT/example/workflows/output/result.json",
+    api_impl="globus",
 )
 ```
 

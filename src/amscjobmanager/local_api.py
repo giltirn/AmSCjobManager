@@ -214,6 +214,15 @@ def getAbsoluteLocalPath(path: str | Path) -> str:
         raise ValueError("Paths containing '~' are not supported; use an explicit path")
     return str(Path(path).resolve())
 
+def resolveFilesystemPath(machine: str, path: str) -> str:
+    """Return the absolute path for path (str), resolving host symlinks.
+
+    machine is the configured target name. Local execution, MPI and local
+    Slurm targets share the manager's filesystem. The path need not exist.
+    """
+    return getAbsoluteLocalPath(path)
+
+
 class LocalJobStatus:
     """The primary component of the workflow manager. It provides submission, tracking and updating of workflows backed by a database. State is updated upon calls to its functions."""
 

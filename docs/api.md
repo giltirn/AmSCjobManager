@@ -159,7 +159,7 @@ Import transfers from `amscjobmanager.globus_transfer_action`:
 ```python
 GlobusTransfer(
     dest_endpoint, dest_path, source_endpoint, source_path,
-    source_path_type="globus", dest_path_type="globus",
+    source_path_type="globus", dest_path_type="globus", api_impl="globus",
 )
 ```
 
@@ -179,7 +179,7 @@ signal. See [workflows](workflows.md) for parameter meanings.
 | `api.getUserAccountProjects(machine, *, api_impl=None)` | Configured account/project names plus unique discovered names, merged in memory. Returns an empty list for `local`. Without discovery or configured names for a remote target, raises configuration guidance. |
 | `api.getProjectAllocation(machine, project_name, *, api_impl=None)` | List of allocation dictionaries returned for a discovered project ID. Fields depend on the provider; configured account names alone cannot supply this query. Local allocation queries are unsupported. |
 | `api.getUsername(machine, *, api_impl=None)` | Username for the selected machine and backend. `machine="local"` runs `whoami`; remote IRI needs API v2. |
-| `api.listSpecialGlobusEndpoints()` | Configured endpoint tags. |
+| `globus.listSpecialGlobusEndpoints()` | Configured endpoint tags. |
 
 Import `iri` from `amscjobmanager.api_implementations` for provider-specific
 operations. Its `getUsername`, `getUserAccountProjects`, and
@@ -239,20 +239,23 @@ assuming equivalent checks or local dispatch for these functions.
 ## Transfers and direct compute control
 
 ```python
-api.globusCopy(
+from amscjobmanager import globus
+
+globus.globusCopy(
     dest_endpoint, dest_path, source_endpoint, source_path,
     allow_unsafe=False, block_until_complete=False, label=None,
-    source_path_type="globus", dest_path_type="globus",
+    source_path_type="globus", dest_path_type="globus", api_impl="globus",
 )
 
-api.uploadFileGlobus(
+globus.uploadFileGlobus(
     machine, remote_path, local_filesystem_path,
-    remote_path_type="filesystem", remote_endpoint=None,
+    remote_path_type="filesystem", remote_endpoint=None, api_impl="globus",
 )
 
-api.downloadFileGlobus(
+globus.downloadFileGlobus(
     machine, local_filesystem_path, remote_path,
     remote_path_type="filesystem", remote_endpoint=None, allow_unsafe=False,
+    api_impl="globus",
 )
 ```
 
@@ -261,13 +264,14 @@ The last two functions require their optional arguments as keywords.
 ID; `downloadFileGlobus()` blocks and returns a local filename.
 Its local destination must be in a sandbox, `/tmp`, or configured staging unless
 `allow_unsafe=True` authorizes another final output path. Temporary staging
-remains confined to the configured staging root.
+remains confined to the configured staging root. Specify the transfer route when
+both `globus` and `iri` are configured. See [transfer credentials](transfers.md#transfer-routes-and-credentials).
 
 | Function | Result and notes |
 | --- | --- |
-| `api.globusTransferStatus(transfer_id)` | Raw transfer status such as `ACTIVE`, `INACTIVE`, `SUCCEEDED`, or `FAILED`. |
-| `api.findGlobusTransferByLabel(label)` | Unique matching ID or `None`; raises on multiple matches. The plural-named alias has the same single-result behavior. |
-| `api.cancelGlobusTransfer(transfer_id)` | Sends a cancellation request; errors propagate. |
+| `globus.globusTransferStatus(transfer_id, api_impl=...)` | Raw transfer status such as `ACTIVE`, `INACTIVE`, `SUCCEEDED`, or `FAILED`. |
+| `globus.findGlobusTransferByLabel(label, api_impl=...)` | Unique matching ID or `None`; raises on multiple matches. The plural-named alias has the same single-result behavior. |
+| `globus.cancelGlobusTransfer(transfer_id, api_impl=...)` | Sends a cancellation request; errors propagate. |
 | `api.executeJob(...)` | Direct counterpart of the executable action, with `job_run_dir` instead of `rundir` and an optional `name`. Also accepts `allow_unsafe=False`. Returns a remote job ID. |
 | `api.executeBatchJobCompat(...)` | Direct counterpart of the script action with `job_run_dir`, optional `name`, and `allow_unsafe=False`. Returns a remote job ID. |
 | `api.getJobState(machine, jobid)` | Dictionary with `state` such as `queued`, `active`, or `completed`. Terminal jobs also include `exit_code` (integer) and `exit_timestamp` (Unix seconds) when available. |

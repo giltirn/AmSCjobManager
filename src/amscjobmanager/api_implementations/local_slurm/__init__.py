@@ -9,10 +9,9 @@ from uuid import uuid4
 
 from ...globals import checkSafePath
 from ...job_state import JobState, TERMINAL_JOB_STATES
-from ...local_api import getAbsoluteLocalPath, localUsername
+from ...local_api import getAbsoluteLocalPath, localUsername, resolveFilesystemPath
 from ...logging import wfapiLog
 from ...utils import buildJobScript
-from ..iri.globus import downloadFileGlobus, uploadFileGlobus
 from .configuration import LocalSlurmSiteConfiguration, SlurmQueueMap
 
 

@@ -59,6 +59,14 @@ class AsyncActionManager(ActionManager):
         """Request cancellation of api_key (str) on machine through optional api_impl."""
         raise NotImplementedError("Derived class must implement _cancelActionInternal")
 
+    def _initiateAction(self, action_id: int, action: ActionDefinition, workflow_id: int, name: str) -> str:
+        """Submit action and return its provider ID.
+
+        action_id and workflow_id are database IDs. name is the persisted
+        recovery label. Subclasses may persist provider-specific submission data.
+        """
+        return action.initiateAction(workflow_id, name=name)
+
     def __init__(self, connection: LockedConnection, table_name, api_action_status_map : dict,
                  *, _test_crash_at: str | None = None,
                  scheduling_retry_delay=30, max_submission_attempts=3, workers: Workers | None = None, poll_freq=30,
@@ -366,8 +374,8 @@ class AsyncActionManager(ActionManager):
             self._maybeSimulateCrash("before_remote_submission")
             checkForThreadCurrentWorkerInterruption()
             succeeded, api_key = self._callApiOperation(
-                action_id, submitted_action.initiateAction, action["workflow_id"],
-                name=action["submission_name"],
+                action_id, self._initiateAction, action_id, submitted_action,
+                action["workflow_id"], action["submission_name"],
                 failure_message=(
                     f"Submission failed for {self.table_name} action {action_id} "
                     f"(workflow {action['workflow_id']}, machine {action['machine']!r}, "

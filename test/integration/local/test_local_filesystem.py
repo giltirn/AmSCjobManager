@@ -134,7 +134,7 @@ class LocalFilesystemTests(unittest.TestCase):
                 with patch.object(filesystem, "getFilesystemOperationHandling", return_value="globus"), \
                      patch.object(filesystem, "requireGlobusFallback"), \
                      patch.object(filesystem, "createGlobusStagingDirectory", return_value=(staging, "/staging")), \
-                     patch.object(filesystem, "downloadFileGlobus", side_effect=lambda machine, dest, source:
+                     patch.object(filesystem, "downloadFileGlobus", side_effect=lambda machine, dest, source, **kwargs:
                                   Path(dest).write_bytes(contents)), \
                      patch.object(local_api, "readFileBinary", wraps=local_api.readFileBinary) as read:
                     self.assertEqual(filesystem.downloadFileContents("aurora", "/remote/file"), expected)

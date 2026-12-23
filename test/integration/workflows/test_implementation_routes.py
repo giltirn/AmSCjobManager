@@ -93,13 +93,13 @@ class ImplementationRouteTests(unittest.TestCase):
             api.executeBatchJobCompat(*batch, api_impl='exec')
             self.assertEqual(start.call_args.args[0], '<MPIEXEC> -n 1 /bin/true')
 
-    def test_transfer_schema_rejects_implementation_selector(self):
-        """Keep the machine implementation selector out of the collection transfer schema."""
-        with self.assertRaisesRegex(ValueError, r'globus_transfer\.api_impl'):
-            workflow_adapter.validate_python([{
-                'type': 'globus_transfer', 'source_endpoint': 'from', 'source_path': '/file',
-                'dest_endpoint': 'to', 'dest_path': '/destination', 'api_impl': 'spoof',
-            }])
+    def test_transfer_schema_accepts_transfer_route(self):
+        """Parse an explicit Globus transport on an action submitted as JSON."""
+        actions = workflow_adapter.validate_python([{
+            'type': 'globus_transfer', 'source_endpoint': 'from', 'source_path': '/file',
+            'dest_endpoint': 'to', 'dest_path': '/destination', 'api_impl': 'globus',
+        }])
+        self.assertEqual(actions[0].api_impl, 'globus')
 
     def test_reopen_old_database_and_preserve_new_compute_routes(self):
         """Migrate old in-flight work and API operations before recovery, preserving new routes."""
@@ -263,4 +263,4 @@ class ImplementationRouteTests(unittest.TestCase):
             self.assertEqual(restored.getActionDetails(compute_id).definition.api_impl, 'exec')
             self.assertEqual(restored.getActionDetails(api_id).definition.operations[0].api_impl, 'mpi')
             with restored.conn as connection:
-                self.assertEqual(connection.execute('PRAGMA user_version').fetchone()[0], 2)
+                self.assertEqual(connection.execute('PRAGMA user_version').fetchone()[0], 3)

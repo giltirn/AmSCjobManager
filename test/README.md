@@ -89,8 +89,8 @@ directly with the active Python interpreter:
 | Aurora job names | `test/live/iri/test_aurora_job_names_live.py CONFIG --account PROJECT` | Tries rejected/accepted job names using real submissions and requests cancellation |
 | Configured local smoke | `test/live/iri/test_local.py CONFIG` | Runs local commands using the supplied sandbox configuration |
 | Globus file round trip | `test/live/globus/test_globus_file_roundtrip.py CONFIG` | Performs real blocking uploads/downloads through personal staging |
-| Globus transfer lookup | `test/live/globus/test_globus_transfer_lookup.py CONFIG` | Submits a labeled IRI transfer and compares its ID with direct Globus lookup; uses the Perlmutter/DTN route |
-| Globus operations | `test/live/globus/test_globus_operations_live.py CONFIG MACHINE` | Exercises file operations and transfers; retains remote, `/tmp`, and staging artifacts and cancels outstanding known tasks on failure |
+| Globus transfer lookup | `test/live/globus/test_globus_transfer_lookup.py CONFIG` | Submits a labeled IRI transfer and compares its ID with lookup through the same route; uses the Perlmutter/DTN route |
+| Globus operations | `test/live/globus/test_globus_operations_live.py CONFIG MACHINE --api-impl globus` | Exercises file operations and transfers; retains remote, `/tmp`, and staging artifacts and cancels outstanding known tasks on failure |
 
 `CONFIG` is the user's manager configuration JSON; `MACHINE`, `IMPLEMENTATION`,
 `ACCOUNT`, and `PROJECT` select configured targets and allocation names.

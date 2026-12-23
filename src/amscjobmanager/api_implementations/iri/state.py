@@ -14,23 +14,8 @@ if TYPE_CHECKING:
 
 tokens = { "iriapi_transfer_base" : None, "globus_transfer" : None }
 
-special_globus_endpoints = {
-    "dtn": "9d6d994a-6d04-11e5-ba46-22000b92c6ec",
-    "bnl": "12782fb1-a599-4f18-b0fb-2e849681e214",
-}
-
-def replaceSpecialGlobusEndpoint(endpoint : str):
-    """Replace a special globus endpoint tag with the actual UUID"""
-    endpoint = endpoint.lower()
-    if endpoint in special_globus_endpoints:
-        return special_globus_endpoints[endpoint]
-    else:
-        return endpoint
-    
-def listSpecialGlobusEndpoints():
-    return special_globus_endpoints.keys()
-
-
+from ... import globus as globus_module
+from ...globus import getPersonalStagingConfiguration, listSpecialGlobusEndpoints, replaceSpecialGlobusEndpoint
 
 @dataclass
 class IRIComputeClient:
@@ -206,31 +191,6 @@ def _close_compute_clients():
         client.close()
     iri_compute_clients.clear()
 
-globus_personal_endpoint: dict[str, str] | None = None
-
-def _configure_personal_globus_endpoint(configuration) -> None:
-    """Configure the optional personal Globus endpoint for this process."""
-    global globus_personal_endpoint
-    if configuration is None:
-        special_globus_endpoints.pop("personal", None)
-        globus_personal_endpoint = None
-        return
-
-    def value(name):
-        if hasattr(configuration, name):
-            return getattr(configuration, name)
-        return configuration[name]
-
-    for name in ("staging_directory_local", "staging_directory_globus"):
-        if "~" in value(name):
-            raise ValueError("Staging paths containing '~' are not supported")
-    globus_personal_endpoint = {
-        "endpoint_uuid": value("endpoint_uuid"),
-        "staging_directory_globus": value("staging_directory_globus"),
-        "staging_directory_local": value("staging_directory_local"),
-    }
-    special_globus_endpoints["personal"] = globus_personal_endpoint["endpoint_uuid"]
-
 def setupWorkflowAgentFromConfig(config: "ManagerConfig") -> dict:
     """Initialize from a manager configuration and return its sandbox mapping.
 
@@ -271,12 +231,12 @@ def setupWorkflowAgent(iri_implementations: dict, iriapi_transfer_key_path: str 
 
 
 def initializeIRI(iri_implementations: dict[str, "IRIImplementationConfig"],
-                  transfer_token_path: str | None, personal_endpoint,
+                  transfer_token_path: str | None,
                   site_directory: str | None) -> None:
     """Install credentials for configured IRI providers after loading their site definitions.
 
     iri_implementations maps provider names to user settings. transfer_token_path
-    and personal_endpoint configure optional transfer services. site_directory
+    configures the optional legacy transfer service. site_directory
     is the optional site definition directory. Return None. Authenticate lazily
     when the APIs are used.
     """
@@ -290,7 +250,6 @@ def initializeIRI(iri_implementations: dict[str, "IRIImplementationConfig"],
                          "Add a site JSON file or run utilities/discover_iri.py with --api-url and --api-version.")
 
     _configuration_cache_directory = site_directory
-    _configure_personal_globus_endpoint(personal_endpoint)
     _close_compute_clients()
     _implementation_credentials.clear()
     _implementation_accounts.clear()
@@ -313,27 +272,13 @@ def requireGlobusFallback(machine: str, operation: str) -> None:
     """
     if (
         getFilesystemOperationHandling(machine, operation) == "globus"
-        and globus_personal_endpoint is None
+        and globus_module.globus_personal_endpoint is None
     ):
         implementation = getMachineImplementation(machine)
         raise RuntimeError(
             f"{operation} on {implementation!r} requires the Globus fallback; "
             "configure globus_personal_endpoint in the manager configuration"
         )
-
-
-def getPersonalStagingConfiguration() -> dict[str, str]:
-    """Return the configured personal endpoint and its two staging paths.
-
-    Raises RuntimeError if no endpoint is configured. The returned dictionary
-    is shared configuration and should be treated as read-only by callers.
-    """
-    if globus_personal_endpoint is None:
-        raise RuntimeError(
-            "Globus file transfers require globus_personal_endpoint in the "
-            "manager configuration"
-        )
-    return globus_personal_endpoint
 
 
 # Import after the connection state is defined: auth uses that shared state.

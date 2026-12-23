@@ -13,7 +13,8 @@ from pydantic import ValidationError
 
 from amscjobmanager import api_general
 from amscjobmanager.api_implementations import local_slurm
-from amscjobmanager.api_implementations.iri import globus
+from amscjobmanager import globus
+from amscjobmanager.globus_api_implementations import iri as iri_transfer
 from amscjobmanager.api_implementations.local_slurm.configuration import LocalSlurmSiteConfiguration
 from amscjobmanager.globals import addSandboxDirs, checkSafePath
 from amscjobmanager.manager_config import ManagerConfig, setupManager
@@ -165,11 +166,13 @@ class LocalSlurmTests(unittest.TestCase):
         """Use one configured alias for local files, compute routing, and both Globus directions."""
         with TemporaryDirectory() as directory, patch.object(api_general, "_machine_backends", {}), \
              patch.object(local_slurm, "_sites", {}), \
-             patch.object(api_general, "_slurm_globus_filesystems", {}), \
+             patch.object(globus, "_machine_routes", None), \
+             patch.dict(globus.special_globus_endpoints), \
              patch.object(api_general.globals, "remote_workdir", None), \
              patch.object(api_general.iri_state, "initializeIRI"), \
              patch.object(api_general, "initializeLocal"), \
-             patch.object(globus, "_transfer_post", return_value=({"transfer_uuid": "transfer-id"}, 200)) as transfer:
+             patch.object(globus, "resolveTransferImplementation", return_value="iri"), \
+             patch.object(iri_transfer, "submitTransfer", return_value="transfer-id") as transfer:
             base = Path(directory)
             safe = base / "safe"
             safe.mkdir()
@@ -188,10 +191,10 @@ class LocalSlurmTests(unittest.TestCase):
             addSandboxDirs({"mylaptop": str(safe)})
 
             globus.globusCopy("mylaptop", str(safe), "external-uuid", "/input", dest_path_type="filesystem")
-            self.assertEqual(transfer.call_args.kwargs["data"]["destination_path"], "/exports/safe/")
+            self.assertEqual(transfer.call_args.kwargs["destination_path"], "/exports/safe/")
             globus.globusCopy("external-uuid", "/output", "mylaptop", str(safe / "result"),
                               source_path_type="filesystem")
-            self.assertEqual(transfer.call_args.kwargs["data"]["source_path"], "/exports/safe/result")
+            self.assertEqual(transfer.call_args.kwargs["source_path"], "/exports/safe/result")
             self.assertTrue(globus.checkSafeGlobusPath(endpoint, "/exports/safe/nested"))
             self.assertFalse(globus.checkSafeGlobusPath(endpoint, "/exports/safe/escape"))
             self.assertFalse(globus.checkSafeGlobusPath(endpoint, "/exports/outside"))
@@ -199,22 +202,31 @@ class LocalSlurmTests(unittest.TestCase):
                 globus._resolve_transfer_path("mylaptop", "/unmapped", "filesystem")
 
     def test_slurm_can_share_the_local_machine_name(self):
-        """Keep exec selectable alongside Slurm and require explicit selection on ambiguity."""
+        """Require a compute route but share one filesystem resolver for exec and Slurm."""
         with TemporaryDirectory() as directory, patch.object(api_general, "_machine_backends", {}), \
              patch.object(local_slurm, "_sites", {}), \
-             patch.object(api_general, "_slurm_globus_filesystems", {}), \
+             patch.object(globus, "_machine_routes", None), \
+             patch.dict(globus.special_globus_endpoints), \
              patch.object(api_general.globals, "remote_workdir", None), \
              patch.object(api_general.iri_state, "initializeIRI"), \
              patch.object(api_general, "initializeLocal"):
+            root = Path(directory)
+            safe = root / "safe"
+            safe.mkdir()
+            (safe / "escape").symlink_to(root)
+            endpoint = "ffffffff-1234-4000-8000-123456789abc"
             site = SiteConfiguration(schema_version=2, name="slurm-test", configuration=LocalSlurmSiteConfiguration(
-                api_implementation="local_slurm", machine="local", queue_map="partition", queues=["local"]))
-            (Path(directory) / "slurm-test.json").write_text(site.model_dump_json())
-            setupManager(ManagerConfig(site_configuration_directory=directory, sandbox_directories={"local": [directory]}))
+                api_implementation="local_slurm", machine="local", queue_map="partition", queues=["local"],
+                globus_filesystems=[{"endpoint": endpoint, "filesystem_roots": [directory], "globus_root": "/export"}]))
+            (root / "slurm-test.json").write_text(site.model_dump_json())
+            setupManager(ManagerConfig(site_configuration_directory=directory, sandbox_directories={"local": [str(safe)]}))
             self.assertIn("exec", api_general.getMachineImplementations("local"))
             self.assertEqual(api_general.resolveMachineImplementation("local", "slurm"), "slurm")
             with self.assertRaisesRegex(api_general.MachineRouteError, "multiple"):
                 api_general.resolveMachineImplementation("local")
-            self.assertTrue(checkSafePath("local", Path(directory) / "file", allow_tmp=False))
+            self.assertTrue(checkSafePath("local", safe / "file", allow_tmp=False))
+            self.assertTrue(globus.checkSafeGlobusPath(endpoint, "/export/safe/file"))
+            self.assertFalse(globus.checkSafeGlobusPath(endpoint, "/export/safe/escape/file"))
 
     def test_discovery_saves_only_passing_queues_and_preserves_globus(self):
         """Probe every candidate and retain existing mappings when some queues pass."""
@@ -237,7 +249,7 @@ class LocalSlurmTests(unittest.TestCase):
             saved = SiteConfiguration.fromFile(site_path).configuration
             self.assertEqual(saved.queue_map, "qos")
             self.assertEqual(saved.queues, ["debug", "regular"])
-            self.assertEqual(saved.globus_filesystems, payload.globus_filesystems)
+            self.assertEqual(SiteConfiguration.fromFile(site_path).globus.machines["local"], payload.globus_filesystems)
             self.assertEqual(probe.call_args_list, [call("local", "qos", name, "project", constraint=None)
                                                    for name in ["debug", "denied", "regular"]])
             self.assertIn("denied: failed probe", messages.getvalue())

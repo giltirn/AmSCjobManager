@@ -54,15 +54,6 @@
             "resource_name": "Frontier",
             "resource_id": "frontier"
           }
-        ],
-        "globus_filesystems": [
-          {
-            "filesystem_roots": [
-              "/"
-            ],
-            "endpoint": "36d521b3-c182-4071-b7d5-91db5d380d42",
-            "globus_root": "/"
-          }
         ]
       }
     }
@@ -71,5 +62,18 @@
     "source": "packaged",
     "queue_policy_source": "https://docs.olcf.ornl.gov/systems/frontier_user_guide.html#slurm",
     "notes": "Frontier compute identity comes from OLCF discovery. Filesystem operations use configured Globus fallbacks; chmod is unsupported. The manual native route retains the assumption that filesystem calls use frontier with root /. The Globus route is supplied manually and partition descriptions come from the Frontier user guide. Across all partitions, each user may have at most 100 jobs in all states."
+  },
+  "globus": {
+    "machines": {
+      "frontier": [
+        {
+          "filesystem_roots": [
+            "/"
+          ],
+          "endpoint": "36d521b3-c182-4071-b7d5-91db5d380d42",
+          "globus_root": "/"
+        }
+      ]
+    }
   }
 }

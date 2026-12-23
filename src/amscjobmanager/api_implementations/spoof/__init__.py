@@ -7,10 +7,7 @@ from ... import globals
 from ...logging import wfapiLog
 from ...job_state import JobState
 from ...local_api import getAbsoluteLocalPath
-from typing import Literal, Union, List, Optional, Tuple
-
-def listSpecialGlobusEndpoints():
-    return ["fake_endpoint1","fake_endpoint2"]
+from typing import Union, List, Optional, Tuple
 
 def getUsername(machine: str) -> str:
     """Return a simulated remote username or the real username for machine='local'."""
@@ -22,23 +19,14 @@ def getUsername(machine: str) -> str:
 _configured_machines: tuple[str, ...] = ()
 
 
-def initializeSpoof(personal_endpoint, configured_machines: tuple[str, ...]) -> None:
-    """Configure simulated discovery and optional Globus staging without provider calls.
+def initializeSpoof(configured_machines: tuple[str, ...]) -> None:
+    """Configure simulated discovery without provider calls.
 
-    personal_endpoint is a staging definition or None. configured_machines
-    lists known site machine names. Return None.
+    configured_machines lists known site machine names. Return None.
     """
-    from ..iri.state import _configure_personal_globus_endpoint
-
-    _configure_personal_globus_endpoint(personal_endpoint)
     global _configured_machines
     _configured_machines = configured_machines
 
-tid = 0
-transfers = { }
-transfer_labels = { }
-transfer_details = { }
-_canceled_transfers = set()
 compute_jobs = { }
 compute_job_names = { }
 compute_job_details = { }
@@ -52,14 +40,12 @@ def resetSpoofActionState(completion_delay=None):
     This is intended for workflow tests which need to inspect submission and
     completion ordering without waiting for randomized fake action durations.
     """
-    global tid, jid, _spoof_completion_delay
-    tid = 0
+    from ...globus_api_implementations.spoof import resetTransfers
+
+    global jid, _spoof_completion_delay
     jid = 0
     _spoof_completion_delay = completion_delay
-    transfers.clear()
-    transfer_labels.clear()
-    transfer_details.clear()
-    _canceled_transfers.clear()
+    resetTransfers(completion_delay)
     compute_jobs.clear()
     compute_job_names.clear()
     compute_job_details.clear()
@@ -70,7 +56,13 @@ def getSpoofActionHistory():
     """Return the ordered remote action events recorded by the SPOOF API."""
     return list(spoof_action_history)
 
-def _recordSpoofActionEvent(event, action_type, api_key, name=None, details=None):
+def recordSpoofActionEvent(event, action_type, api_key, name=None, details=None):
+    """Append an event for a simulated compute job or transfer and return None.
+
+    event and action_type identify the event and action kind. api_key is the
+    simulated provider ID, name its optional label, and details the optional
+    dictionary of submission parameters.
+    """
     spoof_action_history.append({
         "sequence": len(spoof_action_history),
         "event": event,
@@ -80,107 +72,6 @@ def _recordSpoofActionEvent(event, action_type, api_key, name=None, details=None
         "details": details,
     })
 
-def _fakeGlobusCopy(label=None, details=None):
-    #Assign the transfer a fake active time
-    active_time = (
-        random.randint(1, 3)
-        if _spoof_completion_delay is None
-        else _spoof_completion_delay
-    )
-
-    #Generate a unique_key
-    global tid
-    key = f"transfer_{tid}"
-    tid +=1
-
-    transfers[key] = timemodule.time() + active_time
-    transfer_labels[key] = label
-    transfer_details[key] = details
-    _recordSpoofActionEvent("submitted", "transfer", key, label, details)
-    wfapiLog("Fake transfer",key,"time",active_time)
-    
-    return key
-
-def globusCopy(dest_endpoint: str, dest_path: str,
-               source_endpoint: str, source_path: str,
-               allow_unsafe=False,
-               block_until_complete=False,
-               label: str | None = None, *,
-               source_path_type: Literal["filesystem", "globus"] = "globus",
-               dest_path_type: Literal["filesystem", "globus"] = "globus") -> str:
-    """Simulate a transfer, translating configured filesystem paths if selected.
-
-    Endpoint arguments may be UUIDs or tags. SPOOF records the resolved request
-    but does not enforce sandbox bounds.
-    dest_path names a directory; source_path names a file or directory.
-    """
-    if "~" in source_path or "~" in dest_path:
-        raise ValueError("Paths containing '~' are not supported; use an explicit path")
-    from ..iri.state import special_globus_endpoints
-    personal_uuid = special_globus_endpoints.get("personal", "").lower()
-    personal_endpoints = {"personal", personal_uuid} if personal_uuid else {"personal"}
-    if (source_path_type != "globus" or dest_path_type != "globus"
-            or source_endpoint.lower() in personal_endpoints or dest_endpoint.lower() in personal_endpoints):
-        from ..iri.globus import _resolve_transfer_path
-        dest_endpoint, dest_path = _resolve_transfer_path(dest_endpoint, dest_path, dest_path_type)
-        source_endpoint, source_path = _resolve_transfer_path(source_endpoint, source_path, source_path_type)
-    wfapiLog(f"Initiating globus copy from {source_endpoint}:{source_path} to {dest_endpoint}:{dest_path}")
-    return _fakeGlobusCopy(label, {
-        "source_endpoint": source_endpoint,
-        "source_path": source_path,
-        "dest_endpoint": dest_endpoint,
-        "dest_path": dest_path,
-    })
-
-def uploadFileGlobus(machine: str, remote_path: str, local_filesystem_path: str, *,
-                     remote_path_type: Literal["filesystem", "globus"] = "filesystem",
-                     remote_endpoint: str | None = None) -> str:
-    """Match IRI's selectable remote namespace; file staging is not spoofed."""
-    raise NotImplementedError("Globus file staging is unavailable with the SPOOF API")
-
-def downloadFileGlobus(machine: str, local_filesystem_path: str, remote_path: str, *,
-                       remote_path_type: Literal["filesystem", "globus"] = "filesystem",
-                       remote_endpoint: str | None = None, allow_unsafe=False) -> str:
-    """Match IRI's selectable remote namespace; file staging is not spoofed."""
-    raise NotImplementedError("Globus file staging is unavailable with the SPOOF API")
-   
-def globusTransferStatus(transfer_id):
-    if transfer_id in _canceled_transfers:
-        return "FAILED"
-    if timemodule.time() >= transfers[transfer_id]:
-        status = "SUCCEEDED"
-    else:
-        status = "ACTIVE"
-    if status == "SUCCEEDED" and not any(
-        event["event"] == "completed" and event["api_key"] == transfer_id
-        for event in spoof_action_history
-    ):
-        _recordSpoofActionEvent(
-            "completed", "transfer", transfer_id, transfer_labels[transfer_id],
-            transfer_details[transfer_id],
-        )
-    return status
-
-def cancelGlobusTransfer(transfer_id: str) -> None:
-    """Mark a simulated Globus transfer canceled."""
-    if transfer_id not in transfers:
-        raise ValueError(f"Unknown transfer_id: {transfer_id}")
-    _canceled_transfers.add(transfer_id)
-    _recordSpoofActionEvent(
-        "canceled", "transfer", transfer_id, transfer_labels[transfer_id],
-        transfer_details[transfer_id],
-    )
-
-def findGlobusTransfersByLabel(label: str) -> str | None:
-    matches = [transfer_id for transfer_id, task_label in transfer_labels.items() if task_label == label]
-    if len(matches) > 1:
-        raise RuntimeError(f"Multiple fake Globus transfers use submission label {label!r}")
-    return None if not matches else matches[0]
-
-def findGlobusTransferByLabel(label: str) -> str | None:
-    """Compatibility wrapper for the singular form of the lookup helper."""
-    return findGlobusTransfersByLabel(label)
-    
 def remoteMkdir(machine: str, path: str, create_parents = True, allow_unsafe = False)-> int:
     if "~" in path:
         raise ValueError("Paths containing '~' are not supported; use an explicit path")
@@ -320,7 +211,7 @@ def executeBatchJobCompat(machine: str, script_body: str,
         "script_body": script_body,
         "job_run_dir": job_run_dir,
     }
-    _recordSpoofActionEvent(
+    recordSpoofActionEvent(
         "submitted", "compute", key, name, compute_job_details[key]
     )
     wfapiLog("Fake compute",key,"time",active_time)
@@ -339,7 +230,7 @@ def getJobState(machine: str, jobid: str) -> JobState:
         event["event"] == "completed" and event["api_key"] == jobid
         for event in spoof_action_history
     ):
-        _recordSpoofActionEvent(
+        recordSpoofActionEvent(
             "completed", "compute", jobid, compute_job_names[jobid],
             compute_job_details[jobid],
         )
@@ -354,7 +245,7 @@ def cancelJob(machine: str, jobid: str) -> None:
     if jobid not in compute_jobs:
         raise ValueError(f"Unknown jobid: {jobid}")
     _canceled_compute_jobs.add(jobid)
-    _recordSpoofActionEvent(
+    recordSpoofActionEvent(
         "canceled", "compute", jobid, compute_job_names[jobid],
         compute_job_details[jobid],
     )

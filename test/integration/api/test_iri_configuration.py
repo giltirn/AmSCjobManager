@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from pydantic import ValidationError
 
-from amscjobmanager import api_general, globals as manager_globals, local_api, site_configuration
+from amscjobmanager import api_general, globals as manager_globals, globus, local_api, site_configuration
 from amscjobmanager.api_implementations import spoof
 from amscjobmanager.api_implementations.iri import config, discovery, state
 from amscjobmanager.api_implementations.iri.configuration_models import DiscoveredImplementation
@@ -170,6 +170,14 @@ class IRIConfigurationTests(unittest.TestCase):
             "schema_version": 2, "name": "local",
             "configuration": {"api_implementation": "local", "mpi_launcher": "mpiexec"},
         }))
+        # A standalone alias can be used in a normal site mapping.
+        user_collection = "3c99c2ce-fbea-47ac-a94e-c2aa57949f66"
+        bnl_collection = "12782fb1-a599-4f18-b0fb-2e849681e214"
+        (self.directory / "globus_aliases.json").write_text(json.dumps({"fixture-data": user_collection, "BNL": bnl_collection}))
+        self.replacement["globus"] = {"machines": {"replacement": [
+            {"endpoint": "fixture-data", "filesystem_roots": ["/data"], "globus_root": "/export"},
+        ]}}
+        self.path.write_text(json.dumps(self.replacement))
         manager_config = ManagerConfig(
             site_configuration_directory=str(self.directory),
             implementations={"iri": {"providers": {"nersc": {
@@ -181,9 +189,9 @@ class IRIConfigurationTests(unittest.TestCase):
             with self.subTest(simulate=simulate), patch.object(manager_globals, "spoof_enabled", simulate), \
                  patch.object(manager_globals, "remote_workdir", None), patch.object(local_api, "_mpi_launcher", None), \
                  patch.object(spoof, "_configured_machines", ()), patch.object(state, "_close_compute_clients"), \
+                 patch.object(globus, "_machine_routes", None), patch.dict(globus.special_globus_endpoints), \
                  patch.object(state, "_configuration_cache_directory", None), \
                  patch.object(state, "_transfer_token_path", None), \
-                 patch.object(state, "_configure_personal_globus_endpoint"), \
                  patch.dict(state._implementation_credentials, {}, clear=True), \
                  patch.dict(state._implementation_accounts, {}, clear=True), patch.dict(state.tokens), \
                  patch.object(SiteConfiguration, "fromFile", wraps=SiteConfiguration.fromFile) as read, \
@@ -192,6 +200,9 @@ class IRIConfigurationTests(unittest.TestCase):
                 setupManager(manager_config)
                 self.assertEqual(manager_globals.getSandboxDirs(), {"replacement": ["/unused"]})
                 self.assertCountEqual([call.args[0] for call in read.call_args_list], [local_path, self.path])
+                self.assertEqual(globus.replaceSpecialGlobusEndpoint("BNL"), bnl_collection)
+                self.assertEqual(globus._resolve_transfer_path("replacement", "/data/input", "filesystem"),
+                                 (user_collection, "/export/input"))
                 self.assertEqual(api_general.getMachineImplementations("local"), ["exec", "mpi"])
                 self.assertEqual(api_general.getMachineImplementations("replacement"), ["iri"])
                 self.assertIn("replacement", api_general.getKnownMachines())

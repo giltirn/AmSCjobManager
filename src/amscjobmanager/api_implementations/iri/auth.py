@@ -5,8 +5,6 @@ these explicit factories also support bootstrap and authorization-only tests.
 """
 
 import json
-import os
-import stat
 import time
 from pathlib import Path
 
@@ -15,50 +13,15 @@ from globus_sdk.exc import GlobusAPIError
 from globus_sdk.scopes import TransferScopes
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from ...auth_workers import (
+    authentication_workers as _authentication_workers,
+    stopAuthenticationWorkers,
+)
 from ...logging import wfapiLog, wfapiUserQuery
 from .config import IRI_IMPLEMENTATIONS
 from .state import IRIComputeClient, getConfiguredImplementations, tokens
-from .state import special_globus_endpoints
-from .filesystem import getMountedFilesystems
-from ...workers import Workers, WorkerInterrupted, checkForThreadCurrentWorkerInterruption
-
-_authentication_workers = Workers(blocking=True)
-
-
-def stopAuthenticationWorkers() -> None:
-    """Abandon outstanding IRI/Globus authentication at server/application shutdown.
-
-    Take no arguments; return None after signaling the shared authentication
-    workers without waiting for provider calls or terminal input. Late responses
-    are rejected at interruption checks. Saved credentials remain available;
-    subsequent authentication calls can create fresh workers. Stopping an
-    individual action or WorkflowManager does not call this function.
-    """
-    _authentication_workers.stop()
-
-
-def load_globus_tokens(token_file: Path) -> dict | None:
-    if "~" in str(token_file):
-        raise ValueError("Credential paths containing '~' are not supported")
-    if not token_file.exists():
-        return None
-    with token_file.open("r", encoding="utf-8") as f:
-        return json.load(f)
-
-def save_globus_tokens(token_file: Path, tokens: dict) -> None:
-    if "~" in str(token_file):
-        raise ValueError("Credential paths containing '~' are not supported")
-    token_file.parent.mkdir(parents=True, exist_ok=True)
-    os.chmod(token_file.parent, 0o700)
-    tmp = token_file.with_suffix(".tmp")
-    with os.fdopen(
-        os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600),
-        "w",
-        encoding="utf-8",
-    ) as f:
-        json.dump(tokens, f, indent=2)
-    os.replace(tmp, token_file)
-    os.chmod(token_file, stat.S_IRUSR | stat.S_IWUSR)
+from ...globus import _collectionRoutes, loadGlobusTokens, replaceSpecialGlobusEndpoint, saveGlobusTokens
+from ...workers import WorkerInterrupted, checkForThreadCurrentWorkerInterruption
 
 def refresh_globus_tokens(client: globus_sdk.NativeAppAuthClient, refresh_token: str, server: str) -> dict | None:
     try:
@@ -201,7 +164,7 @@ def _create_globus_client(implementation: str, key_path: str) -> IRIComputeClien
     required_scopes = set(IRI_IMPLEMENTATIONS[implementation]["required_scopes"])
 
     wfapiLog(f"setupIRIapi({implementation}) checking stored tokens at", key_path)
-    stored = load_globus_tokens(Path(key_path))
+    stored = loadGlobusTokens(Path(key_path))
     auth_data = None
     if stored and stored.get("refresh_token"):
         auth_data = refresh_globus_tokens(auth_client, stored["refresh_token"], resource_server)
@@ -216,7 +179,7 @@ def _create_globus_client(implementation: str, key_path: str) -> IRIComputeClien
 
     # A provider reply arriving after shutdown must not save credentials.
     checkForThreadCurrentWorkerInterruption()
-    save_globus_tokens(Path(key_path), auth_data)
+    saveGlobusTokens(Path(key_path), auth_data)
 
     expires_at = auth_data.get("expires_at_seconds")
     if expires_at:
@@ -238,21 +201,13 @@ IRI_TRANSFER_DEFAULT_SCOPE = f"https://auth.globus.org/scopes/{IRI_TRANSFER_RESO
 
 def _globus_data_access_collections() -> set[str]:
     """Return every collection for which the transfer login needs access."""
-    collections = set()
-    for implementation in getConfiguredImplementations():
-        specification = IRI_IMPLEMENTATIONS[implementation]
-        filesystems = [
-            globus_filesystem
-            for machine in specification["machines"]
-            for filesystem in getMountedFilesystems(machine).values()
-            for globus_filesystem in filesystem.get("globus_filesystems", [])
-        ]
-        for filesystem in filesystems:
-            if not filesystem.get("requires_data_access", False):
-                continue
-            endpoint = filesystem["endpoint"]
-            collections.add(special_globus_endpoints.get(endpoint, endpoint))
-    return collections
+    configured = set(getConfiguredImplementations())
+    from .config import MACHINE_IMPLEMENTATIONS
+
+    return {replaceSpecialGlobusEndpoint(route.endpoint)
+            for machine, routes in _collectionRoutes().items()
+            if MACHINE_IMPLEMENTATIONS.get(machine) in configured
+            for route in routes if route.requires_data_access}
 
 def interactive_globus_transfer_login(
     client: globus_sdk.NativeAppAuthClient, *, authorization_parameters: dict | None = None,
@@ -365,7 +320,9 @@ def setupIRIapiGlobusTransfer(key_path, *, authorization_parameters: dict | None
         """
         client = globus_sdk.NativeAppAuthClient(GLOBUS_CLIENT_ID)
         wfapiLog("setupIRIapiGlobusTransfer checking stored tokens at", key_path)
-        stored = load_globus_tokens(Path(key_path))
+        stored = loadGlobusTokens(Path(key_path))
+        if stored and ("AMSC_PAT" in stored or "token" in stored):
+            raise ValueError("IRI data transfers require a Globus OAuth token cache. The configured file contains an AmSC PAT.")
         auth_data = None
         globus_auth_data = None
         if authorization_parameters is None and stored and stored.get("refresh_token"):
@@ -386,7 +343,7 @@ def setupIRIapiGlobusTransfer(key_path, *, authorization_parameters: dict | None
         checkForThreadCurrentWorkerInterruption()
         stored_tokens = dict(auth_data)
         stored_tokens["globus_transfer"] = globus_auth_data
-        save_globus_tokens(Path(key_path), stored_tokens)
+        saveGlobusTokens(Path(key_path), stored_tokens)
         expires_at = auth_data.get("expires_at_seconds")
         if expires_at:
             ttl = int(expires_at - time.time())

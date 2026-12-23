@@ -26,6 +26,7 @@ package-dir = {"" = "src"}
 
 [tool.setuptools.packages.find]
 where = ["src"]
+exclude = ["untested", "untested.*"]
 
 [tool.setuptools.package-data]
 "amscjobmanager" = ["site_configurations/*.json"]

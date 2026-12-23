@@ -48,6 +48,7 @@ class ProviderHeldTests(unittest.TestCase):
         }
         self.enterContext(patch.object(compute_action_manager, 'findJobByName', return_value=None))
         self.enterContext(patch.object(globus_transfer_action, 'findGlobusTransferByLabel', return_value=None))
+        self.enterContext(patch('amscjobmanager.globus.getTransferSubmissionId', return_value='submission-1'))
         self.actions = [ExecuteJobComputeAction('local', '', '', '60', '/bin/true', [], 1, 0, rundir='/tmp', nodes=1),
                         GlobusTransfer('dest', '/output', 'source', '/input')]
 

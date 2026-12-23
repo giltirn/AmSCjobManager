@@ -297,7 +297,6 @@ raise SystemExit(0 if all(status == 0 for status in statuses) else 1)
         }))
         with patch.object(state, "_close_compute_clients"), \
              patch.object(manager_globals, "addSandboxDirs"), \
-             patch.object(state, "_configure_personal_globus_endpoint"), \
              patch.dict(state._implementation_credentials), patch.dict(state._implementation_accounts), \
              patch.dict(state.tokens), patch.object(state, "_transfer_token_path", None), \
              patch.object(state, "_configuration_cache_directory", None):

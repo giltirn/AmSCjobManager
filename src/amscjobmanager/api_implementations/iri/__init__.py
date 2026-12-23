@@ -30,16 +30,36 @@ from .filesystem import (
     getStorageResourcePaths, pathStat, pathType, remoteChmod, remoteLs,
     remoteMkdir, uploadBytes,
 )
-from .globus import (
+from ... import globus
+from ...globus import (
     cancelGlobusTransfer, createGlobusStagingDirectory, downloadFileGlobus,
     findGlobusTransferByLabel,
-    findGlobusTransfersByLabel, getRemoteGlobusLocation, globusCopy,
+    findGlobusTransfersByLabel, globusCopy,
     globusTransferStatus, uploadFileGlobus,
     remoteLsGlobus, remoteMkdirGlobus, pathStatGlobus, pathTypeGlobus,
 )
 from .compute import (
     cancelJob, executeBatchJobCompat, executeJob, findJobByName, getJobState,
 )
+
+
+def getRemoteGlobusLocation(machine: str, remote_filesystem_path: str) -> tuple[str, str]:
+    """Return the collection and path for an absolute IRI machine filesystem path.
+
+    machine selects the site. Preserve the IRI diagnostic for a path known to
+    the site but unavailable on that machine's mounted filesystems.
+    """
+    from .filesystem import getUnmountedFilesystemError
+
+    try:
+        return globus.getRemoteGlobusLocation(machine, remote_filesystem_path)
+    except ValueError:
+        path = globus._absolute_remote_path(remote_filesystem_path)
+        error = getUnmountedFilesystemError(machine, path, "storage_resource_paths")
+        if error is not None:
+            raise error from None
+        raise
+
 
 __all__ = [
     "IRI_IMPLEMENTATIONS", "MACHINE_IMPLEMENTATIONS",

@@ -56,7 +56,7 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(f"Cannot read existing site definition {output}: {exc}. "
                          "Move it aside or use a different --site-name.")
         if isinstance(existing.configuration, LocalSlurmSiteConfiguration):
-            payload.globus_filesystems = existing.configuration.globus_filesystems
+            definition.globus = existing.getGlobusConfiguration()
             if args.constraint is None:
                 payload.constraint = existing.configuration.constraint
         try:

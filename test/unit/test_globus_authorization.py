@@ -10,6 +10,7 @@ import globus_sdk
 import requests
 
 from amscjobmanager.api_implementations.iri import auth, globus, state
+from amscjobmanager.globus_api_implementations import direct as transfer
 
 
 class GlobusAuthorizationTests(unittest.TestCase):
@@ -32,11 +33,11 @@ class GlobusAuthorizationTests(unittest.TestCase):
         old_client, new_client = Mock(), Mock()
         old_client.operation_stat.side_effect = self.challenge
         new_client.operation_stat.return_value = {"type": "dir", "size": 0}
-        with patch.object(globus, "getTransferToken", side_effect=["old-token", "new-token"]) as token, \
+        with patch.object(transfer, "getToken", side_effect=["old-token", "new-token"]) as token, \
              patch.object(globus_sdk, "TransferClient", side_effect=[old_client, new_client]) as clients:
             self.assertEqual(globus.pathStatGlobus("frontier", "/safe")["type"], "dir")
-        self.assertEqual(token.call_args_list, [call("globus_transfer"),
-                         call("globus_transfer", authorization_parameters=self.parameters)])
+        self.assertEqual(token.call_args_list, [call(),
+                         call(self.parameters)])
         self.assertEqual(clients.call_args_list[0].kwargs["authorizer"].access_token, "old-token")
         self.assertEqual(clients.call_args_list[1].kwargs["authorizer"].access_token, "new-token")
         self.assertEqual(old_client.operation_stat.call_args, new_client.operation_stat.call_args)
@@ -45,7 +46,7 @@ class GlobusAuthorizationTests(unittest.TestCase):
         """Repeated authorization failure cannot create an endless interactive loop."""
         client = Mock()
         client.operation_ls.side_effect = self.challenge
-        with patch.object(globus, "getTransferToken", side_effect=["old", "new"]) as token, \
+        with patch.object(transfer, "getToken", side_effect=["old", "new"]) as token, \
              patch.object(globus_sdk, "TransferClient", return_value=client):
             with self.assertRaises(globus_sdk.TransferAPIError):
                 globus.remoteLsGlobus("frontier", "/safe")
@@ -57,11 +58,11 @@ class GlobusAuthorizationTests(unittest.TestCase):
         self.challenge.raw_json.pop("authorization_parameters")
         client = Mock()
         client.operation_stat.side_effect = self.challenge
-        with patch.object(globus, "getTransferToken", return_value="token") as token, \
+        with patch.object(transfer, "getToken", return_value="token") as token, \
              patch.object(globus_sdk, "TransferClient", return_value=client):
             with self.assertRaises(globus_sdk.TransferAPIError):
                 globus.pathStatGlobus("frontier", "/safe")
-        token.assert_called_once_with("globus_transfer")
+        token.assert_called_once_with()
         client.operation_stat.assert_called_once()
 
     def test_authorize_url_forwards_domain_requirements_and_omits_empty_identities(self):
@@ -90,10 +91,10 @@ class GlobusAuthorizationTests(unittest.TestCase):
                    {"access_token": "globus-new", "refresh_token": "globus-refresh"})
         with patch.dict(state.tokens, {"iriapi_transfer_base": "iri-old", "globus_transfer": "globus-old"}), \
              patch.object(globus_sdk, "NativeAppAuthClient") as client, \
-             patch.object(auth, "load_globus_tokens", return_value={"refresh_token": "old"}), \
+             patch.object(auth, "loadGlobusTokens", return_value={"refresh_token": "old"}), \
              patch.object(auth, "refresh_globus_transfer_tokens") as refresh, \
              patch.object(auth, "interactive_globus_transfer_login", return_value=granted) as login, \
-             patch.object(auth, "save_globus_tokens") as save:
+             patch.object(auth, "saveGlobusTokens") as save:
             auth.setupIRIapiGlobusTransfer("/fake/transfer.json", authorization_parameters=self.parameters)
             refresh.assert_not_called()
             login.assert_called_once_with(client.return_value, authorization_parameters=self.parameters)
@@ -105,9 +106,9 @@ class GlobusAuthorizationTests(unittest.TestCase):
         """A failed login must not overwrite saved credentials or cached tokens."""
         old = {"iriapi_transfer_base": "iri-old", "globus_transfer": "globus-old"}
         with patch.dict(state.tokens, old), patch.object(globus_sdk, "NativeAppAuthClient"), \
-             patch.object(auth, "load_globus_tokens", return_value=None), \
+             patch.object(auth, "loadGlobusTokens", return_value=None), \
              patch.object(auth, "interactive_globus_transfer_login", side_effect=RuntimeError("login failed")), \
-             patch.object(auth, "save_globus_tokens") as save:
+             patch.object(auth, "saveGlobusTokens") as save:
             with self.assertRaisesRegex(RuntimeError, "login failed"):
                 auth.setupIRIapiGlobusTransfer("/fake/transfer.json", authorization_parameters=self.parameters)
             save.assert_not_called()

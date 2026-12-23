@@ -338,6 +338,8 @@ def discoverImplementation(
         cache = SiteConfiguration(
             schema_version=2, name=name, configuration=configuration, metadata=metadata,
         )
+        if cache_path.exists():
+            cache.globus = SiteConfiguration.fromFile(cache_path).getGlobusConfiguration()
     except Exception:
         if bootstrap_required and previous is not None:
             registerImplementation(name, previous)

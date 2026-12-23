@@ -74,10 +74,10 @@ with tempfile.TemporaryDirectory(
 
         iri_api.remoteMkdir(machine, str(remote_directory), allow_unsafe=False)
         upload_transfer = iri_api.uploadFileGlobus(
-            machine, str(remote_file), str(source_file)
+            machine, str(remote_file), str(source_file), api_impl="globus"
         )
         download_transfer = iri_api.downloadFileGlobus(
-            machine, str(downloaded_file), str(remote_file)
+            machine, str(downloaded_file), str(remote_file), api_impl="globus"
         )
 
         downloaded_digest = hashlib.sha256(downloaded_file.read_bytes()).hexdigest()

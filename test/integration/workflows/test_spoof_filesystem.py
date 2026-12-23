@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from amscjobmanager import globus
 from amscjobmanager import api_general as api
 from amscjobmanager import globals as manager_globals
 
@@ -101,7 +102,7 @@ class SpoofFilesystemTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "~"):
                 api.remoteMkdir("perlmutter", bad, allow_unsafe=True)
             with self.assertRaisesRegex(ValueError, "~"):
-                api.globusCopy("external", "/output", "external", "~/source", allow_unsafe=True)
+                globus.globusCopy("external", "/output", "external", "~/source", allow_unsafe=True)
             with self.assertRaisesRegex(ValueError, "~"):
                 api.pathType("perlmutter", "~/source")
             self.assertFalse(Path(bad).exists())

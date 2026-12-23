@@ -330,6 +330,7 @@ class APIActionTests(unittest.TestCase):
         workflows = WorkflowData(self.database)
         try:
             with patch.object(local_api, 'status_man', status), patch.object(local_api, '_mpi_launcher', None), \
+                 patch('amscjobmanager.globus.getTransferSubmissionId', return_value='submission-1'), \
                  patch('amscjobmanager.globus_transfer_action.globusCopy', return_value='transfer-1') as submit, \
                  patch('amscjobmanager.globus_transfer_action.globusTransferStatus', return_value='ACTIVE') as poll:
                 work = self.root / 'compute'

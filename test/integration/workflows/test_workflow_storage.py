@@ -83,7 +83,7 @@ class WorkflowStorageTests(unittest.TestCase):
         self.assertEqual([row['action_type'] for row in rows], [type(stage).__name__ for stage in stages])
         stored = [_unser(row['details']) for row in rows]
         self.assertIsNone(stages[1].api_impl)
-        self.assertEqual(stored, [stages[0], replace(stages[1], api_impl='exec'), stages[2]])
+        self.assertEqual(stored, [stages[0], replace(stages[1], api_impl='exec'), replace(stages[2], api_impl='globus')])
         self.assertTrue(all(row['action_status'] == 'PENDING' for row in rows))
         self.assertEqual(json.loads(rows[1]['depends_on']), expression)
         self.assertEqual(json.loads(rows[2]['depends_on']), 'computed')

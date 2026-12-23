@@ -205,20 +205,28 @@ An empty queue or account uses Slurm's defaults. Logs go to `run.log` and
 `err.log` in the working directory. Use a separate working directory for
 each concurrent job. Account listing uses Slurm associations.
 
-For Globus copy-in and copy-out, add an optional `globus_filesystems` list
-inside the Slurm site file's `configuration` object.
+For Globus copy-in and copy-out, put an optional `globus` object alongside
+`configuration` in the site file. This format applies to every site backend.
+The mapping keys under `machines` are machine names from the site configuration.
+Use `aliases` to associate optional endpoint tags with collection UUIDs.
 
 ```json
 {
-  "globus_filesystems": [
-    {
-      "endpoint": "<collection UUID>",
-      "filesystem_roots": ["/home/alice/slurm-work"],
-      "globus_root": "/work"
+  "globus": {
+    "machines": {
+      "mylaptop": [
+        {
+          "endpoint": "<collection UUID>",
+          "filesystem_roots": ["/home/alice/slurm-work"],
+          "globus_root": "/work"
+        }
+      ]
     }
-  ]
+  }
 }
 ```
+
+For aliases shared across sites, see [standalone Globus aliases](configuration.md#standalone-globus-aliases).
 
 Use the configured machine name in a `GlobusTransfer` and set that side's
 path type to `"filesystem"` to translate the local path. The other collection

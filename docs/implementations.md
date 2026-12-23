@@ -284,7 +284,7 @@ python test/live/slurm/test_local_slurm_live.py man_config.json ic2 \
     --gpus-per-rank 1 --ranks-per-node 1 --poll-interval 10 --timeout 1800
 ```
 
-## SSH filesystem access and direct compute
+## SSH filesystem access and compute
 
 Install the optional SSH dependency with `pip install '.[ssh]'` from a checkout.
 The SSH backend supports remote files, sandbox validation, and explicit command
@@ -302,8 +302,8 @@ python utilities/discover_ssh.py manager-config.json 127.0.0.1 --machine ssh-tes
 The utility writes `ssh-ssh-test.json` in the manager config's
 `site_configuration_directory`. The machine name defaults to the lowercase
 address and the port defaults to 22. Use `--site-name loopback-ssh` to choose
-the filename stem. After saving, the utility offers to run the live filesystem
-test. If it passes and `ssh_exec` has a configured `job_state_directory`, the
+the filename stem. The utility asks whether to test the setup. If the live
+filesystem test passes and `ssh_exec` has a configured `job_state_directory`, the
 utility then runs the live compute test using the same SSH connection. Both
 tests require a sandbox for the machine and leave their remote test artifacts
 in place.
@@ -387,10 +387,22 @@ directory and its `run.<jobid>.log` file follow the usual sandbox rules.
 
 The manager starts a detached Bash supervisor using Linux `setsid` and
 `flock`. The SSH host needs Bash and standard Linux tools, and must allow
-user processes to survive SSH disconnects. Cancellation sends a termination
-signal to give the launcher time to clean up, then stops remaining process
-groups in the job's session. Use `ssh_exec` for short jobs suitable for direct execution
-on the SSH host.
+user processes to survive SSH disconnects.
+
+Both `ssh_exec` and `ssh_mpi` default to `supervisor_strategy: "file"`.
+For a load-balanced SSH gateway, configure a state directory shared by all
+login nodes with working file locks. The supervisor refreshes a heartbeat
+every two seconds. A heartbeat older than 30 seconds leaves the status
+unknown until the supervisor reports again or the original node's reboot
+is confirmed. Cancellation writes a request that the original supervisor
+acknowledges after stopping the job's process groups on its own node.
+
+For a hostname guaranteed to reach one SSH host, use `--unique-host` in
+discovery or set `supervisor_strategy: "pid"` in its site definition. This
+uses the recorded supervisor PID and host boot identity for polling and
+cancellation. Use `--no-unique-host` to switch back to file supervision.
+The strategy is recorded when a job is submitted, so changing it applies
+to new jobs. Jobs submitted before this setting used PID supervision.
 
 Run the standalone compute test to verify recovery across a deliberate
 disconnect. It can prompt for another password when reconnecting:
@@ -426,6 +438,58 @@ verifies MPI execution and cancellation. You can also run the MPI test directly:
 ```bash
 python test/live/ssh/test_ssh_mpi_live.py manager-config.json ssh-test
 ```
+
+### Slurm over SSH
+
+Run discovery against a Slurm login host to enable `ssh_slurm`:
+
+```bash
+python utilities/discover_ssh.py manager-config.json slurm.example.org \
+  --machine remote-slurm --slurm-queue-map partition
+```
+
+Use `qos` when workflow queues map to Slurm QoS names. Add
+`--slurm-queue NAME` for site-specific names and provide
+`--slurm-account ACCOUNT` or `--slurm-constraint FEATURES` as needed for
+the held probe jobs. Answer yes to the live-test prompt to run the queue
+probes before saving. Discovery saves only queues that passed submission and
+cancellation checks. If you skip testing, it saves the supplied queue names
+and keeps existing names when their queue mapping and constraint are unchanged.
+After successful probes, the filesystem test uses the same SSH connection.
+
+Select `api_impl="ssh_slurm"` in workflow compute actions. The SSH login
+determines the submitting user and Slurm owns the job record. The run
+directory must be in the SSH machine's sandbox and accessible from the
+compute nodes. Both Slurm routes retain a `submit.<uuid>.sh` file in each
+run directory with the submitted Bash script and the `sbatch` arguments.
+
+The live test checks that a compute node can read an uploaded input and
+write an output that the SSH login host can read. It also verifies exit
+details, recovery across reconnect, and cancellation:
+
+```bash
+python test/live/slurm/test_local_slurm_live.py manager-config.json remote-slurm \
+  --api-impl ssh_slurm --queue debug --account myproject
+```
+
+#### Verified Perlmutter SSH discovery
+
+The following command passed discovery against `perlmutter.nersc.gov` with
+the NERSC GPU account `gen0069_g` and the `gpu` constraint:
+
+```bash
+python utilities/discover_ssh.py man_config.json perlmutter.nersc.gov \
+  --machine perlmutter \
+  --job-state-directory /global/homes/c/ckelly/agent_safe_dir/job_status \
+  --slurm-queue-map qos --slurm-account gen0069_g \
+  --slurm-queue regular --slurm-constraint gpu
+```
+
+After answering yes to the live-test prompt, discovery confirmed held-job
+submission and cancellation for `debug`, `debug_preempt`, `holiday_gpu`,
+`shared`, and `regular`. It saved those queue names in `ssh-perlmutter.json`.
+The same run passed the SSH filesystem and `ssh_exec` tests. The Slurm probes
+were held jobs, so this run verified scheduler access and queue acceptance.
 
 ## SPOOF
 

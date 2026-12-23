@@ -25,28 +25,7 @@ def main() -> None:
     args = parser.parse_args()
     setupManager(args.config)
 
-    # SSH_CONNECTION confirms that the shell command ran in an SSH session.
-    connection = api.remoteRun(args.machine, 'printf "%s" "$SSH_CONNECTION"', api_impl=args.api_impl)
-    if len(connection.split()) != 4:
-        raise RuntimeError("Expected an SSH session environment")
-    roots = getSandboxDirs(args.machine).get(args.machine, [])
-    if not roots:
-        raise ValueError(f"Configure a sandbox for machine {args.machine!r}")
-    directory = PurePosixPath(roots[0]) / f"amsc-ssh-test-{uuid4().hex}"
-    api.remoteMkdir(args.machine, str(directory), api_impl=args.api_impl)
-    print(f"Remote artifacts retained at {args.machine}:{directory}", flush=True)
-
-    # Verify binary transfer, metadata, chmod and listing through the public API.
-    filename = str(directory / "payload with spaces.bin")
-    payload = b"SSH filesystem test\x00\xff\n"
-    api.uploadBytes(args.machine, filename, BytesIO(payload), api_impl=args.api_impl)
-    api.remoteChmod(args.machine, filename, "600", api_impl=args.api_impl)
-    assert api.pathStat(args.machine, filename, api_impl=args.api_impl)["permissions"] == "0600"
-    assert filename in api.remoteLs(args.machine, str(directory), api_impl=args.api_impl)
-    with TemporaryDirectory() as local:
-        output = api.downloadFile(args.machine, str(Path(local) / "download.bin"), filename, api_impl=args.api_impl)
-        assert Path(output).read_bytes() == payload
-    print("PASS: SSH commands, sandboxed directories, metadata and binary upload/download")
+    runFilesystemTest(args.machine, args.api_impl)
     if args.with_compute:
         from test_ssh_exec_live import runComputeTest
 
@@ -55,6 +34,32 @@ def main() -> None:
         from test_ssh_mpi_live import runMPITest
 
         runMPITest(args.machine)
+
+
+def runFilesystemTest(machine: str, api_impl: str) -> None:
+    """Check SSH I/O on machine and route api_impl, retaining the remote test files."""
+    # SSH_CONNECTION confirms that the shell command ran in an SSH session.
+    connection = api.remoteRun(machine, 'printf "%s" "$SSH_CONNECTION"', api_impl=api_impl)
+    if len(connection.split()) != 4:
+        raise RuntimeError("Expected an SSH session environment")
+    roots = getSandboxDirs(machine).get(machine, [])
+    if not roots:
+        raise ValueError(f"Configure a sandbox for machine {machine!r}")
+    directory = PurePosixPath(roots[0]) / f"amsc-ssh-test-{uuid4().hex}"
+    api.remoteMkdir(machine, str(directory), api_impl=api_impl)
+    print(f"Remote artifacts retained at {machine}:{directory}", flush=True)
+
+    # Verify binary transfer, metadata, chmod and listing through the public API.
+    filename = str(directory / "payload with spaces.bin")
+    payload = b"SSH filesystem test\x00\xff\n"
+    api.uploadBytes(machine, filename, BytesIO(payload), api_impl=api_impl)
+    api.remoteChmod(machine, filename, "600", api_impl=api_impl)
+    assert api.pathStat(machine, filename, api_impl=api_impl)["permissions"] == "0600"
+    assert filename in api.remoteLs(machine, str(directory), api_impl=api_impl)
+    with TemporaryDirectory() as local:
+        output = api.downloadFile(machine, str(Path(local) / "download.bin"), filename, api_impl=api_impl)
+        assert Path(output).read_bytes() == payload
+    print("PASS: SSH commands, sandboxed directories, metadata and binary upload/download")
 
 
 if __name__ == "__main__":

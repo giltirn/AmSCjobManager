@@ -56,6 +56,10 @@ def getMachineBackends(machine: str) -> dict[str, ModuleType]:
             from . import ssh_mpi
 
             routes["ssh_mpi"] = ssh_mpi
+    if "ssh_slurm" in routes and target.slurm is not None:
+        from . import ssh_slurm
+
+        routes["ssh_slurm"] = ssh_slurm
     return routes
 
 

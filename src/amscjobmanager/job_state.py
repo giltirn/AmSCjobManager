@@ -6,6 +6,10 @@ from typing import NotRequired, TypedDict
 TERMINAL_JOB_STATES = frozenset({'completed', 'failed', 'canceled'})
 
 
+class JobStateUnavailable(RuntimeError):
+    """A known job's current state is unavailable, but cancellation can still be requested."""
+
+
 class JobState(TypedDict):
     """Recorded state and any available terminal process details.
 

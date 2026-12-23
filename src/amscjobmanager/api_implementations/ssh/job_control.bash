@@ -22,31 +22,118 @@ recordState() {
     mv -fT -- "$state_file" "$job/state"
 }
 
+# MPI launchers can put ranks in separate process groups within the session.
+# Exclude zombie-only groups and, for file mode, the supervisor's own group.
+liveSessionGroups() {
+    ps -eo pgid=,sid=,stat= | awk -v sid="$1" -v skip="${2:-}" '
+        $2 == sid && $1 != skip && $3 !~ /^Z/ && !seen[$1]++ {print $1}
+    '
+}
+
+signalSessionGroups() {
+    local signal=$1 groups=$2 skip=$3 group
+    while read -r group; do
+        if [[ -n $group && $group != "$skip" ]]; then
+            kill -"$signal" -- "-$group" || :
+        fi
+    done <<< "$groups"
+}
+
+stopSession() {
+    local pid=$1 start=$2 keep_supervisor=$3 skip="" groups attempt
+    if [[ $keep_supervisor == yes ]]; then
+        skip=$pid
+        groups=$(liveSessionGroups "$pid" "$skip") || return 1
+        if [[ -n $groups ]]; then
+            signalSessionGroups TERM "$groups" "$skip"
+            sleep 1
+        fi
+    elif [[ -f $job/term-aware ]]; then
+        kill -TERM -- "-$pid" || :
+        sleep 1
+    fi
+
+    groups=$(liveSessionGroups "$pid" "$skip") || return 1
+    if [[ -n $groups && $(sessionStart "$pid" 2>/dev/null || :) != "$start" ]]; then
+        printf '%s\n' 'SSH supervisor disappeared while its job session was active' >&2
+        return 1
+    fi
+    signalSessionGroups KILL "$groups" "$pid"
+    if [[ $keep_supervisor == no && -n $groups ]]; then
+        kill -KILL -- "-$pid" || :
+    fi
+    for ((attempt=0; attempt<50; attempt++)); do
+        groups=$(liveSessionGroups "$pid" "$skip") || return 1
+        [[ -n $groups ]] || return 0
+        sleep .1
+    done
+    printf '%s\n' 'SSH job session is still running after cancellation' >&2
+    return 1
+}
+
+runPayload() {
+    # Open the already checked output exclusively so a job cannot overwrite a log.
+    cd -- "$rundir" && set -o noclobber && exec /bin/bash "$job/script" > "$logfile" 2>&1
+}
+
 supervise() {
-    set -eu
-    local job=$1 rundir=$2 logfile=$3 boot=$4 started code
-    # Stay available to verify the job session while the launcher handles TERM.
+    set -euo pipefail
+    local job=$1 rundir=$2 logfile=$3 boot=$4 host=$5 strategy=$6 started code child heartbeat
+    # Stay available to verify the session while the launcher handles TERM.
     trap ':' TERM
     started=$(sessionStart "$$")
     : > "$job/term-aware"
-    recordState active "$boot" "$$" "$started"
+    if [[ $strategy == file ]]; then
+        touch -- "$job/heartbeat"
+    fi
+    recordState active "$boot" "$$" "$started" "$strategy" "$host"
     exec 9>&-
 
-    # Open the sandboxed output exclusively and record pre-execution failures.
-    code=1
-    if (cd -- "$rundir" && set -o noclobber && exec /bin/bash "$job/script" > "$logfile" 2>&1); then
+    if [[ $strategy == file ]]; then
+        # Give the payload its own process group, in this session, so the
+        # supervisor can stop all of its groups and still acknowledge the request.
+        set -m
+        (runPayload) &
+        child=$!
+        heartbeat=$SECONDS
+        while :; do
+            if [[ -f $job/cancel ]]; then
+                if stopSession "$$" "$started" yes; then
+                    wait "$child" || :
+                    exec 9>> "$job/lock"
+                    flock -x 9
+                    recordState canceled - "$(date +%s)"
+                    return
+                fi
+            elif ! kill -0 "$child" 2>/dev/null; then
+                exec 9>> "$job/lock"
+                flock -x 9
+                # Serialize completion against cancellation intent.
+                if [[ ! -f $job/cancel ]]; then
+                    break
+                fi
+                exec 9>&-
+            fi
+            if (( SECONDS - heartbeat >= 2 )); then
+                # Keep supervising even if the shared filesystem temporarily
+                # cannot be written. Pollers will treat the heartbeat as stale.
+                touch -- "$job/heartbeat" || :
+                heartbeat=$SECONDS
+            fi
+            sleep .2
+        done
         code=0
+        wait "$child" || code=$?
     else
-        code=$?
-    fi
-
-    exec 9>> "$job/lock"
-    flock -x 9
-    if [[ -f $job/cancel ]]; then
-        # If a cancellation channel disconnects partway through, keep the
-        # verified session leader alive for the next cancellation attempt.
-        exec 9>&-
-        while :; do sleep 1; done
+        code=0
+        (runPayload) || code=$?
+        exec 9>> "$job/lock"
+        flock -x 9
+        if [[ -f $job/cancel ]]; then
+            # Leave the verified leader alive if the signaling channel failed.
+            exec 9>&-
+            while :; do sleep 1; done
+        fi
     fi
     if [[ $code == 0 ]]; then
         recordState completed "$code" "$(date +%s)"
@@ -55,17 +142,14 @@ supervise() {
     fi
 }
 
-# MPI launchers can place ranks in separate process groups in the job session.
-# List all groups with live members, excluding empty and zombie-only groups.
-liveSessionGroups() {
-    ps -eo pgid=,sid=,stat= | awk -v sid="$1" '$2 == sid && $3 !~ /^Z/ && !seen[$1]++ {print $1}'
-}
-
 operation=$1
 root=$2
 id=$3
+configured_strategy=$4
+shift 4
 job=$root/$id
 boot=$(< /proc/sys/kernel/random/boot_id)
+host=$(uname -n)
 
 if [[ $operation == submit ]]; then
     mkdir -p -- "$root"
@@ -97,7 +181,7 @@ if [[ $operation == submit ]]; then
     incoming=$(mktemp -- "$job/.script-XXXXXXXX")
     trap 'rm -f -- "$incoming"' EXIT
     cat > "$incoming"
-    if [[ $(wc -c < "$incoming") -ne $6 ]]; then
+    if [[ $(wc -c < "$incoming") -ne $3 ]]; then
         printf '%s\n' 'Incomplete SSH job script' >&2
         exit 1
     fi
@@ -108,15 +192,15 @@ flock -x -w 10 9
 case $operation in
     submit)
         if [[ ! -f $job/state ]]; then
-            if [[ ! -d $4 ]]; then
+            if [[ ! -d $1 ]]; then
                 printf '%s\n' 'SSH job working directory does not exist' >&2
                 exit 1
             fi
             mv -fT -- "$incoming" "$job/script"
             # nohup protects the interval before setsid. Redirect every SSH
             # descriptor and let the supervisor inherit the locked descriptor.
-            supervisor="$(declare -f sessionStart recordState supervise)"$'\nsupervise "$@"'
-            nohup setsid /bin/bash -c "$supervisor" amsc-ssh-supervisor "$job" "$4" "$5" "$boot" \
+            supervisor="$(declare -f sessionStart recordState liveSessionGroups signalSessionGroups stopSession runPayload supervise)"$'\nsupervise "$@"'
+            nohup setsid /bin/bash -c "$supervisor" amsc-ssh-supervisor "$job" "$1" "$2" "$boot" "$host" "$configured_strategy" \
                 </dev/null >> "$job/supervisor.log" 2>&1 &
             exec 9>&-
             exec 9>> "$job/lock"
@@ -132,48 +216,51 @@ case $operation in
         if [[ $operation == lookup ]]; then
             exit 0
         fi
-        read -r state state_boot pid start < "$job/state"
+        read -r state state_boot pid start strategy owner_host < "$job/state"
         if [[ $state == active ]]; then
-            if [[ $state_boot == "$boot" && $(sessionStart "$pid" 2>/dev/null || :) == "$start" ]]; then
+            # Legacy job records contain only a PID and boot identity.
+            strategy=${strategy:-pid}
+            if [[ $state_boot != "$boot" &&
+                  ( $owner_host == "$host" || ( -z $owner_host && $configured_strategy == pid ) ) ]]; then
+                # Only the original host can establish that the job's boot ended.
+                recordState failed - "$(date +%s)"
+            elif [[ $strategy == file ]]; then
                 if [[ $operation == cancel ]]; then
-                    # Record intent first. If this channel drops after the signal,
-                    # the next observation can finish recording the cancellation.
-                    : > "$job/cancel"
-                    if [[ -f $job/term-aware ]]; then
-                        kill -TERM -- "-$pid" || :
-                        sleep 1
+                    # A different login node can publish this intent. Release
+                    # the lock so the original supervisor can acknowledge it.
+                    if [[ ! -f $job/cancel ]]; then
+                        : > "$job/cancel"
                     fi
-                    groups=$(liveSessionGroups "$pid")
-                    if [[ -n $groups && $(sessionStart "$pid" 2>/dev/null || :) != "$start" ]]; then
-                        printf '%s\n' 'SSH supervisor disappeared while its job session was active' >&2
-                        exit 1
-                    fi
-                    while read -r group; do
-                        if [[ -n $group && $group != "$pid" ]]; then
-                            kill -KILL -- "-$group" || :
+                    exec 9>&-
+                    for ((attempt=0; attempt<40; attempt++)); do
+                        read -r state _ < "$job/state"
+                        if [[ $state != active ]]; then
+                            exit 0
                         fi
-                    done <<< "$groups"
-                    kill -KILL -- "-$pid" || :
-                    for ((attempt=0; attempt<50; attempt++)); do
-                        groups=$(liveSessionGroups "$pid")
-                        if [[ -z $groups ]]; then
-                            break
-                        fi
-                        sleep .1
+                        sleep .25
                     done
-                    if [[ -n $groups ]]; then
-                        printf '%s\n' 'SSH job session is still running after cancellation' >&2
-                        exit 1
-                    fi
+                    printf '%s\n' 'SSH supervisor has not acknowledged cancellation yet' >&2
+                    exit 1
+                fi
+                last=$(stat -c %Y -- "$job/heartbeat" 2>/dev/null || :)
+                if [[ ! $last =~ ^[0-9]+$ ]] || (( $(date +%s) - last > 30 )); then
+                    printf 'Stale SSH supervisor heartbeat on %s; job state is unknown\n' "$owner_host" >&2
+                    exit 4
+                fi
+            elif [[ $state_boot != "$boot" || ( -n $owner_host && $owner_host != "$host" ) ]]; then
+                printf 'PID supervision requires the original SSH host (%s)\n' "${owner_host:-unknown}" >&2
+                exit 1
+            elif [[ $(sessionStart "$pid" 2>/dev/null || :) == "$start" ]]; then
+                if [[ $operation == cancel ]]; then
+                    : > "$job/cancel"
+                    stopSession "$pid" "$start" no
                     recordState canceled - "$(date +%s)"
                 fi
             else
-                if [[ $state_boot == "$boot" ]]; then
-                    groups=$(liveSessionGroups "$pid")
-                    if [[ -n $groups ]]; then
-                        printf '%s\n' 'SSH supervisor disappeared while its job session was active' >&2
-                        exit 1
-                    fi
+                groups=$(liveSessionGroups "$pid")
+                if [[ -n $groups ]]; then
+                    printf '%s\n' 'SSH supervisor disappeared while its job session was active' >&2
+                    exit 1
                 fi
                 if [[ -f $job/cancel ]]; then
                     recordState canceled - "$(date +%s)"
@@ -183,7 +270,12 @@ case $operation in
             fi
         fi
         if [[ $operation == status ]]; then
-            cat -- "$job/state"
+            read -r state _ < "$job/state"
+            if [[ $state == active ]]; then
+                printf '%s\n' active
+            else
+                cat -- "$job/state"
+            fi
         fi
         ;;
     *)

@@ -1,9 +1,12 @@
-"""Exercise real Slurm jobs with python test/live/slurm/test_local_slurm_live.py CONFIG MACHINE."""
+"""Exercise real Slurm jobs through the local or SSH command transport."""
 
 import argparse
-from pathlib import Path
+from contextlib import ExitStack
+from io import BytesIO
+from pathlib import Path, PurePosixPath
 import tempfile
 import time
+from uuid import uuid4
 
 from amscjobmanager import api_general
 from amscjobmanager.action_manager import ActionStatus
@@ -37,9 +40,11 @@ def waitFor(workflows: WorkflowData, workflow_id: int, expected: ActionStatus, t
 def main(argv: list[str] | None = None) -> int:
     """Run success, failure, recovery, and cancellation checks and return 0 on success."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("config", type=Path, help="Manager config with a local Slurm site")
+    parser.add_argument("config", type=Path, help="Manager config with a Slurm route")
     parser.add_argument("machine", help="Configured Slurm machine name")
-    parser.add_argument("--sandbox", type=Path, help="Override the machine's first configured sandbox root")
+    parser.add_argument("--api-impl", choices=("slurm", "ssh_slurm"), default="slurm",
+                        help="Slurm command transport (default: local slurm)")
+    parser.add_argument("--sandbox", help="Override the machine's first configured sandbox root")
     parser.add_argument("--queue", default="", help="Slurm partition or QoS (default scheduler queue)")
     parser.add_argument("--account", default="", help="Slurm account (default scheduler account)")
     parser.add_argument("--gpus-per-rank", type=int, default=0, help="GPUs per rank for each test job")
@@ -50,21 +55,31 @@ def main(argv: list[str] | None = None) -> int:
     if args.poll_interval <= 0:
         parser.error("--poll-interval must be positive")
     setupManager(args.config)
-    if api_general.resolveMachineImplementation(args.machine, "slurm") != "slurm":
-        parser.error("The live test requires the Slurm implementation")
+    route = api_general.resolveMachineImplementation(args.machine, args.api_impl)
+    if not api_general.supportsOperation(args.machine, route, "executeJob"):
+        parser.error(f"The live test requires compute support on {route}")
     if args.sandbox is None:
         configured = getSandboxDirs(args.machine).get(args.machine.lower(), [])
         if not configured:
             parser.error(f"Configure a sandbox for {args.machine!r} or supply --sandbox")
-        sandbox = Path(configured[0]).resolve()
+        sandbox = configured[0]
     else:
-        sandbox = args.sandbox.resolve()
-        addSandboxDirs({args.machine: [str(sandbox)]})
+        sandbox = args.sandbox
+        addSandboxDirs({args.machine: [sandbox]})
 
-    with tempfile.TemporaryDirectory(prefix="amsc-slurm-live-", dir=sandbox) as directory:
-        root = Path(directory)
-        database = str(root / "workflows.sqlite")
-        settings = dict(machine=args.machine, api_impl="slurm", nodes=1, gpus_per_rank=args.gpus_per_rank,
+    # The manager database is local for both routes. SSH test artifacts remain
+    # on the target, where the login host and compute nodes need to share them.
+    with ExitStack() as cleanup:
+        if route == "ssh_slurm":
+            root = PurePosixPath(sandbox) / f"amsc-ssh-slurm-live-{uuid4().hex}"
+            api_general.remoteMkdir(args.machine, str(root), api_impl=route)
+            print(f"Retaining SSH Slurm artifacts in {args.machine}:{root}", flush=True)
+            database_dir = cleanup.enter_context(tempfile.TemporaryDirectory(prefix="amsc-slurm-db-"))
+        else:
+            database_dir = cleanup.enter_context(tempfile.TemporaryDirectory(prefix="amsc-slurm-live-", dir=sandbox))
+            root = PurePosixPath(database_dir)
+        database = str(Path(database_dir) / "workflows.sqlite")
+        settings = dict(machine=args.machine, api_impl=route, nodes=1, gpus_per_rank=args.gpus_per_rank,
                         time="60", queue=args.queue, account=args.account, exclusive=False)
         workflows = WorkflowData(database, poll_freq=args.poll_interval)
         live_job = None
@@ -73,20 +88,34 @@ def main(argv: list[str] | None = None) -> int:
         try:
             # Run the requested ranks with hooks, then check the logs and terminal accounting fields.
             run = root / "success"
-            run.mkdir()
+            api_general.remoteMkdir(args.machine, str(run), api_impl=route)
+            # Upload through the selected transport, read on a compute node,
+            # then read the resulting file back through the original transport.
+            contents = b"shared Slurm filesystem\n"
+            api_general.uploadBytes(args.machine, str(run / "input"), BytesIO(contents), api_impl=route)
             workflow_id = workflows.enqueueWorkflow(ExecuteJobComputeAction(
                 **settings, rundir=str(run), ranks_per_node=args.ranks_per_node, executable="/bin/bash",
-                arguments=["-c", 'echo "rank=$SLURM_PROCID:$PHASE"'],
+                arguments=["-c", 'test -r input || exit 8; '
+                           'if [[ $SLURM_PROCID == 0 ]]; then cat input > result || exit 9; fi; '
+                           'echo "rank=$SLURM_PROCID:$PHASE"'],
                 pre_launch="export PHASE=pre", post_launch="echo post"))
             execution = waitFor(workflows, workflow_id, ActionStatus.COMPLETED, args.timeout)
             assert execution.exit_code == 0 and execution.exit_timestamp is not None
             expected_lines = {f"rank={rank}:pre" for rank in range(args.ranks_per_node)} | {"post"}
-            assert set((run / "run.log").read_text().splitlines()) == expected_lines
+            logs = api_general.downloadFileContents(args.machine, str(run / "run.log"), api_impl=route)
+            assert set(logs.splitlines()) == expected_lines
+            result = api_general.downloadFileContents(args.machine, str(run / "result"), api_impl=route)
+            assert result == contents.decode()
+            scripts = [path for path in api_general.remoteLs(args.machine, str(run), api_impl=route)
+                       if PurePosixPath(path).match("submit.*.sh")]
+            assert len(scripts) == 1, scripts
+            script = api_general.downloadFileContents(args.machine, scripts[0], api_impl=route)
+            assert "# sbatch --parsable" in script and "--ntasks-per-node=" in script
             print(f"Structured job passed: {execution.api_key}")
 
             # Verify that a batch-script failure retains the process exit status and timestamp.
             run = root / "failure"
-            run.mkdir()
+            api_general.remoteMkdir(args.machine, str(run), api_impl=route)
             workflow_id = workflows.enqueueWorkflow(ExecuteBatchScriptComputeAction(
                 **settings, rundir=str(run), ranks_per_node=1, script_body="exit 7"))
             execution = waitFor(workflows, workflow_id, ActionStatus.FAILED, args.timeout)
@@ -99,7 +128,7 @@ def main(argv: list[str] | None = None) -> int:
             workflows.conn.close()
             workflows = WorkflowData(database, poll_freq=args.poll_interval, _test_crash_at="remote_submission_completed")
             run = root / "recover"
-            run.mkdir()
+            api_general.remoteMkdir(args.machine, str(run), api_impl=route)
             action = ExecuteBatchScriptComputeAction(
                 **settings, rundir=str(run), ranks_per_node=1, script_body="sleep 45")
             workflow_id = workflows.enqueueWorkflow(action)
@@ -116,7 +145,7 @@ def main(argv: list[str] | None = None) -> int:
             assert submission_name is not None and submitted_at is not None, "Slurm submission did not start"
             while live_job is None and time.monotonic() < deadline:
                 live_job = api_general.findJobByName(args.machine, submission_name,
-                                                     submitted_at=submitted_at, api_impl="slurm")
+                                                     submitted_at=submitted_at, api_impl=route)
                 if live_job is None:
                     time.sleep(min(args.poll_interval, 2))
             assert live_job is not None, "Slurm did not accept the job"
@@ -124,6 +153,10 @@ def main(argv: list[str] | None = None) -> int:
             execution = workflows.getActionDetails(action_id).execution
             assert execution.api_key is None and execution.submission_attempts == 1
             workflows.conn.close()
+            if route == "ssh_slurm":
+                from amscjobmanager.api_implementations.ssh.transport import closeConnections
+
+                closeConnections()
             workflows = WorkflowData(database, poll_freq=args.poll_interval)
             recovered = waitFor(workflows, workflow_id, ActionStatus.ACTIVE, args.timeout)
             assert recovered.api_key == live_job and recovered.submission_attempts == 1
@@ -135,7 +168,7 @@ def main(argv: list[str] | None = None) -> int:
             deadline = time.monotonic() + args.timeout
             while time.monotonic() < deadline:
                 try:
-                    if api_general.getJobState(args.machine, live_job, api_impl="slurm")["state"] == "canceled":
+                    if api_general.getJobState(args.machine, live_job, api_impl=route)["state"] == "canceled":
                         live_job = None
                         submission_name = None
                         break
@@ -151,9 +184,9 @@ def main(argv: list[str] | None = None) -> int:
                 try:
                     if live_job is None:
                         live_job = api_general.findJobByName(args.machine, submission_name,
-                                                             submitted_at=submitted_at, api_impl="slurm")
+                                                             submitted_at=submitted_at, api_impl=route)
                     if live_job is not None:
-                        api_general.cancelJob(args.machine, live_job, api_impl="slurm")
+                        api_general.cancelJob(args.machine, live_job, api_impl=route)
                 except RuntimeError as exc:
                     print(f"Slurm test job cleanup failed: {exc}")
     return 0

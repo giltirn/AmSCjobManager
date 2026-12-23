@@ -9,7 +9,7 @@ from .actions_base import ActionClass, ActionDefinition
 from .action_manager import ActionManager, ActionStatus, ActionStatusGroup, SimulatedCrash, _unser
 from .action_info import ActionExecutionDetails, ManagedActionDetails, registerActionExecutionSchema
 from .logging import wfmanLog
-from .job_state import JobState
+from .job_state import JobState, JobStateUnavailable
 from .manager_config_models import ResourceLimits
 from .database import DatabaseClosed, DatabaseFailed, LockedConnection
 from .workers import Workers, WorkerInterrupted, checkForThreadCurrentWorkerInterruption, sleepCurrentThreadWorker
@@ -209,8 +209,9 @@ class AsyncActionManager(ActionManager):
 
         ``action_id`` identifies an action in ``CANCELING``. If submission
         completed before its remote ID was saved, look it up by name. Query
-        remote status before requesting cancellation; API errors leave the
-        action in ``CANCELING`` for a later retry. Return ``action_id`` when
+        remote status before requesting cancellation. A JobStateUnavailable
+        response still allows delivery of cancellation to a known job.
+        API errors leave the action in ``CANCELING`` for a later retry. Return ``action_id`` when
         cancellation is resolved, or ``None`` while remote discovery may lag.
         """
         with self.conn as conn:
@@ -260,10 +261,16 @@ class AsyncActionManager(ActionManager):
         if api_key is not None:
             #If the remote task was actually submitted, check its status. 
             #If it has already terminated we set the updated action status to the appropriate value, else we cancel it and leave the updated action status as CANCELED
-            observation = self._queryStatusInternal(action["machine"], api_key, action["api_impl"])
-            api_status = observation['state']
-            with self.conn as conn:
-                self._recordStatusObservation(conn, action_id, api_status)
+            try:
+                observation = self._queryStatusInternal(action["machine"], api_key, action["api_impl"])
+            except JobStateUnavailable:
+                # A shared cancellation request can be delivered even if the
+                # original supervisor has stopped reporting its heartbeat.
+                pass
+            if observation is not None:
+                api_status = observation['state']
+                with self.conn as conn:
+                    self._recordStatusObservation(conn, action_id, api_status)
             if api_status in self.terminal_api_statuses:
                 action_status = self.api_action_status_map[api_status]
             else:

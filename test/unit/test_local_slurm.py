@@ -12,7 +12,7 @@ from unittest.mock import call, patch
 from pydantic import ValidationError
 
 from amscjobmanager import api_general
-from amscjobmanager.api_implementations import local, local_slurm
+from amscjobmanager.api_implementations import local, local_slurm, slurm
 from amscjobmanager.api_implementations.iri import state
 from amscjobmanager import globus
 from amscjobmanager.globus_api_implementations import iri as iri_transfer
@@ -84,8 +84,8 @@ class LocalSlurmTests(unittest.TestCase):
     def test_probe_confirms_cancellation_after_delayed_accounting(self):
         """Hold a QoS job, verify the assignment, cancel it, and wait for accounting."""
         with patch.object(local_slurm, "_run", side_effect=["123\n", "debug\n", ""]) as run, \
-             patch.object(local_slurm, "getJobState", side_effect=[RuntimeError("not visible"), {"state": "canceled"}]), \
-             patch.object(local_slurm.time, "sleep"):
+             patch.object(local_slurm._operations, "getJobState", side_effect=[RuntimeError("not visible"), {"state": "canceled"}]), \
+             patch.object(slurm.time, "sleep"):
             self.assertEqual(local_slurm.probeQueue("local", "qos", "debug", "project"), "123")
         command = run.call_args_list[0].args[0]
         self.assertIn("--hold", command)
@@ -97,7 +97,7 @@ class LocalSlurmTests(unittest.TestCase):
     def test_probe_cancels_after_failed_lookup(self):
         """Cancel the held job even when its assignment query fails."""
         with patch.object(local_slurm, "_run", side_effect=["123\n", RuntimeError("lookup failed"), ""]) as run, \
-             patch.object(local_slurm, "getJobState", return_value={"state": "canceled"}):
+             patch.object(local_slurm._operations, "getJobState", return_value={"state": "canceled"}):
             with self.assertRaisesRegex(RuntimeError, "lookup failed"):
                 local_slurm.probeQueue("local", "partition", "debug")
         self.assertEqual(run.call_args_list[-1].args[0], ["scancel", "--", "123"])
@@ -105,7 +105,7 @@ class LocalSlurmTests(unittest.TestCase):
     def test_probe_allows_a_site_rewritten_qos(self):
         """Keep the submitted alias when Slurm reports a different assigned QoS."""
         with patch.object(local_slurm, "_run", side_effect=["123\n", "regular_0\n", ""]) as run, \
-             patch.object(local_slurm, "getJobState", return_value={"state": "canceled"}):
+             patch.object(local_slurm._operations, "getJobState", return_value={"state": "canceled"}):
             self.assertEqual(local_slurm.probeQueue("local", "qos", "regular", "project", constraint="cpu"), "123")
         self.assertIn("--qos=regular", run.call_args_list[0].args[0])
         self.assertIn("--constraint=cpu", run.call_args_list[0].args[0])
@@ -233,9 +233,9 @@ class LocalSlurmTests(unittest.TestCase):
     def test_discovery_saves_only_passing_queues_and_preserves_globus(self):
         """Probe every candidate and retain existing mappings when some queues pass."""
         with TemporaryDirectory() as directory, redirect_stdout(StringIO()) as messages, \
-             patch.object(discover_local_slurm, "queryMachineStatus", return_value=True), \
-             patch.object(discover_local_slurm, "discoverQueueNames", return_value=["debug", "denied", "regular"]), \
-             patch.object(discover_local_slurm, "probeQueue", side_effect=["1", RuntimeError("denied by Slurm"), "2"]) as probe, \
+             patch.object(local_slurm._operations, "queryMachineStatus", return_value=True), \
+             patch.object(local_slurm._operations, "discoverQueueNames", return_value=["debug", "denied", "regular"]), \
+             patch.object(local_slurm._operations, "probeQueue", side_effect=["1", RuntimeError("denied by Slurm"), "2"]) as probe, \
              patch("builtins.input", return_value="yes"):
             base = Path(directory)
             config = base / "config.json"
@@ -267,9 +267,9 @@ class LocalSlurmTests(unittest.TestCase):
     def test_discovery_probes_discovered_queues_and_explicit_extras(self):
         """Add a QoS alias absent from associations and probe duplicate names only once."""
         with TemporaryDirectory() as directory, redirect_stdout(StringIO()), \
-             patch.object(discover_local_slurm, "queryMachineStatus", return_value=True), \
-             patch.object(discover_local_slurm, "discoverQueueNames", return_value=["debug", "regular_0"]) as discover, \
-             patch.object(discover_local_slurm, "probeQueue", return_value="1") as probe:
+             patch.object(local_slurm._operations, "queryMachineStatus", return_value=True), \
+             patch.object(local_slurm._operations, "discoverQueueNames", return_value=["debug", "regular_0"]) as discover, \
+             patch.object(local_slurm._operations, "probeQueue", return_value="1") as probe:
             config_path = Path(directory) / "config.json"
             config_path.write_text(ManagerConfig(site_configuration_directory=directory,
                                                  sandbox_directories={}).model_dump_json())

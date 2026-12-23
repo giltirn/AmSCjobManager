@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import tempfile
 
-from amscjobmanager.api_implementations.local_slurm import discoverQueueNames, probeQueue, queryMachineStatus
+from amscjobmanager.api_implementations.local_slurm import probeQueues
 from amscjobmanager.api_implementations.local_slurm.configuration import LocalSlurmSiteConfiguration
 from amscjobmanager.manager_config import readManagerConfigFile
 from amscjobmanager.site_configuration import SiteConfiguration
@@ -66,27 +66,11 @@ def main(argv: list[str] | None = None) -> int:
         if answer not in {"y", "yes"}:
             return 1
 
-    # Continue after individual rejections. A queue is usable only after both
-    # its assignment and its cancellation have been observed.
     try:
-        if not queryMachineStatus(args.machine):
-            parser.error("The local Slurm controller is down")
-        discovered = discoverQueueNames(args.machine, args.queue_map, args.account)
-        candidates = list(dict.fromkeys([*discovered, *args.queue]))
+        payload.queues = probeQueues(args.machine, args.queue_map, account=args.account,
+                                     extra_queues=args.queue, constraint=payload.constraint)
     except RuntimeError as exc:
         parser.error(f"Slurm discovery failed: {exc}")
-    print(f"Slurm {args.queue_map} candidates: {', '.join(candidates) or 'none'}")
-    for queue in candidates:
-        try:
-            jobid = probeQueue(args.machine, args.queue_map, queue, args.account, constraint=payload.constraint)
-        except RuntimeError as exc:
-            print(f"{queue}: failed probe ({exc})")
-        else:
-            payload.queues.append(queue)
-            print(f"{queue}: accepted and canceled job {jobid}")
-    if not payload.queues:
-        parser.error(f"No Slurm {args.queue_map} queues passed the setup test")
-    print(f"Verified Slurm queues: {', '.join(payload.queues)}")
 
     # Publish a complete site file only after at least one probe succeeds.
     output.parent.mkdir(parents=True, exist_ok=True)

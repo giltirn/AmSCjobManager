@@ -5,7 +5,7 @@ from importlib.resources import files
 import re
 from uuid import uuid4
 
-from ...job_state import JobState, TERMINAL_JOB_STATES
+from ...job_state import JobState, JobStateUnavailable, TERMINAL_JOB_STATES
 from ...logging import wfapiLog
 from ...utils import buildJobScript
 from . import (
@@ -45,10 +45,12 @@ def _jobControl(machine: str, operation: str, jobid: str, *args: str,
 
     status, stdout, stderr = runCommand(
         machine, ["/bin/bash", "-c", _JOB_CONTROL, "amsc-ssh-job", operation,
-                  target.job_state_directory, jobid, *args], stdin=stdin,
+                  target.job_state_directory, jobid, target.supervisor_strategy, *args], stdin=stdin,
     )
     if status == 3 and operation != "submit":
         return None
+    if status == 4 and operation == "status":
+        raise JobStateUnavailable(f"SSH job {jobid} on {machine}: {stderr.decode(errors='replace').strip()}")
     if status:
         raise RuntimeError(f"SSH job {operation} failed on {machine} ({status}): {stderr.decode(errors='replace').strip()}")
     return stdout.decode().strip()
@@ -145,7 +147,7 @@ def getJobState(machine: str, jobid: str) -> JobState:
     if record is None:
         raise ValueError(f"No SSH job {jobid!r} on {machine}")
     fields = record.split()
-    if len(fields) == 4 and fields[0] == "active":
+    if fields == ["active"]:
         return {"state": "active"}
     if len(fields) != 3 or fields[0] not in TERMINAL_JOB_STATES:
         raise RuntimeError(f"Invalid SSH job state for {machine}:{jobid}")

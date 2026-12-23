@@ -31,3 +31,4 @@ exclude = ["untested", "untested.*"]
 
 [tool.setuptools.package-data]
 "amscjobmanager" = ["site_configurations/*.json"]
+"amscjobmanager.api_implementations.ssh" = ["job_control.bash"]

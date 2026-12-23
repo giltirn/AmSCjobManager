@@ -18,6 +18,8 @@ def main() -> None:
     parser.add_argument("machine", type=str.lower, help="Configured SSH machine name")
     parser.add_argument("--api-impl", default="ssh_exec", choices=("ssh_exec", "ssh_mpi", "ssh_slurm"),
                         help="SSH filesystem route to exercise")
+    parser.add_argument("--with-compute", action="store_true",
+                        help="Run the ssh_exec job tests on the same connection after the filesystem test")
     args = parser.parse_args()
     setupManager(args.config)
 
@@ -43,6 +45,10 @@ def main() -> None:
         output = api.downloadFile(args.machine, str(Path(local) / "download.bin"), filename, api_impl=args.api_impl)
         assert Path(output).read_bytes() == payload
     print("PASS: SSH commands, sandboxed directories, metadata and binary upload/download")
+    if args.with_compute:
+        from test_ssh_exec_live import runComputeTest
+
+        runComputeTest(args.machine, reconnect=False)
 
 
 if __name__ == "__main__":

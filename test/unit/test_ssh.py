@@ -2,11 +2,12 @@
 
 from pathlib import Path
 import json
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from amscjobmanager import api_general as api, globals as sandbox, globus
 from amscjobmanager.api_implementations import ssh
@@ -62,6 +63,29 @@ class SSHTests(unittest.TestCase):
                 workflows.stopWorkers()
                 workflows.conn.close()
             connect.assert_not_called()
+
+    def test_multiline_bash_command_and_stdin_bypass_login_shell(self):
+        """Pass only a fixed command to the login shell and preserve the payload bytes."""
+        client = MagicMock()
+        channel = client.get_transport.return_value.open_session.return_value.__enter__.return_value
+        channel.send.side_effect = len
+        channel.recv_ready.return_value = False
+        channel.recv_stderr_ready.return_value = False
+        channel.exit_status_ready.return_value = True
+        channel.recv_exit_status.return_value = 0
+        body = "printf '%s\\n' \"quote: ' !\"\ncat"
+        payload = b"batch\x00\xff\n"
+        with patch.object(transport, "getConnection", return_value=client):
+            transport.runCommand("test-host", body, stdin=payload)
+
+        bootstrap = channel.exec_command.call_args.args[0]
+        self.assertNotIn("\n", bootstrap)
+        self.assertNotIn("!", bootstrap)
+        self.assertNotIn(body, bootstrap)
+        transmitted = b"".join(call.args[0] for call in channel.send.call_args_list)
+        result = subprocess.run(["/bin/bash", "-c", bootstrap], input=transmitted, capture_output=True,
+                                check=True, timeout=5)
+        self.assertEqual(result.stdout, b"quote: ' !\n" + payload)
 
     def test_credentials_and_keepalive_follow_successful_authentication_method(self):
         """Reuse logins and enable SSH keepalives only after a password login."""

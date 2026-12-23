@@ -14,7 +14,7 @@ from ...site_configuration import SiteConfiguration
 from ...utils import parseStatOutput
 from ..registry import BackendSetup
 from .transport import getConfiguredMachines as getKnownMachines
-from .transport import getConfiguredRoutes, getConnection, initializeSSH, runCommand
+from .transport import getMachineConfiguration, getConnection, initializeSSH, runCommand
 
 
 def initializeBackend(sites: dict[str, SiteConfiguration], setup: BackendSetup) -> list[str]:
@@ -42,8 +42,16 @@ def initializeBackend(sites: dict[str, SiteConfiguration], setup: BackendSetup) 
 
 
 def getMachineBackends(machine: str) -> dict[str, ModuleType]:
-    """Return the shared SSH module for every configured route of a lowercase machine."""
-    return {route: sys.modules[__name__] for route in getConfiguredRoutes(machine)}
+    """Return the backend module for each configured route of a lowercase machine."""
+    target = getMachineConfiguration(machine)
+    if target is None:
+        return {}
+    routes = {route: sys.modules[__name__] for route in sorted(target.routes)}
+    if "ssh_exec" in routes and target.job_state_directory is not None:
+        from . import ssh_exec
+
+        routes["ssh_exec"] = ssh_exec
+    return routes
 
 
 def _absolutePath(path: str) -> PurePosixPath:
@@ -62,7 +70,7 @@ def _commandText(machine: str, arguments: list[str]) -> str:
     return stdout.decode()
 
 
-def _writePath(machine: str, path: str, allow_unsafe: bool) -> str:
+def _checkResolveRemoteWritePath(machine: str, path: str, allow_unsafe: bool) -> str:
     """Return the resolved remote write path after checking the registered sandbox."""
     from ...api_general import checkSafeDestinationPaths
 
@@ -90,7 +98,7 @@ def remoteLs(machine: str, path: str) -> list[str]:
 
 def remoteChmod(machine: str, path: str, mode: str, allow_unsafe=False) -> None:
     """Apply the chmod mode string to path on machine, checking the sandbox unless bypassed."""
-    path = _writePath(machine, path, allow_unsafe)
+    path = _checkResolveRemoteWritePath(machine, path, allow_unsafe)
     _commandText(machine, ["chmod", "--", mode, path])
 
 
@@ -100,7 +108,7 @@ def remoteMkdir(machine: str, path: str, create_parents=True, allow_unsafe=False
     allow_unsafe bypasses the sandbox. Return 1 for an existing directory
     or None after creation.
     """
-    path = _writePath(machine, path, allow_unsafe)
+    path = _checkResolveRemoteWritePath(machine, path, allow_unsafe)
     status, _, _ = runCommand(machine, ["test", "-d", path])
     if status == 0:
         return 1
@@ -136,7 +144,7 @@ def pathStat(machine: str, remote_path: str, dereference=True, *, raw=False) -> 
 
 def uploadBytes(machine: str, remote_path: str, content: BytesIO, allow_unsafe=False) -> None:
     """Write the complete content buffer to a sandboxed file on machine unless bypassed."""
-    target = _writePath(machine, remote_path, allow_unsafe)
+    target = _checkResolveRemoteWritePath(machine, remote_path, allow_unsafe)
     with getConnection(machine).open_sftp() as sftp:
         sftp.get_channel().settimeout(30)
         sftp.putfo(BytesIO(content.getvalue()), target)

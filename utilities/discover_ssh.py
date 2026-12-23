@@ -5,6 +5,8 @@ from ipaddress import IPv6Address
 import os
 from pathlib import Path
 import re
+import subprocess
+import sys
 import tempfile
 
 from amscjobmanager.api_implementations.ssh.configuration import SSHMachineConfiguration, SSHSiteConfiguration
@@ -18,8 +20,9 @@ def main(argv: list[str] | None = None) -> int:
     """Generate and save an SSH site file using argv or the process arguments.
 
     argv supplies the CLI arguments without the program name. Read the
-    manager config to locate the site directory. Return 0 on success or 1
-    if the user declines an update. Leave the manager config untouched.
+    manager config to locate the site directory. Offer to run live tests
+    after saving. Return the first failing test's exit code, 1 if the user
+    declines an update, or 0 when the file is saved and any tests pass.
     """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", type=Path, help="Version-2 manager configuration file")
@@ -27,6 +30,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--machine", help="Machine name used in workflows (default: host in lowercase)")
     parser.add_argument("--port", type=int, default=22, help="SSH port (default: 22)")
     parser.add_argument("--site-name", help="Site filename stem (defaults to ssh- plus a filename-safe machine name)")
+    parser.add_argument("--job-state-directory", help="Absolute remote directory for ssh_exec job records")
     args = parser.parse_args(argv)
 
     # Derive a usable machine name and filename from a bare address.
@@ -49,7 +53,7 @@ def main(argv: list[str] | None = None) -> int:
     if f"{site_name}.json" == GLOBUS_ALIASES_FILENAME or site_name in getPackagedSiteConfigurations():
         parser.error(f"{site_name!r} is reserved. Choose a different --site-name")
     try:
-        target = SSHMachineConfiguration(host=host, port=args.port)
+        target = SSHMachineConfiguration(host=host, port=args.port, job_state_directory=args.job_state_directory)
         payload = SSHSiteConfiguration(api_implementation="ssh", machines={machine: target})
         definition = SiteConfiguration(schema_version=2, name=site_name, configuration=payload)
     except ValueError as exc:
@@ -89,6 +93,8 @@ def main(argv: list[str] | None = None) -> int:
         key = next((key for key in machines if key.lower() == machine), machine)
         if key in machines:
             target.routes = machines[key].routes
+            if args.job_state_directory is None:
+                target.job_state_directory = machines[key].job_state_directory
         machines[key] = target
 
     # Publish a complete file and avoid overwriting a newly created definition.
@@ -110,7 +116,27 @@ def main(argv: list[str] | None = None) -> int:
             temporary.unlink(missing_ok=True)
     print(f"SSH site definition: {output}")
     print(f"Machine: {machine}")
-    return 0
+
+    # Test the saved configuration using the same interpreter and terminal.
+    compute = "ssh_exec" in target.routes and target.job_state_directory is not None
+    test_kind = "filesystem and compute tests" if compute else "filesystem test"
+    if target.job_state_directory is None:
+        print("This test only checks SSH filesystem functionality. Supply --job-state-directory "
+              "to enable remote job execution without Slurm on this machine.")
+    try:
+        answer = input(f"Run the live SSH {test_kind} on {machine}? [y/N] ").strip().lower()
+    except EOFError:
+        answer = ""
+    if answer not in {"y", "yes"}:
+        return 0
+
+    tests = Path(__file__).resolve().parents[1] / "test" / "live" / "ssh"
+    route = "ssh_exec" if "ssh_exec" in target.routes else sorted(target.routes)[0]
+    command = [sys.executable, str(tests / "test_ssh_filesystem_live.py"), str(args.config), machine,
+               "--api-impl", route]
+    if compute:
+        command.append("--with-compute")
+    return subprocess.run(command, check=False).returncode
 
 
 if __name__ == "__main__":

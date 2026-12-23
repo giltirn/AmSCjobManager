@@ -275,11 +275,14 @@ python test/live/slurm/test_local_slurm_live.py man_config.json ic2 \
     --gpus-per-rank 1 --ranks-per-node 1 --poll-interval 10 --timeout 1800
 ```
 
-## SSH filesystem access
+## SSH filesystem access and direct compute
 
 Install the optional SSH dependency with `pip install '.[ssh]'` from a checkout.
 The SSH backend supports remote files, sandbox validation, and explicit command
-execution. SSH compute submission and job control are planned separately.
+execution. The optional `ssh_exec` compute route runs jobs directly on one
+host with one rank. It supports executable and Bash script submissions, job
+status and exit details, and cancellation. Scheduler fields are accepted for
+API compatibility. The route launches immediately on the SSH host.
 
 Generate a site file from an SSH address:
 
@@ -290,8 +293,11 @@ python utilities/discover_ssh.py manager-config.json 127.0.0.1 --machine ssh-tes
 The utility writes `ssh-ssh-test.json` in the manager config's
 `site_configuration_directory`. The machine name defaults to the lowercase
 address and the port defaults to 22. Use `--site-name loopback-ssh` to choose
-the filename stem. The utility validates the definition locally. Use the
-live filesystem test below to verify connectivity and authentication.
+the filename stem. After saving, the utility offers to run the live filesystem
+test. If it passes and `ssh_exec` has a configured `job_state_directory`, the
+utility then runs the live compute test using the same SSH connection. Both
+tests require a sandbox for the machine and leave their remote test artifacts
+in place.
 
 The generated site file has this format:
 
@@ -352,6 +358,35 @@ Run the live filesystem test with an SSH target and an existing sandbox:
 
 ```bash
 python test/live/ssh/test_ssh_filesystem_live.py manager-config.json ssh-test
+```
+
+To enable compute on `ssh_exec`, set `job_state_directory` on the machine
+in the SSH site file, or supply it to the site generator:
+
+```bash
+python utilities/discover_ssh.py manager-config.json 127.0.0.1 \
+  --machine ssh-test --port 2222 --job-state-directory /home/alice/.amsc-ssh-jobs
+```
+
+Give the generator the same `--site-name` if the machine has a custom site
+filename. The state directory is an absolute path on the SSH host and may
+live outside the workflow sandboxes. It must be owned by the SSH user and
+protected from writes by other users. The backend can create it on first
+submission. Keep it stable across
+manager restarts so jobs can be recovered by submission name. The working
+directory and its `run.<jobid>.log` file follow the usual sandbox rules.
+
+The manager starts a detached Bash supervisor using Linux `setsid` and
+`flock`. The SSH host needs Bash and standard Linux tools, and must allow
+user processes to survive SSH disconnects. Cancellation stops the job's
+process group. Use `ssh_exec` for short jobs suitable for direct execution
+on the SSH host.
+
+Run the standalone compute test to verify recovery across a deliberate
+disconnect. It can prompt for another password when reconnecting:
+
+```bash
+python test/live/ssh/test_ssh_exec_live.py manager-config.json ssh-test
 ```
 
 ## SPOOF

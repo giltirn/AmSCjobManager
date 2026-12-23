@@ -34,11 +34,11 @@ def getConfiguredMachines() -> list[str]:
         return list(_targets)
 
 
-def getConfiguredRoutes(machine: str) -> list[str]:
-    """Return sorted SSH route names for a lowercase machine, or an empty list."""
+def getMachineConfiguration(machine: str) -> SSHMachineConfiguration | None:
+    """Return the SSH configuration for a lowercase machine or None if absent."""
     with _lock:
         entry = _targets.get(machine)
-        return sorted(entry[0].routes) if entry is not None else []
+        return entry[0] if entry is not None else None
 
 
 def closeConnections() -> None:
@@ -187,21 +187,42 @@ def getConnection(machine: str):
     return client
 
 
-def runCommand(machine: str, arguments: list[str] | str, *, timeout: float = 30) -> tuple[int, bytes, bytes]:
+def runCommand(machine: str, arguments: list[str] | str, *, timeout: float = 30,
+               stdin: bytes | None = None) -> tuple[int, bytes, bytes]:
     """Execute via a fresh SSH channel and return exit code, stdout bytes and stderr bytes.
 
-    machine names the target. An argument list is shell-quoted as literal
-    arguments, while a string is an explicit shell command. timeout bounds
-    command execution in seconds. An uncertain command is never replayed here.
+    machine names the target. An argument list is quoted for Bash as literal
+    arguments, while a string is an explicit Bash command. timeout bounds
+    command execution in seconds. stdin supplies optional input bytes. Commands
+    receiving stdin must read it before writing substantial output. An
+    uncertain command is never replayed here.
     """
     command = join(arguments) if isinstance(arguments, list) else arguments
+    if "\0" in command:
+        raise ValueError("An SSH command cannot contain a NUL character")
     client = getConnection(machine)
     with client.get_transport().open_session(timeout=timeout) as channel:
         channel.settimeout(timeout)
-        channel.exec_command(command)
+        # sshd parses the exec request with the user's login shell. Give it
+        # a fixed single-line command and send the actual Bash source in-band.
+        channel.exec_command("""/bin/bash -c 'IFS= read -r -d "" command && exec /bin/bash -c "$command"'""")
+        deadline = time.monotonic() + timeout
+        for payload in (command.encode() + b"\0", stdin):
+            if payload is None:
+                continue
+            remaining = memoryview(payload)
+            while remaining:
+                checkForThreadCurrentWorkerInterruption()
+                wait = deadline - time.monotonic()
+                if wait <= 0:
+                    raise TimeoutError(f"SSH command input timed out on {machine}")
+                channel.settimeout(wait)
+                sent = channel.send(remaining[:65536].tobytes())
+                if sent == 0:
+                    raise ConnectionError(f"SSH channel to {machine} closed while sending input")
+                remaining = remaining[sent:]
         channel.shutdown_write()
         stdout, stderr = bytearray(), bytearray()
-        deadline = time.monotonic() + timeout
         while True:
             checkForThreadCurrentWorkerInterruption()
             if time.monotonic() >= deadline:
